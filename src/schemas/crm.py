@@ -8,7 +8,7 @@ from datetime import date as dt_date, datetime as dt_datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.models.crm import CustomerIdentificationStatus, CustomerStatus, LoyaltyLedgerReason
 from src.schemas.base import BaseSchema, BaseSchemaWithAudit
@@ -89,19 +89,45 @@ class WhatsAppFlowCompletionPayload(BaseModel):
     """
     Payload submitted by the customer via WhatsApp Flow (or dev mock simulator)
     to complete onboarding and activate the CRM profile.
+    Supports both a flat `address` field and split `address_street`, `address_zip`, `address_city` fields.
     """
 
     flow_token: Optional[str] = Field(
         None,
         description="Token univoco del Flow (opzionale per l'endpoint mock-complete-onboarding)",
     )
+    phone_number: Optional[str] = Field(
+        None,
+        description="Numero di telefono del mittente estratto dall'envelope Meta WABA (fallback opzionale)",
+    )
     first_name: str = Field(..., min_length=1, max_length=100)
     last_name: str = Field(..., min_length=1, max_length=100)
     birth_date: dt_date
     address: str = Field(..., min_length=1, max_length=255)
+    address_street: Optional[str] = None
+    address_zip: Optional[str] = None
+    address_city: Optional[str] = None
     terms_accepted: bool
     consent_marketing: bool = False
     consent_profiling: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _compose_address_from_split_fields(cls, values: Any) -> Any:
+        if not isinstance(values, dict):
+            return values
+        raw_addr = values.get("address")
+        if not raw_addr or not str(raw_addr).strip():
+            street = str(values.get("address_street") or "").strip()
+            zip_code = str(values.get("address_zip") or "").strip()
+            city = str(values.get("address_city") or "").strip()
+            if street or zip_code or city:
+                tail = f"{zip_code} {city}".strip()
+                if street and tail:
+                    values["address"] = f"{street}, {tail}"
+                else:
+                    values["address"] = street or tail
+        return values
 
 
 class LifecycleMaintenanceResult(BaseSchema):

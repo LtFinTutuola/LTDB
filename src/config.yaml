@@ -2,7 +2,7 @@ db_connection_string: sqlite:///{BASE_DIR}/data/ltdb_data.db
 project_name: LTDB
 api_host: 0.0.0.0
 api_port: 8000
-excel_file_path: /Users/lucasarti/LTDB/_working_files/Stat € B.xlsx
+excel_file_path: K:\Stat € B.xlsx
 excel_polling_interval: 5
 excel_code_column: N
 excel_phone_column: O
@@ -21,12 +21,6 @@ auth:
   cookie_name: ltdb_token
   cookie_secure: false
   min_password_length: 4
-whatsapp:
-  provider: mock
-  webhook_secret: ltdb_mock_webhook_secret_key_2026
-  verify_token: 6kXPVsS9ShbbHN-5L7xN0yqxdKb2C4njHYiXdm3nSp8
-  onboarding_ttl_hours: 72
-  retention_months: 60
 loyalty:
   earning_euro_per_point: 1.0
   birthday_multiplier: 2

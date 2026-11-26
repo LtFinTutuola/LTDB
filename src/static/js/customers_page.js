@@ -310,6 +310,7 @@ async function fetchCustomersList() {
 
         state.customers = list;
         renderCustomersTable();
+        syncPendingOnboardingPolling();
     } catch (err) {
         if (err.name === 'AbortError') return;
         console.error('Failed to load customers:', err);
@@ -318,6 +319,102 @@ async function fetchCustomersList() {
         if (state.searchAbortController === controller) {
             dom.loading.style.display = 'none';
         }
+    }
+}
+
+const PENDING_POLL_INTERVAL_MS = 4000;
+let pendingPollTimer = null;
+let isPendingPollInFlight = false;
+
+function getPendingOnboardingCustomerIds() {
+    const ids = new Set();
+    if (Array.isArray(state.customers)) {
+        state.customers.forEach((c) => {
+            if (c && c.id && c.status === 'PENDING_ONBOARDING') {
+                ids.add(c.id);
+            }
+        });
+    }
+    if (
+        state.selectedDetail &&
+        state.selectedDetail.id &&
+        state.selectedDetail.status === 'PENDING_ONBOARDING'
+    ) {
+        ids.add(state.selectedDetail.id);
+    }
+    return Array.from(ids);
+}
+
+function stopPendingOnboardingPolling() {
+    if (pendingPollTimer !== null) {
+        clearInterval(pendingPollTimer);
+        pendingPollTimer = null;
+    }
+}
+
+function syncPendingOnboardingPolling() {
+    const pendingIds = getPendingOnboardingCustomerIds();
+    if (pendingIds.length > 0) {
+        if (pendingPollTimer === null) {
+            pendingPollTimer = setInterval(pollPendingOnboardingCustomers, PENDING_POLL_INTERVAL_MS);
+        }
+    } else {
+        stopPendingOnboardingPolling();
+    }
+}
+
+async function pollPendingOnboardingCustomers() {
+    if (isPendingPollInFlight) return;
+    const pendingIds = getPendingOnboardingCustomerIds();
+    if (pendingIds.length === 0) {
+        stopPendingOnboardingPolling();
+        return;
+    }
+
+    isPendingPollInFlight = true;
+    let anyChanged = false;
+    try {
+        for (const custId of pendingIds) {
+            try {
+                const detail = await api.getCustomerDetail(custId);
+                if (detail && detail.status !== 'PENDING_ONBOARDING') {
+                    anyChanged = true;
+                    const idx = state.customers.findIndex((c) => c.id === custId);
+                    if (idx !== -1) {
+                        state.customers[idx] = {
+                            ...state.customers[idx],
+                            ...detail,
+                            points_balance: detail.kpi?.points_balance ?? detail.points_balance ?? 0,
+                        };
+                    }
+                    if (state.selectedCustomerId === custId) {
+                        state.selectedDetail = detail;
+                        renderCustomerDetail(detail);
+                    }
+                    if (detail.status === 'ACTIVE') {
+                        showToast(
+                            `Registrazione WhatsApp completata: ${getCustomerDisplayName(detail)}`,
+                            'success'
+                        );
+                    }
+                }
+            } catch (err) {
+                if (err && err.status === 404) {
+                    anyChanged = true;
+                    state.customers = state.customers.filter((c) => c.id !== custId);
+                    if (state.selectedCustomerId === custId) {
+                        closeCustomerDetail();
+                    }
+                }
+            }
+        }
+
+        if (anyChanged) {
+            renderCustomersTable();
+        }
+    } finally {
+        isPendingPollInFlight = false;
+        syncPendingOnboardingPolling();
     }
 }
 
@@ -459,6 +556,7 @@ function closeCustomerDetail() {
     dom.detailEmpty.style.display = 'flex';
 
     Array.from(dom.tbody.children).forEach((tr) => tr.classList.remove('row--selected'));
+    syncPendingOnboardingPolling();
 }
 
 function switchDetailTab(tabKey) {
@@ -517,6 +615,7 @@ function renderCustomerDetail(detail) {
     renderTransactionsTab(detail.transactions || []);
     renderLedgerTab(detail.loyalty_ledger || []);
     renderManageTab(detail);
+    syncPendingOnboardingPolling();
 }
 
 function renderContextualBanner(detail) {

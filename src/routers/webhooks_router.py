@@ -4,7 +4,7 @@ src/routers/webhooks_router.py
 Public webhook endpoints for Meta WhatsApp Business Platform (WABA).
 Authenticated via hub.verify_token (GET challenge) and X-Hub-Signature-256 HMAC (POST).
 """
-from typing import Optional, Union
+from typing import Any, Dict, Optional, Union
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
@@ -46,7 +46,7 @@ def verify_whatsapp_webhook(
 
 @router.post(
     "/whatsapp",
-    response_model=Union[CustomerOut, WhatsAppQuickReplyResponse],
+    response_model=Union[CustomerOut, WhatsAppQuickReplyResponse, Dict[str, Any]],
     status_code=status.HTTP_200_OK,
 )
 async def receive_whatsapp_webhook(
@@ -58,6 +58,7 @@ async def receive_whatsapp_webhook(
     Receives WhatsApp webhook events signed with `X-Hub-Signature-256`:
     - WhatsApp Flow onboarding completion: validates data (18+ age, GDPR terms) and activates customer.
     - Quick Reply button tap: generates a 6-digit redemption OTP on the customer and sends it in chat.
+    - Delivery status updates (`statuses`): acknowledged with 200 OK.
     """
     raw_body = await request.body()
     try:
@@ -69,6 +70,8 @@ async def receive_whatsapp_webhook(
         event_type, parsed_payload = customer_onboarding_service.extract_webhook_event_from_body(
             raw_body
         )
+        if event_type == "status_update":
+            return parsed_payload
         if event_type == "quick_reply":
             return customer_onboarding_service.process_quick_reply_redemption_request(
                 db=db,

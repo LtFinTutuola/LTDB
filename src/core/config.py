@@ -17,8 +17,16 @@ logging_config = yaml_config.get("logging", {})
 # Auth
 auth_config = yaml_config.get("auth", {})
 
-# WhatsApp / CRM Onboarding
-whatsapp_config = yaml_config.get("whatsapp", {})
+# WhatsApp / CRM Onboarding (loaded from dedicated git-ignored src/whatsapp_config.yaml)
+whatsapp_config_path = BASE_DIR / "src" / "whatsapp_config.yaml"
+if whatsapp_config_path.exists():
+    with open(whatsapp_config_path, "r") as f:
+        _raw_wa = yaml.safe_load(f) or {}
+    whatsapp_config = (
+        _raw_wa.get("whatsapp", _raw_wa) if isinstance(_raw_wa, dict) else {}
+    )
+else:
+    whatsapp_config = yaml_config.get("whatsapp", {})
 
 # Loyalty / CRM Points & Discounts
 loyalty_config = yaml_config.get("loyalty", {})
@@ -79,6 +87,17 @@ class Settings(BaseSettings):
     )
     WHATSAPP_VERIFY_TOKEN: str = str(
         whatsapp_config.get("verify_token", "ltdb_mock_verify_token_2026")
+    )
+    WHATSAPP_PHONE_NUMBER_ID: str = str(whatsapp_config.get("phone_number_id", ""))
+    WHATSAPP_BUSINESS_ACCOUNT_ID: str = str(whatsapp_config.get("business_account_id", ""))
+    WHATSAPP_ACCESS_TOKEN: str = str(whatsapp_config.get("access_token", ""))
+    WHATSAPP_API_VERSION: str = str(whatsapp_config.get("api_version", "v21.0"))
+    WHATSAPP_DEFAULT_COUNTRY_PREFIX: str = str(whatsapp_config.get("default_country_prefix", "39"))
+    WHATSAPP_ONBOARDING_TEMPLATE_NAME: str = str(
+        whatsapp_config.get("onboarding_template_name", "onboarding_flow")
+    )
+    WHATSAPP_ONBOARDING_TEMPLATE_LANGUAGE: str = str(
+        whatsapp_config.get("onboarding_template_language", "it")
     )
     WHATSAPP_ONBOARDING_TTL_HOURS: int = int(whatsapp_config.get("onboarding_ttl_hours", 72))
     WHATSAPP_RETENTION_MONTHS: int = int(whatsapp_config.get("retention_months", 60))

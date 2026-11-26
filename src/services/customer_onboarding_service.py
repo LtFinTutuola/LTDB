@@ -137,13 +137,13 @@ def initiate_onboarding(
 
         if existing.status == CustomerStatus.PENDING_ONBOARDING:
             new_token = secrets.token_urlsafe(32)
+            delivery = provider.send_onboarding_flow(phone_number, new_token)
             existing.whatsapp_flow_token = new_token
             existing.retention_expires_at = current_dt + ttl_delta
             db.add(existing)
             db.commit()
             db.refresh(existing)
 
-            delivery = provider.send_onboarding_flow(phone_number, new_token)
             logger.log_execution(
                 "customer_onboarding_service",
                 "onboarding_resent_existing_pending",
@@ -153,8 +153,9 @@ def initiate_onboarding(
             )
             return existing, delivery, True
 
-    # Create new PENDING_ONBOARDING customer
+    # Create new PENDING_ONBOARDING customer only after WhatsApp delivery succeeds
     flow_token = secrets.token_urlsafe(32)
+    delivery = provider.send_onboarding_flow(phone_number, flow_token)
     new_customer = Customer(
         phone_number=phone_number,
         status=CustomerStatus.PENDING_ONBOARDING,
@@ -165,7 +166,6 @@ def initiate_onboarding(
     db.commit()
     db.refresh(new_customer)
 
-    delivery = provider.send_onboarding_flow(phone_number, flow_token)
     logger.log_execution(
         "customer_onboarding_service",
         "onboarding_created",
@@ -199,6 +199,9 @@ def resend_onboarding_whatsapp(
         raise ValueError("Il cliente non possiede un numero di telefono valido")
 
     new_token = secrets.token_urlsafe(32)
+    provider = get_whatsapp_provider()
+    delivery = provider.send_onboarding_flow(customer.phone_number, new_token)
+
     customer.whatsapp_flow_token = new_token
     customer.retention_expires_at = current_dt + timedelta(
         hours=settings.WHATSAPP_ONBOARDING_TTL_HOURS
@@ -206,9 +209,6 @@ def resend_onboarding_whatsapp(
     db.add(customer)
     db.commit()
     db.refresh(customer)
-
-    provider = get_whatsapp_provider()
-    delivery = provider.send_onboarding_flow(customer.phone_number, new_token)
 
     logger.log_execution(
         "customer_onboarding_service",
@@ -279,8 +279,10 @@ def verify_webhook_signature(raw_body: bytes, signature_header: Optional[str]) -
 def extract_flow_payload_from_webhook_body(raw_body: bytes) -> WhatsAppFlowCompletionPayload:
     """
     Parses the incoming webhook JSON body.
-    Supports both direct flat flow payloads and Meta Cloud API's nested
-    `entry[0].changes[0].value` envelope format.
+    Supports:
+    - Direct flat flow payloads
+    - Meta Cloud API simplified `entry[0].changes[0].value.flow_response` envelope
+    - Meta Cloud API live `entry[0].changes[0].value.messages[0].interactive.nfm_reply.response_json`
     """
     try:
         data = json.loads(raw_body.decode("utf-8"))
@@ -297,10 +299,34 @@ def extract_flow_payload_from_webhook_body(raw_body: bytes) -> WhatsAppFlowCompl
             first_change = first_entry["changes"][0]
             if isinstance(first_change, dict) and isinstance(first_change.get("value"), dict):
                 value_obj = first_change["value"]
-                if "flow_response" in value_obj and isinstance(value_obj["flow_response"], dict):
-                    data = value_obj["flow_response"]
+                messages = value_obj.get("messages")
+                if isinstance(messages, list) and messages and isinstance(messages[0], dict):
+                    msg = messages[0]
+                    sender_phone = msg.get("from")
+                    interactive = msg.get("interactive")
+                    if isinstance(interactive, dict) and isinstance(interactive.get("nfm_reply"), dict):
+                        raw_resp = interactive["nfm_reply"].get("response_json")
+                        if isinstance(raw_resp, str):
+                            try:
+                                data = json.loads(raw_resp)
+                            except Exception as exc:
+                                raise ValueError(
+                                    f"Formato response_json in nfm_reply non valido: {exc}"
+                                ) from exc
+                        elif isinstance(raw_resp, dict):
+                            data = dict(raw_resp)
+                        if isinstance(data, dict) and sender_phone and not data.get("phone_number"):
+                            data["phone_number"] = str(sender_phone)
+                elif "flow_response" in value_obj and isinstance(value_obj["flow_response"], dict):
+                    data = dict(value_obj["flow_response"])
                 else:
-                    data = value_obj
+                    data = dict(value_obj)
+
+    if isinstance(data, dict):
+        if data.get("consent_marketing") is None:
+            data["consent_marketing"] = False
+        if data.get("consent_profiling") is None:
+            data["consent_profiling"] = False
 
     try:
         return WhatsAppFlowCompletionPayload(**data)
@@ -313,6 +339,7 @@ def extract_webhook_event_from_body(
 ) -> Tuple[str, Any]:
     """
     Inspects an incoming HMAC-verified WhatsApp webhook JSON body and classifies it as either:
+    - ("status_update", dict) when Meta delivers message status notifications (`statuses`: sent/delivered/read).
     - ("quick_reply", WhatsAppQuickReplyPayload) when a customer taps a loyalty discount Quick Reply button
       (supports flat payload or Meta Cloud API `messages[0]` button/interactive envelope).
     - ("flow_completion", WhatsAppFlowCompletionPayload) for WhatsApp Flow onboarding completion.
@@ -340,35 +367,41 @@ def extract_webhook_event_from_body(
             ),
         )
 
-    # 2. Meta Cloud API nested envelope for interactive / button Quick Reply
+    # 2. Meta Cloud API nested envelope for status updates or interactive / button Quick Reply
     if "entry" in data and isinstance(data["entry"], list) and data["entry"]:
         first_entry = data["entry"][0]
         if isinstance(first_entry, dict) and first_entry.get("changes"):
             first_change = first_entry["changes"][0]
             value_obj = first_change.get("value") if isinstance(first_change, dict) else None
-            if isinstance(value_obj, dict) and isinstance(value_obj.get("messages"), list) and value_obj["messages"]:
-                msg = value_obj["messages"][0]
-                if isinstance(msg, dict):
-                    msg_type = msg.get("type")
-                    sender_phone = msg.get("from")
-                    btn_payload = None
-                    if msg_type == "button" and isinstance(msg.get("button"), dict):
-                        btn_payload = msg["button"].get("payload") or msg["button"].get("text")
-                    elif msg_type == "interactive" and isinstance(msg.get("interactive"), dict):
-                        btn_reply = msg["interactive"].get("button_reply")
-                        if isinstance(btn_reply, dict):
-                            btn_payload = btn_reply.get("id") or btn_reply.get("title")
-                    if btn_payload:
-                        raw_code = str(btn_payload).strip()
-                        if raw_code.startswith("REDEEM_TIER:"):
-                            raw_code = raw_code.split("REDEEM_TIER:", 1)[1].strip()
-                        return (
-                            "quick_reply",
-                            WhatsAppQuickReplyPayload(
-                                phone_number=sender_phone,
-                                discount_rule_code=raw_code,
-                            ),
-                        )
+            if isinstance(value_obj, dict):
+                if "statuses" in value_obj and not value_obj.get("messages"):
+                    statuses_list = value_obj.get("statuses")
+                    count = len(statuses_list) if isinstance(statuses_list, list) else 0
+                    return ("status_update", {"status": "ignored", "statuses_count": count})
+
+                if isinstance(value_obj.get("messages"), list) and value_obj["messages"]:
+                    msg = value_obj["messages"][0]
+                    if isinstance(msg, dict):
+                        msg_type = msg.get("type")
+                        sender_phone = msg.get("from")
+                        btn_payload = None
+                        if msg_type == "button" and isinstance(msg.get("button"), dict):
+                            btn_payload = msg["button"].get("payload") or msg["button"].get("text")
+                        elif msg_type == "interactive" and isinstance(msg.get("interactive"), dict):
+                            btn_reply = msg["interactive"].get("button_reply")
+                            if isinstance(btn_reply, dict):
+                                btn_payload = btn_reply.get("id") or btn_reply.get("title")
+                        if btn_payload:
+                            raw_code = str(btn_payload).strip()
+                            if raw_code.startswith("REDEEM_TIER:"):
+                                raw_code = raw_code.split("REDEEM_TIER:", 1)[1].strip()
+                            return (
+                                "quick_reply",
+                                WhatsAppQuickReplyPayload(
+                                    phone_number=sender_phone,
+                                    discount_rule_code=raw_code,
+                                ),
+                            )
 
     # 3. Default: WhatsApp Flow onboarding completion
     return ("flow_completion", extract_flow_payload_from_webhook_body(raw_body))
@@ -492,10 +525,22 @@ def complete_onboarding_from_flow(
     current_dt = now or _utc_now_naive()
     current_date = today or current_dt.date()
 
-    if not payload.flow_token:
+    if not payload.flow_token and not payload.phone_number:
         raise ValueError("Token del modulo WhatsApp Flow (flow_token) mancante")
 
-    customer = crm_customer_repo.get_by_flow_token(db, payload.flow_token)
+    customer = None
+    if payload.flow_token:
+        customer = crm_customer_repo.get_by_flow_token(db, payload.flow_token)
+
+    if (not customer or customer.status != CustomerStatus.PENDING_ONBOARDING) and payload.phone_number:
+        try:
+            norm_phone = normalize_phone_number(payload.phone_number)
+            by_phone = crm_customer_repo.get_by_phone_number(db, norm_phone)
+            if by_phone and by_phone.status == CustomerStatus.PENDING_ONBOARDING:
+                customer = by_phone
+        except ValueError:
+            pass
+
     if not customer or customer.status != CustomerStatus.PENDING_ONBOARDING:
         raise ValueError("Token WhatsApp Flow non valido o cliente non in attesa di onboarding")
 
@@ -605,6 +650,22 @@ def complete_onboarding_from_flow(
         consent_marketing=customer.consent_marketing,
         consent_profiling=customer.consent_profiling,
     )
+
+    if customer.phone_number:
+        try:
+            first_name_label = (customer.first_name or "").strip() or "Cliente"
+            provider = get_whatsapp_provider()
+            provider.send_onboarding_confirmation(customer.phone_number, first_name_label)
+        except Exception as exc:
+            logger.log_execution(
+                "customer_onboarding_service",
+                "onboarding_confirmation_whatsapp_error",
+                "warning",
+                customer_id=customer.id,
+                phone_number=customer.phone_number,
+                exc=exc,
+            )
+
     return customer
 
 

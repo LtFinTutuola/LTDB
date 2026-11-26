@@ -26,12 +26,16 @@ FAKE_ADMIN = AuthUser(
 
 
 @pytest.fixture(autouse=True)
-def _auth_override():
+def _auth_override(monkeypatch):
     """
     Autouse fixture that overrides get_current_user with a mock admin user
-    so that all existing tests continue to pass without 401 Unauthorized errors.
+    so that all existing tests continue to pass without 401 Unauthorized errors,
+    and defaults WHATSAPP_PROVIDER to 'mock' so automated tests never hit live Meta APIs.
     """
     from src.main import app
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "WHATSAPP_PROVIDER", "mock")
 
     def override_user():
         current_user_var.set(FAKE_ADMIN)

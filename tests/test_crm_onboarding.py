@@ -102,12 +102,100 @@ class TestPhoneNormalizationAndAdapters:
         monkeypatch.setattr(settings, "WHATSAPP_PROVIDER", "meta_cloud")
         meta_provider = get_whatsapp_provider()
         assert isinstance(meta_provider, MetaCloudWhatsAppProvider)
-        with pytest.raises(NotImplementedError):
+        monkeypatch.setattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "")
+        monkeypatch.setattr(settings, "WHATSAPP_ACCESS_TOKEN", "")
+        with pytest.raises(RuntimeError):
             meta_provider.send_onboarding_flow("3401234567", "tok_test_123")
 
         monkeypatch.setattr(settings, "WHATSAPP_PROVIDER", "unsupported_provider")
         with pytest.raises(ValueError):
             get_whatsapp_provider()
+
+    def test_meta_cloud_whatsapp_provider_graph_api_calls(self, monkeypatch):
+        import requests
+
+        meta_provider = MetaCloudWhatsAppProvider()
+        assert meta_provider.format_recipient_phone("3401234567") == "393401234567"
+        assert meta_provider.format_recipient_phone("3921234567") == "393921234567"
+        assert meta_provider.format_recipient_phone("393401234567") == "393401234567"
+
+        monkeypatch.setattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "1520647991128406")
+        monkeypatch.setattr(settings, "WHATSAPP_ACCESS_TOKEN", "test_meta_token")
+        monkeypatch.setattr(settings, "WHATSAPP_API_VERSION", "v21.0")
+        monkeypatch.setattr(settings, "WHATSAPP_ONBOARDING_TEMPLATE_NAME", "onboarding_flow")
+        monkeypatch.setattr(settings, "WHATSAPP_ONBOARDING_TEMPLATE_LANGUAGE", "it")
+
+        captured_calls = []
+
+        class DummyResponse:
+            def __init__(self, status_code=200, payload=None):
+                self.status_code = status_code
+                self._payload = payload or {"messages": [{"id": "wamid.meta.real123"}]}
+                self.text = json.dumps(self._payload)
+
+            def json(self):
+                return self._payload
+
+        def fake_post(url, headers=None, json=None, timeout=15):
+            captured_calls.append({"url": url, "headers": headers, "json": json})
+            return DummyResponse()
+
+        monkeypatch.setattr(requests, "post", fake_post)
+
+        res_flow = meta_provider.send_onboarding_flow("3401234567", "flow_tok_abc")
+        assert res_flow["status"] == "sent"
+        assert res_flow["message_id"] == "wamid.meta.real123"
+        assert res_flow["flow_token"] == "flow_tok_abc"
+        assert captured_calls[-1]["url"].endswith("/v21.0/1520647991128406/messages")
+        assert captured_calls[-1]["json"]["to"] == "393401234567"
+        assert captured_calls[-1]["json"]["template"]["name"] == "onboarding_flow"
+
+        res_summary = meta_provider.send_post_purchase_summary(
+            phone_number="3401234567",
+            customer_name="Mario Rossi",
+            points_balance=600,
+            transaction_id="tx-1",
+            quick_replies=[{"code": "TIER_500_5EUR", "label": "500 Punti -> 5€"}],
+        )
+        assert res_summary["status"] == "sent"
+        assert captured_calls[-1]["json"]["type"] == "interactive"
+
+        res_otp = meta_provider.send_redemption_otp(
+            phone_number="3401234567",
+            otp_code="123456",
+            tier_code="TIER_500_5EUR",
+            tier_label="500 Punti -> 5€",
+        )
+        assert res_otp["status"] == "sent"
+        assert captured_calls[-1]["json"]["type"] == "text"
+
+        res_conf = meta_provider.send_onboarding_confirmation(
+            phone_number="3401234567",
+            customer_name="Mario",
+        )
+        assert res_conf["status"] == "sent"
+        assert res_conf["customer_name"] == "Mario"
+        assert captured_calls[-1]["json"]["type"] == "text"
+        assert (
+            captured_calls[-1]["json"]["text"]["body"]
+            == "Benvenuto a bordo, Mario! 💙\n\nIl tuo profilo fedeltà La Triestina è ufficialmente attivo."
+        )
+
+    def test_start_onboarding_does_not_persist_customer_when_provider_fails(
+        self, db_session: Session, monkeypatch
+    ):
+        from src.repositories.crm_repo import crm_customer_repo
+        from src.services.customer_onboarding_service import initiate_onboarding
+
+        def failing_send_flow(phone_number: str, flow_token: str):
+            raise RuntimeError("Errore invio WhatsApp tramite Meta Cloud API: Authentication Error")
+
+        monkeypatch.setattr(mock_whatsapp_provider, "send_onboarding_flow", failing_send_flow)
+
+        with pytest.raises(RuntimeError, match="Authentication Error"):
+            initiate_onboarding(db_session, "3801464068")
+
+        assert crm_customer_repo.get_by_phone_number(db_session, "3801464068") is None
 
 
 class TestCustomerOnboardingEndpoints:
@@ -619,3 +707,126 @@ class TestCustomerLifecycleMaintenanceJobs:
             db_session, payload, now=ref_now, today=ref_today
         )
         assert activated.status == CustomerStatus.ACTIVE
+
+    def test_webhook_accepts_meta_nfm_reply_and_status_updates(self, db_session: Session):
+        client = TestClient(app)
+        create_res = client.post(
+            "/api/v1/customers/onboarding",
+            json={"phone_number": "3407778899"},
+        )
+        assert create_res.status_code == 201
+        flow_token = create_res.json()["customer"]["whatsapp_flow_token"]
+
+        # 1. Meta status update notification should return 200 OK
+        status_envelope = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "1189128177012136",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "statuses": [
+                                    {
+                                        "id": "wamid.123",
+                                        "status": "delivered",
+                                        "recipient_id": "393407778899",
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        raw_status = json.dumps(status_envelope).encode("utf-8")
+        sig_status = "sha256=" + hmac.new(
+            settings.WHATSAPP_WEBHOOK_SECRET.encode("utf-8"),
+            raw_status,
+            hashlib.sha256,
+        ).hexdigest()
+
+        res_status = client.post(
+            "/api/v1/webhooks/whatsapp",
+            content=raw_status,
+            headers={"X-Hub-Signature-256": sig_status, "Content-Type": "application/json"},
+        )
+        assert res_status.status_code == 200
+        assert res_status.json()["status"] == "ignored"
+        assert res_status.json()["statuses_count"] == 1
+
+        # 2. Meta live nfm_reply completion envelope (response_json as string, split address fields)
+        nfm_response_str = json.dumps(
+            {
+                "flow_token": flow_token,
+                "first_name": "giulia",
+                "last_name": "bianchi",
+                "birth_date": "1995-04-20",
+                "address_street": "via garibaldi 10",
+                "address_zip": "21040",
+                "address_city": "uboldo",
+                "terms_accepted": True,
+                "consent_marketing": True,
+                "consent_profiling": None,
+            }
+        )
+        nfm_envelope = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": "1189128177012136",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "messages": [
+                                    {
+                                        "from": "393407778899",
+                                        "id": "wamid.nfm.1",
+                                        "type": "interactive",
+                                        "interactive": {
+                                            "type": "nfm_reply",
+                                            "nfm_reply": {
+                                                "name": "flow",
+                                                "body": "Sent",
+                                                "response_json": nfm_response_str,
+                                            },
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        raw_nfm = json.dumps(nfm_envelope).encode("utf-8")
+        sig_nfm = "sha256=" + hmac.new(
+            settings.WHATSAPP_WEBHOOK_SECRET.encode("utf-8"),
+            raw_nfm,
+            hashlib.sha256,
+        ).hexdigest()
+
+        res_nfm = client.post(
+            "/api/v1/webhooks/whatsapp",
+            content=raw_nfm,
+            headers={"X-Hub-Signature-256": sig_nfm, "Content-Type": "application/json"},
+        )
+        assert res_nfm.status_code == 200
+        activated_body = res_nfm.json()
+        assert activated_body["status"] == "ACTIVE"
+        assert activated_body["first_name"] == "Giulia"
+        assert activated_body["last_name"] == "Bianchi"
+        assert activated_body["address"] == "Via Garibaldi 10, 21040 Uboldo"
+        assert activated_body["consent_marketing"] is True
+        assert activated_body["consent_profiling"] is False
+
+        confirmation_msgs = [
+            m for m in mock_whatsapp_provider.outbox if m.get("type") == "onboarding_confirmation"
+        ]
+        assert len(confirmation_msgs) == 1
+        assert confirmation_msgs[0]["phone_number"] == "3407778899"
+        assert confirmation_msgs[0]["customer_name"] == "Giulia"
