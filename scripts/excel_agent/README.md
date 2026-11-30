@@ -1,40 +1,34 @@
-# LTDB Edge Forwarder (Standalone x86 Windows)
+# LTDB Edge Forwarder (Standalone x86 Windows & macOS)
 
-Micro-agent leggero in Python 3.12 per l'acquisizione distribuita e la sincronizzazione in tempo reale delle vendite da file Excel verso LTDB (AWS).
+Micro-agent leggero in Python 3.12 per l'acquisizione distribuita e la sincronizzazione bidirezionale dichiarativa (`full_state`) delle vendite tra il file Excel di cassa e LTDB.
 
 ---
 
 ## 1. Requisiti di Sistema
-- **Sistema Operativo**: Windows (x86 / x64).
-- **Python**: 3.12 (già installato sul PC aziendale).
-- **Dipendenze pip**: Esclusivamente `openpyxl`.
+- **Sistema Operativo**: Windows (x86 / x64 con `pywin32` per scrittura live COM + fallback `openpyxl`) oppure macOS (`openpyxl`).
+- **Python**: 3.12.
+- **Dipendenze pip**:
   ```cmd
-  pip install openpyxl
+  pip install openpyxl pywin32
   ```
 
 ---
 
-## 2. Installazione sul PC Aziendale
-
-1. Copiare l'intera cartella `excel_agent\` sul PC aziendale in un percorso fisso (es. `C:\LTDB_Agent\`).
-2. Aprire `config.json` e verificare i seguenti parametri:
-   - `ltdb_base_url`: impostare l'indirizzo IP statico o DNS dell'istanza AWS EC2 di LTDB (es. `http://1.2.3.4:8000`).
-   - `fallback_config.excel_file_path`: impostare il percorso reale del file Excel delle vendite sul PC locale (es. `C:\Dati\Stat € B.xlsx`).
+## 2. Sincronizzazione Dichiarativa (`full_state`) e Confini di Scrittura
+- Il forwarder legge le righe valorizzate (`start_row..698`) e invia il delta verso `/api/v1/excel-synchronization/push-batch` riportando in `agent_status` l'`applied_state_hash` correntemente applicato su Excel.
+- Quando lo stato su LTDB cambia (conferma cliente, applicazione sconto percentuale da WhatsApp, inserimento riga da UI `/vendite` o cleanup GDPR alla chiusura della finestra di 120s), LTDB risponde con `full_state`.
+- **Confine rigoroso di scrittura:** il forwarder aggiorna **esclusivamente le colonne gestite** (`Col A`, `Col B..I`, `Col L`, `excel_code_column` default `N`, `excel_phone_column` default `O`, `excel_status_column` default `P`) e **mai oltre le righe valorizzate** elencate in `full_state.rows`, proteggendo eventuali righe digitate in contemporanea dal cassiere tramite pre-write guard.
 
 ---
 
-## 3. Avvio Automatico all'Accensione di Windows
-
-1. Premere `Win + R`, digitare `shell:startup` e premere Invio (si aprirà la cartella *Esecuzione automatica* dell'utente).
-2. Creare un **collegamento** a `run_agent.bat` e incollarlo all'interno della cartella `shell:startup`.
-3. Al prossimo avvio di Windows (o facendo doppio clic sul collegamento), lo script verrà eseguito in modalità silenziosa (`pythonw.exe`), senza aprire finestre visibili della console.
+## 3. Installazione e Avvio Automatico su Windows
+1. Copiare la cartella `excel_agent\` sul PC di cassa (es. `C:\LTDB_Agent\`).
+2. Verificare in `config.json` i parametri `ltdb_base_url`, `target_os` (`"windows"`) e `fallback_config.excel_file_path`.
+3. Premere `Win + R` -> `shell:startup` e incollare un collegamento a `run_agent.bat` per l'esecuzione silenziosa (`pythonw.exe`).
 
 ---
 
-## 4. Struttura dei File Locali e Diagnostica
-
-Lo script genera in autonomia due cartelle:
-- `logs/`: Contiene i log giornalieri delle operazioni e di eventuali errori di rete (`agent_YYYY-MM-DD.log`).
-- `state/`: Contiene gli hash delle righe sincronizzate per ogni data (`hashes_YYYY-MM-DD.json`).
-
-I file di log e stato più vecchi di `retention_days` (default 30 giorni) vengono eliminati automaticamente all'avvio e a ogni mezzanotte.
+## 4. Struttura dei File Locali e Retention
+- `logs/agent_YYYY-MM-DD.log`: log operativi giornalieri (senza mai registrare numeri di telefono in chiaro).
+- `state/hashes_YYYY-MM-DD.json`: cache giornaliera degli hash per riga, righe in `IDENTIFICATION_PENDING` e ultimo `applied_state_hash`.
+- I file più vecchi di `retention_days` (default 30 giorni) vengono rimossi automaticamente.

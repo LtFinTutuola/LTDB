@@ -28,13 +28,59 @@ const CATEGORY_COLUMNS = [
 
 import { initSalesChat } from './sales_chat.js';
 
+const currentUser = (typeof window !== 'undefined' && window.__LTDB_USER__) || { role: 'base' };
+const canManageSales = currentUser.role === 'cassa' || currentUser.role === 'admin';
+
 const state = {
     sales: [],
     activeCell: null, // { row: ..., col: ... }
     activeSaleId: null,
     desktopCellMatrix: [],
     mobileCellMatrix: [],
+    inlineEditorOpen: false,
+    inlineDraft: {
+        starting_price: '',
+        excel_file_column: '0',
+        selling_price: '',
+        is_exchange: false,
+        raw_article_code: '',
+        customer_query: '',
+        selected_customer: null,
+        target_open_tx_id: '',
+    },
+    linkingOrphanSaleId: null,
 };
+
+function showSalesToast(message, type = 'success') {
+    if (typeof document === 'undefined' || !document.body) return;
+    let container = document.getElementById('ltdb-sales-toast-container');
+    if (!container) {
+        container = document.createElement('div');
+        container.id = 'ltdb-sales-toast-container';
+        container.style.position = 'fixed';
+        container.style.top = '16px';
+        container.style.left = '50%';
+        container.style.transform = 'translateX(-50%)';
+        container.style.zIndex = '11000';
+        container.style.display = 'flex';
+        container.style.flexDirection = 'column';
+        container.style.gap = '8px';
+        container.style.pointerEvents = 'none';
+        document.body.appendChild(container);
+    }
+    const toast = document.createElement('div');
+    toast.style.padding = '10px 16px';
+    toast.style.borderRadius = '8px';
+    toast.style.fontSize = '13px';
+    toast.style.fontWeight = '600';
+    toast.style.boxShadow = '0 8px 24px rgba(0,0,0,0.45)';
+    toast.style.background = type === 'error' ? '#3b1818' : '#162c1e';
+    toast.style.border = `1px solid ${type === 'error' ? 'var(--error)' : 'var(--success)'}`;
+    toast.style.color = type === 'error' ? '#ff8a80' : '#6ee7b7';
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => toast.remove(), 3400);
+}
 
 export function computeTransactionSpans(sales) {
     const n = Array.isArray(sales) ? sales.length : 0;
@@ -288,13 +334,18 @@ function init() {
 
     fetchDailySales(dom.datePicker.value);
     
-    // Auto-refresh (polling)
+    // Adaptive auto-refresh: 2s when any transaction on screen has an open redemption window, 5s otherwise
+    let lastSilentPollAt = Date.now();
     setInterval(() => {
+        const hasOpenWindow = state.sales.some((s) => s.transaction && s.transaction.window_open);
+        const intervalMs = hasOpenWindow ? 2000 : 5000;
+        if (Date.now() - lastSilentPollAt < intervalMs) return;
         const isToday = dom.datePicker.value === new Date().toISOString().split('T')[0];
-        if (isToday) {
+        if (isToday || hasOpenWindow) {
+            lastSilentPollAt = Date.now();
             fetchDailySales(dom.datePicker.value, true);
         }
-    }, 5000);
+    }, 1000);
     
     // Poll sync status
     setInterval(updateSyncStatus, 5000);
@@ -370,12 +421,128 @@ async function fetchDailySales(dateStr, silent = false) {
     }
 }
 
+function renderOrphanCustomerLinker(td, sale) {
+    td.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.style.display = 'flex';
+    wrap.style.flexDirection = 'column';
+    wrap.style.gap = '4px';
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'inline-sale-input';
+    input.placeholder = 'Nome o telefono...';
+
+    const dropdown = document.createElement('div');
+    dropdown.className = 'inline-cust-dropdown';
+    dropdown.style.display = 'none';
+
+    const actions = document.createElement('div');
+    actions.className = 'inline-sale-actions';
+
+    const btnCancel = document.createElement('button');
+    btnCancel.type = 'button';
+    btnCancel.className = 'btn-inline-cancel';
+    btnCancel.textContent = '✕';
+    btnCancel.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.linkingOrphanSaleId = null;
+        renderTable();
+    });
+    actions.appendChild(btnCancel);
+
+    let searchTimer = null;
+    input.addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        const q = input.value.trim();
+        if (!q) {
+            dropdown.style.display = 'none';
+            dropdown.innerHTML = '';
+            return;
+        }
+        searchTimer = setTimeout(async () => {
+            try {
+                const matches = await api.getCustomers({ q });
+                dropdown.innerHTML = '';
+                matches.slice(0, 5).forEach((c) => {
+                    const opt = document.createElement('button');
+                    opt.type = 'button';
+                    opt.className = 'inline-cust-option';
+                    const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
+                    opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
+                    opt.addEventListener('click', async (ev) => {
+                        ev.stopPropagation();
+                        try {
+                            await api.createTransactionFromExcelSales({
+                                excel_sale_ids: [sale.id],
+                                customer_id: c.id,
+                            });
+                            state.linkingOrphanSaleId = null;
+                            showSalesToast('Cliente associato • Finestra sconto aperta!');
+                            await fetchDailySales(dom.datePicker.value, true);
+                        } catch (err) {
+                            showSalesToast(err.message || 'Errore associazione cliente.', 'error');
+                        }
+                    });
+                    dropdown.appendChild(opt);
+                });
+                const digitsOnly = q.replace(/[\s\-().+]/g, '');
+                if (matches.length === 0 && /^\d{9,15}$/.test(digitsOnly)) {
+                    const newBtn = document.createElement('button');
+                    newBtn.type = 'button';
+                    newBtn.className = 'inline-cust-option';
+                    newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
+                    newBtn.addEventListener('click', async (ev) => {
+                        ev.stopPropagation();
+                        try {
+                            const onb = await api.startCustomerOnboarding(q);
+                            await api.createTransactionFromExcelSales({
+                                excel_sale_ids: [sale.id],
+                                customer_id: onb.customer.id,
+                            });
+                            state.linkingOrphanSaleId = null;
+                            showSalesToast('Modulo WhatsApp inviato e riga associata!');
+                            await fetchDailySales(dom.datePicker.value, true);
+                        } catch (err) {
+                            showSalesToast(err.message || 'Errore onboarding cliente.', 'error');
+                        }
+                    });
+                    dropdown.appendChild(newBtn);
+                }
+                dropdown.style.display = dropdown.children.length ? 'flex' : 'none';
+            } catch (_) {}
+        }, 200);
+    });
+
+    wrap.appendChild(input);
+    wrap.appendChild(dropdown);
+    wrap.appendChild(actions);
+    td.appendChild(wrap);
+    setTimeout(() => input.focus(), 20);
+}
+
 function renderCustomerPartitionCell(td, sale, spanInfo) {
     td.innerHTML = '';
     const tx = sale ? sale.transaction : null;
     if (!tx) {
+        if (canManageSales && sale && state.linkingOrphanSaleId === sale.id) {
+            renderOrphanCustomerLinker(td, sale);
+            return;
+        }
         if (sale && sale.customer_phone) {
             td.innerHTML = `<span style="font-size: 11px; color: var(--text-muted);">${_esc(sale.customer_phone)}</span>`;
+        } else if (canManageSales && sale && sale.status !== 'UNPROCESSABLE') {
+            const btnLink = document.createElement('button');
+            btnLink.type = 'button';
+            btnLink.className = 'btn-link-orphan-customer';
+            btnLink.title = 'Associa cliente a questa vendita e apri finestra sconto';
+            btnLink.textContent = '+ Cliente';
+            btnLink.addEventListener('click', (e) => {
+                e.stopPropagation();
+                state.linkingOrphanSaleId = sale.id;
+                renderTable();
+            });
+            td.appendChild(btnLink);
         } else {
             td.innerHTML = `<span style="color: var(--text-muted); font-size: 12px;">-</span>`;
         }
@@ -385,6 +552,7 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
     const cust = tx.customer;
     const isPendingId = tx.identification_status === 'IDENTIFICATION_PENDING';
     const isPendingOnb = cust && cust.status === 'PENDING_ONBOARDING';
+    const isWindowOpen = Boolean(tx.window_open);
 
     let customerHeaderHtml = '';
     if (cust && cust.id) {
@@ -393,43 +561,52 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
             label = `${cust.phone_number || ''} · Onboarding`.trim();
         }
         const bdayHtml = cust.is_birthday_window_active
-            ? '<span title="Finestra compleanno attiva (Punti x2)">🎂</span>'
+            ? '<span title="Finestra compleanno attiva (Punti x2)" style="flex-shrink:0;">🎂</span>'
             : '';
         customerHeaderHtml = `
             <a href="/clienti?id=${encodeURIComponent(cust.id)}"
                class="tx-customer-link ${isPendingOnb ? 'tx-customer-link--pending' : ''}"
-               title="Apri scheda cliente">
-                <span style="overflow: hidden; text-overflow: ellipsis;">${_esc(label)}</span>
+               title="${_esc(label)} — Apri scheda cliente">
+                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${_esc(label)}</span>
                 ${bdayHtml}
             </a>
         `;
     } else if (sale && sale.customer_phone) {
-        customerHeaderHtml = `<span style="font-size: 12px; font-weight: 600;">${_esc(sale.customer_phone)}</span>`;
+        customerHeaderHtml = `<span class="tx-customer-link" style="color: var(--text-primary); cursor: default;">${_esc(sale.customer_phone)}</span>`;
+    } else {
+        customerHeaderHtml = `<span class="tx-customer-link" style="font-size: 11.5px; font-weight: 400; color: var(--text-muted); cursor: default;">Vendita senza cliente</span>`;
     }
+
+    const discAmt = Number(tx.loyalty_discount_amount) || 0;
+    const discountChipHtml =
+        !isPendingId && discAmt > 0
+            ? `<span class="tx-mini-badge tx-mini-badge--discount" title="${_esc(
+                  tx.discount_display_text
+                      ? `${tx.discount_display_text} (-€ ${discAmt.toFixed(2)})`
+                      : 'Sconto punti applicato'
+              )}">🎁 -€ ${discAmt.toFixed(2)}</span>`
+            : '';
+
+    const usaScontiChipHtml =
+        !isPendingId && isWindowOpen
+            ? `<span class="tx-mini-badge tx-mini-badge--window-open" title="Finestra di utilizzo sconto WhatsApp attiva">🟢 Usa sconti</span>`
+            : '';
+
+    const unlinkBtnHtml =
+        canManageSales && isWindowOpen && cust && cust.id
+            ? `<button type="button" class="btn-unlink-tx-customer" data-unlink-tx-id="${_esc(tx.id)}" title="Scollega cliente e separa le righe in vendite singole">✕</button>`
+            : '';
+
+    const headerRightHtml =
+        usaScontiChipHtml || discountChipHtml || unlinkBtnHtml
+            ? `<div class="tx-customer-header-right">${usaScontiChipHtml}${discountChipHtml}${unlinkBtnHtml}</div>`
+            : '';
 
     const badges = [];
     if (isPendingId) {
         badges.push(
             `<span class="tx-mini-badge tx-mini-badge--pending" title="Salva una seconda volta in Excel per confermare la transazione">⏳ Conferma Excel</span>`
         );
-    } else {
-        const netPts = Number(tx.points_net_delta) || 0;
-        if (netPts !== 0) {
-            const sign = netPts > 0 ? '+' : '';
-            const cls = netPts > 0 ? 'tx-mini-badge--pts-pos' : 'tx-mini-badge--pts-neg';
-            badges.push(`<span class="tx-mini-badge ${cls}">${sign}${netPts} pt</span>`);
-        } else if (cust) {
-            badges.push(
-                `<span class="tx-mini-badge" style="color: var(--text-muted); border: 1px solid var(--border-color);">0 pt</span>`
-            );
-        }
-
-        const discAmt = Number(tx.loyalty_discount_amount) || 0;
-        if (discAmt > 0) {
-            badges.push(
-                `<span class="tx-mini-badge tx-mini-badge--discount" title="Sconto punti spalmato">-€ ${discAmt.toFixed(2)}</span>`
-            );
-        }
     }
 
     const spanCount = spanInfo ? spanInfo.spanCount : 1;
@@ -440,11 +617,99 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
 
     td.innerHTML = `
         <div class="tx-customer-card">
-            ${customerHeaderHtml}
+            <div class="tx-customer-header-row">
+                ${customerHeaderHtml}
+                ${headerRightHtml}
+            </div>
             ${badges.length ? `<div class="tx-customer-badges">${badges.join('')}</div>` : ''}
             ${captionHtml}
         </div>
     `;
+
+    const btnUnlink = td.querySelector('.btn-unlink-tx-customer');
+    if (btnUnlink) {
+        btnUnlink.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            btnUnlink.disabled = true;
+            try {
+                await api.unlinkTransactionCustomer(tx.id);
+                showSalesToast('Cliente scollegato • Righe separate in vendite singole.');
+                await fetchDailySales(dom.datePicker.value, true);
+            } catch (err) {
+                showSalesToast(err.message || 'Impossibile scollegare il cliente.', 'error');
+                btnUnlink.disabled = false;
+            }
+        });
+    }
+}
+
+function buildOpenTransactionActionRow(sale, spanInfo, colSpan) {
+    const tx = sale.transaction;
+    const cust = tx && tx.customer;
+    const custLabel =
+        (cust && (cust.display_name || cust.short_name || cust.phone_number)) ||
+        sale.customer_phone ||
+        'Cliente';
+    const rowCount = spanInfo ? spanInfo.spanCount : 1;
+    const netStr = Number(tx.net_payable || 0).toFixed(2);
+    const canDetach = rowCount > 1;
+
+    const tr = document.createElement('tr');
+    tr.className = 'tx-open-actions-row';
+    tr.dataset.actionsForTx = tx.id;
+    tr.innerHTML = `
+        <td colspan="${colSpan}">
+            <div class="tx-open-actions-bar">
+                <div class="tx-open-actions-bar__info">
+                    <span class="tx-open-actions-bar__dot"></span>
+                    <span>Transazione in corso · <strong>${_esc(custLabel)}</strong></span>
+                    <span class="tx-open-actions-bar__meta">${rowCount} ${rowCount === 1 ? 'riga' : 'righe'} · € ${netStr}</span>
+                </div>
+                <div class="tx-open-actions-bar__buttons">
+                    ${
+                        canDetach
+                            ? `<button type="button" class="btn-detach-tx-row" title="Rimuove l'ultima riga dalla transazione in corso trasformandola in vendita separata">✂ Separa transazione</button>`
+                            : ''
+                    }
+                    <button type="button" class="btn-close-tx-window" title="Chiude la finestra sconto, contabilizza i punti, invia il riepilogo WhatsApp e pulisce i dati su Excel">✓ Chiudi transazione</button>
+                </div>
+            </div>
+        </td>
+    `;
+
+    const btnDetach = tr.querySelector('.btn-detach-tx-row');
+    if (btnDetach) {
+        btnDetach.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            btnDetach.disabled = true;
+            try {
+                await api.detachTransactionItem(tx.id, sale.id);
+                showSalesToast('Ultima riga separata dalla transazione in corso.');
+                await fetchDailySales(dom.datePicker.value, true);
+            } catch (err) {
+                showSalesToast(err.message || 'Impossibile separare la riga.', 'error');
+                btnDetach.disabled = false;
+            }
+        });
+    }
+
+    const btnCloseTx = tr.querySelector('.btn-close-tx-window');
+    if (btnCloseTx) {
+        btnCloseTx.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            btnCloseTx.disabled = true;
+            try {
+                await api.closeTransaction(tx.id);
+                showSalesToast('Transazione chiusa • Punti contabilizzati e riepilogo WhatsApp inviato!');
+                await fetchDailySales(dom.datePicker.value, true);
+            } catch (err) {
+                showSalesToast(err.message || 'Impossibile chiudere la transazione.', 'error');
+                btnCloseTx.disabled = false;
+            }
+        });
+    }
+
+    return tr;
 }
 
 function attachCellClickListener(td, tr) {
@@ -469,6 +734,10 @@ function attachCellClickListener(td, tr) {
 
 function renderTable() {
     const activeEl = document.activeElement;
+    const focusedInlineGridCol =
+        activeEl && activeEl.dataset && activeEl.dataset.gridCol !== undefined
+            ? parseInt(activeEl.dataset.gridCol, 10)
+            : null;
     const isExternalInputFocused = activeEl && (
         activeEl.tagName === 'INPUT' ||
         activeEl.tagName === 'TEXTAREA' ||
@@ -476,17 +745,23 @@ function renderTable() {
     ) && (!dom.tbody || !dom.tbody.contains(activeEl)) && (!dom.tbodyMobile || !dom.tbodyMobile.contains(activeEl));
     let selectionStart = null;
     let selectionEnd = null;
-    if (isExternalInputFocused && 'selectionStart' in activeEl) {
+    if ((isExternalInputFocused || focusedInlineGridCol !== null) && 'selectionStart' in activeEl) {
         selectionStart = activeEl.selectionStart;
         selectionEnd = activeEl.selectionEnd;
     }
 
     let prevActiveId = null;
     if (state.activeCell && state.sales.length > 0) {
-        if (dom.tbody && dom.tbody.children[state.activeCell.row]) {
-            prevActiveId = dom.tbody.children[state.activeCell.row].dataset.saleId;
-        } else if (dom.tbodyMobile && dom.tbodyMobile.children[state.activeCell.row]) {
-            prevActiveId = dom.tbodyMobile.children[state.activeCell.row].dataset.saleId;
+        const prevDeskTr = dom.tbody
+            ? dom.tbody.querySelector(`tr[data-row-index="${state.activeCell.row}"]`)
+            : null;
+        const prevMobTr = dom.tbodyMobile
+            ? dom.tbodyMobile.querySelector(`tr[data-row-index="${state.activeCell.row}"]`)
+            : null;
+        if (prevDeskTr) {
+            prevActiveId = prevDeskTr.dataset.saleId;
+        } else if (prevMobTr) {
+            prevActiveId = prevMobTr.dataset.saleId;
         }
     }
 
@@ -495,14 +770,14 @@ function renderTable() {
     state.desktopCellMatrix = [];
     state.mobileCellMatrix = [];
 
-    if (state.sales.length === 0) {
+    if (state.sales.length === 0 && !canManageSales) {
         if (dom.table) dom.table.style.display = 'none';
         if (dom.tableMobile) dom.tableMobile.style.display = 'none';
         dom.empty.style.display = 'block';
         return;
     }
 
-    dom.empty.style.display = 'none';
+    dom.empty.style.display = state.sales.length === 0 ? 'block' : 'none';
     if (dom.table) dom.table.style.display = '';
     if (dom.tableMobile) dom.tableMobile.style.display = '';
 
@@ -517,6 +792,7 @@ function renderTable() {
         };
 
         // --- 1. Desktop Row (Semantic columns + Transaction rowspan partition) ---
+        const isOpenWindowRow = Boolean(sale.transaction && sale.transaction.window_open);
         if (dom.tbody) {
             const tr = document.createElement('tr');
             tr.dataset.saleId = sale.id;
@@ -526,6 +802,9 @@ function renderTable() {
             }
             if (spanInfo.groupRole) {
                 tr.classList.add(`tx-group-${spanInfo.groupRole}`);
+            }
+            if (isOpenWindowRow) {
+                tr.classList.add('tx-row--window-open');
             }
 
             let logicalCol = 0;
@@ -583,6 +862,11 @@ function renderTable() {
             }
 
             dom.tbody.appendChild(tr);
+
+            if (canManageSales && isOpenWindowRow && idx === spanInfo.groupEndRow) {
+                const startSpan = txSpans[spanInfo.groupStartRow] || spanInfo;
+                dom.tbody.appendChild(buildOpenTransactionActionRow(sale, startSpan, 12));
+            }
         }
 
         // --- 2. Mobile Row (Semantic columns + Transaction rowspan partition) ---
@@ -595,6 +879,9 @@ function renderTable() {
             }
             if (spanInfo.groupRole) {
                 trMobile.classList.add(`tx-group-${spanInfo.groupRole}`);
+            }
+            if (isOpenWindowRow) {
+                trMobile.classList.add('tx-row--window-open');
             }
             if (sale.status === 'ORPHAN') trMobile.classList.add('status-row--orphan');
             else if (sale.status === 'UNPROCESSABLE') trMobile.classList.add('status-row--unprocessable');
@@ -658,8 +945,17 @@ function renderTable() {
             }
 
             dom.tbodyMobile.appendChild(trMobile);
+
+            if (canManageSales && isOpenWindowRow && idx === spanInfo.groupEndRow) {
+                const startSpan = txSpans[spanInfo.groupStartRow] || spanInfo;
+                dom.tbodyMobile.appendChild(buildOpenTransactionActionRow(sale, startSpan, 5));
+            }
         }
     });
+
+    if (canManageSales) {
+        appendInlineSaleEntryRow();
+    }
 
     // Restore or set initial active cell without stealing focus
     if (prevActiveId) {
@@ -673,6 +969,21 @@ function renderTable() {
         setActiveCell(0, 0, false, false);
     }
 
+    // Restore focus inside Excel-like inline row after silent poll re-render
+    if (focusedInlineGridCol !== null && state.inlineEditorOpen && dom.tbody) {
+        const targetInlineInput = dom.tbody.querySelector(
+            `.sales-inline-editor-row [data-grid-col="${focusedInlineGridCol}"]`
+        );
+        if (targetInlineInput) {
+            targetInlineInput.focus();
+            if (selectionStart !== null && selectionEnd !== null && 'setSelectionRange' in targetInlineInput) {
+                try {
+                    targetInlineInput.setSelectionRange(selectionStart, selectionEnd);
+                } catch (_) {}
+            }
+        }
+    }
+
     // Preserve external input focus (e.g. chat-input or recon-prompt-input)
     if (isExternalInputFocused && document.activeElement !== activeEl) {
         activeEl.focus();
@@ -681,6 +992,534 @@ function renderTable() {
                 activeEl.setSelectionRange(selectionStart, selectionEnd);
             } catch (_) {}
         }
+    }
+}
+
+function resetInlineDraft() {
+    state.inlineDraft = {
+        starting_price: '',
+        excel_file_column: null,
+        selling_price: '',
+        raw_article_code: '',
+        customer_query: '',
+        selected_customer: null,
+        target_open_tx_id: '',
+        pendingFocusCol: 1,
+    };
+}
+
+function getOpenTransactionsOnScreen() {
+    const seen = new Map();
+    state.sales.forEach((s) => {
+        if (s.transaction && s.transaction.window_open && !seen.has(s.transaction.id)) {
+            seen.set(s.transaction.id, s.transaction);
+        }
+    });
+    return Array.from(seen.values());
+}
+
+function focusInlineGridColumn(colIndex) {
+    if (!dom.tbody) return false;
+    const clamped = Math.max(1, Math.min(11, colIndex));
+    const el = dom.tbody.querySelector(`.sales-inline-editor-row [data-grid-col="${clamped}"]`);
+    if (el) {
+        el.focus();
+        if (typeof el.select === 'function' && el.tagName === 'INPUT') {
+            el.select();
+        }
+        return true;
+    }
+    return false;
+}
+
+function openInlineExcelRow(focusCol = 1) {
+    state.inlineEditorOpen = true;
+    state.inlineDraft.pendingFocusCol = Math.max(1, Math.min(11, focusCol));
+    // Auto-merge by default into the active open transaction on screen when no customer/target is set yet
+    const openTxs = getOpenTransactionsOnScreen();
+    if (openTxs.length > 0 && !state.inlineDraft.target_open_tx_id && !state.inlineDraft.selected_customer) {
+        state.inlineDraft.target_open_tx_id = openTxs[openTxs.length - 1].id;
+    }
+    renderTable();
+    requestAnimationFrame(() => {
+        focusInlineGridColumn(state.inlineDraft.pendingFocusCol ?? 1);
+        const editorRow = dom.tbody ? dom.tbody.querySelector('.sales-inline-editor-row') : null;
+        if (editorRow) {
+            editorRow.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+        }
+    });
+}
+
+async function submitInlineSaleDraft() {
+    const draft = state.inlineDraft;
+    const rawSell = String(draft.selling_price || '').replace(',', '.').trim();
+    const rawStart = String(draft.starting_price || '').replace(',', '.').trim();
+    const sellNum = parseFloat(rawSell);
+    if (rawSell === '' || Number.isNaN(sellNum)) {
+        showSalesToast('Inserisci un importo in una delle colonne categoria (es. B, Sam/AT, V...).', 'error');
+        return;
+    }
+    const startNum = rawStart !== '' && !Number.isNaN(parseFloat(rawStart)) ? parseFloat(rawStart) : sellNum;
+    const catCol = draft.excel_file_column !== null && draft.excel_file_column !== undefined
+        ? parseInt(draft.excel_file_column, 10)
+        : 0;
+    const isExch = sellNum < 0 || startNum < 0;
+    const signedSell = isExch ? -Math.abs(sellNum) : sellNum;
+    const signedStart = isExch ? -Math.abs(startNum) : startNum;
+
+    const newItemPayload = {
+        starting_price: signedStart,
+        selling_price: signedSell,
+        excel_file_column: Number.isNaN(catCol) ? 0 : catCol,
+        is_exchange: isExch,
+        raw_article_code: (draft.raw_article_code || '').trim() || null,
+    };
+
+    try {
+        if (draft.target_open_tx_id) {
+            const existingTx = await api.getTransaction(draft.target_open_tx_id);
+            const preservedItems = (existingTx.items || []).map((it) => ({
+                id: it.id,
+                starting_price: Number(it.starting_price ?? it.pre_loyalty_selling_price ?? it.selling_price ?? 0),
+                selling_price: Number(it.pre_loyalty_selling_price ?? it.selling_price ?? 0),
+                excel_file_column: it.excel_file_column,
+                is_exchange: Boolean(it.is_exchange),
+                raw_article_code: it.raw_article_code || null,
+                article_id: it.article_id || null,
+            }));
+            preservedItems.push(newItemPayload);
+            await api.updateTransaction(draft.target_open_tx_id, { items: preservedItems });
+            showSalesToast(isExch ? 'Reso aggiunto alla transazione aperta!' : 'Riga aggiunta alla transazione aperta!');
+        } else {
+            const customerId = draft.selected_customer ? draft.selected_customer.id : null;
+            await api.createTransaction({
+                date: dom.datePicker.value,
+                customer_id: customerId,
+                items: [newItemPayload],
+            });
+            showSalesToast(
+                customerId
+                    ? 'Vendita registrata • Finestra sconto aperta!'
+                    : isExch
+                        ? 'Reso registrato con successo!'
+                        : 'Vendita registrata con successo!'
+            );
+        }
+        state.inlineEditorOpen = false;
+        resetInlineDraft();
+        await fetchDailySales(dom.datePicker.value, true);
+    } catch (err) {
+        showSalesToast(err.message || 'Errore durante il salvataggio della vendita.', 'error');
+    }
+}
+
+function buildInlineEditorControls() {
+    const draft = state.inlineDraft;
+    const openTxs = getOpenTransactionsOnScreen();
+    const catOptionsHtml = CATEGORY_COLUMNS.map(
+        (c) => `<option value="${c.index}" ${String(draft.excel_file_column) === String(c.index) ? 'selected' : ''}>${_esc(c.header)}</option>`
+    ).join('');
+
+    const openTxOptionsHtml = openTxs
+        .map((tx) => {
+            const cLabel = (tx.customer && (tx.customer.display_name || tx.customer.phone_number)) || 'Cliente';
+            return `<option value="${_esc(tx.id)}" ${draft.target_open_tx_id === tx.id ? 'selected' : ''}>➕ Aggiungi a tx aperta: ${_esc(cLabel)}</option>`;
+        })
+        .join('');
+
+    return { catOptionsHtml, openTxOptionsHtml };
+}
+
+function bindInlineCustomerAutocomplete(containerEl) {
+    const modeSelect = containerEl.querySelector('.js-inline-tx-target');
+    const custSearchWrap = containerEl.querySelector('.js-inline-cust-wrap');
+    const custInput = containerEl.querySelector('.js-inline-cust-input');
+    const custSelectedChip = containerEl.querySelector('.js-inline-cust-chip');
+    const custDropdown = containerEl.querySelector('.js-inline-cust-dropdown');
+
+    const syncVisibility = () => {
+        if (!custSearchWrap) return;
+        custSearchWrap.style.display = state.inlineDraft.target_open_tx_id ? 'none' : 'block';
+    };
+
+    if (modeSelect) {
+        modeSelect.addEventListener('change', () => {
+            state.inlineDraft.target_open_tx_id = modeSelect.value;
+            syncVisibility();
+        });
+    }
+
+    const renderChip = () => {
+        if (!custSelectedChip) return;
+        const sel = state.inlineDraft.selected_customer;
+        if (!sel) {
+            custSelectedChip.style.display = 'none';
+            custSelectedChip.innerHTML = '';
+            if (custInput) custInput.style.display = 'block';
+            return;
+        }
+        if (custInput) custInput.style.display = 'none';
+        const cname = `${sel.first_name || ''} ${sel.last_name || ''}`.trim() || sel.phone_number || 'Cliente';
+        custSelectedChip.style.display = 'flex';
+        custSelectedChip.style.alignItems = 'center';
+        custSelectedChip.style.justifyContent = 'space-between';
+        custSelectedChip.style.gap = '6px';
+        custSelectedChip.style.fontSize = '11.5px';
+        custSelectedChip.style.padding = '3px 7px';
+        custSelectedChip.style.borderRadius = '5px';
+        custSelectedChip.style.background = 'rgba(168,199,250,0.14)';
+        custSelectedChip.style.color = 'var(--accent)';
+        custSelectedChip.innerHTML = `
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${_esc(cname)}</span>
+            <button type="button" class="js-clear-inline-cust" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:12px;">✕</button>
+        `;
+        const clearBtn = custSelectedChip.querySelector('.js-clear-inline-cust');
+        if (clearBtn) {
+            clearBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                state.inlineDraft.selected_customer = null;
+                state.inlineDraft.customer_query = '';
+                renderChip();
+            });
+        }
+    };
+
+    renderChip();
+    syncVisibility();
+
+    if (custInput && custDropdown) {
+        let timer = null;
+        custInput.addEventListener('input', () => {
+            state.inlineDraft.customer_query = custInput.value;
+            clearTimeout(timer);
+            const q = custInput.value.trim();
+            if (!q) {
+                custDropdown.style.display = 'none';
+                custDropdown.innerHTML = '';
+                return;
+            }
+            timer = setTimeout(async () => {
+                try {
+                    const list = await api.getCustomers({ q });
+                    custDropdown.innerHTML = '';
+                    list.slice(0, 5).forEach((c) => {
+                        const opt = document.createElement('button');
+                        opt.type = 'button';
+                        opt.className = 'inline-cust-option';
+                        const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
+                        opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
+                        opt.addEventListener('click', (ev) => {
+                            ev.stopPropagation();
+                            state.inlineDraft.selected_customer = c;
+                            custDropdown.style.display = 'none';
+                            renderChip();
+                        });
+                        custDropdown.appendChild(opt);
+                    });
+                    const digitsOnly = q.replace(/[\s\-().+]/g, '');
+                    if (list.length === 0 && /^\d{9,15}$/.test(digitsOnly)) {
+                        const newBtn = document.createElement('button');
+                        newBtn.type = 'button';
+                        newBtn.className = 'inline-cust-option';
+                        newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
+                        newBtn.addEventListener('click', async (ev) => {
+                            ev.stopPropagation();
+                            try {
+                                const onb = await api.startCustomerOnboarding(q);
+                                state.inlineDraft.selected_customer = onb.customer;
+                                custDropdown.style.display = 'none';
+                                showSalesToast('Modulo WhatsApp onboarding inviato!');
+                                renderChip();
+                            } catch (err) {
+                                showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
+                            }
+                        });
+                        custDropdown.appendChild(newBtn);
+                    }
+                    custDropdown.style.display = custDropdown.children.length ? 'flex' : 'none';
+                } catch (_) {}
+            }, 200);
+        });
+    }
+}
+
+function bindExcelGridKeyNav(inputEl, colIdx) {
+    inputEl.addEventListener('keydown', (ev) => {
+        const isText = inputEl.tagName === 'INPUT';
+        const valLen = isText ? (inputEl.value || '').length : 0;
+        const selStart = isText && 'selectionStart' in inputEl ? inputEl.selectionStart : 0;
+        const selEnd = isText && 'selectionEnd' in inputEl ? inputEl.selectionEnd : 0;
+        const allSelected = isText && valLen > 0 && selStart === 0 && selEnd === valLen;
+
+        if (ev.key === 'ArrowRight') {
+            if (!isText || valLen === 0 || allSelected || selEnd === valLen) {
+                ev.preventDefault();
+                focusInlineGridColumn(colIdx + 1);
+            }
+        } else if (ev.key === 'ArrowLeft') {
+            if (!isText || valLen === 0 || allSelected || selStart === 0) {
+                ev.preventDefault();
+                focusInlineGridColumn(colIdx - 1);
+            }
+        } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            inputEl.blur();
+            if (state.sales.length > 0) {
+                setActiveCell(state.sales.length - 1, colIdx, false, true);
+            }
+        } else if (ev.key === 'Enter') {
+            // If customer autocomplete dropdown is open, let user click or Enter first option
+            if (colIdx === 11) {
+                const dropdown = inputEl.closest('td')?.querySelector('.js-inline-cust-dropdown');
+                if (dropdown && dropdown.style.display !== 'none' && dropdown.firstElementChild) {
+                    ev.preventDefault();
+                    dropdown.firstElementChild.click();
+                    return;
+                }
+            }
+            ev.preventDefault();
+            submitInlineSaleDraft();
+        } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            state.inlineEditorOpen = false;
+            resetInlineDraft();
+            renderTable();
+            if (state.sales.length > 0) {
+                setActiveCell(state.sales.length - 1, Math.min(colIdx, 11), false, true);
+            }
+        }
+    });
+}
+
+function appendInlineSaleEntryRow() {
+    const draft = state.inlineDraft;
+
+    // 1. Desktop Table Bottom '+' Row (Native 12-column Excel-like Grid)
+    if (dom.tbody) {
+        const tr = document.createElement('tr');
+        if (!state.inlineEditorOpen) {
+            tr.className = 'sales-inline-trigger-row';
+            tr.innerHTML = `
+                <td colspan="12">
+                    <button type="button" id="btn-open-inline-sale-row" class="btn-open-inline-sale" title="Apre una riga editabile stile Excel (oppure premi ↓ dall'ultima riga)">
+                        <span>＋</span>
+                        <span>Aggiungi vendita / reso (stile Excel)</span>
+                    </button>
+                </td>
+            `;
+            const btnOpen = tr.querySelector('#btn-open-inline-sale-row');
+            if (btnOpen) {
+                btnOpen.addEventListener('click', () => {
+                    openInlineExcelRow(1);
+                });
+            }
+        } else {
+            const { openTxOptionsHtml } = buildInlineEditorControls();
+            const activeCatIdx =
+                draft.excel_file_column !== null && draft.excel_file_column !== undefined
+                    ? parseInt(draft.excel_file_column, 10)
+                    : null;
+            const parsedSell = parseFloat(String(draft.selling_price || '').replace(',', '.'));
+            const isNegSell = !Number.isNaN(parsedSell) && parsedSell < 0;
+            const parsedStart = parseFloat(String(draft.starting_price || '').replace(',', '.'));
+            const isNegStart = !Number.isNaN(parsedStart) && parsedStart < 0;
+
+            tr.className = 'sales-inline-editor-row';
+
+            // Col 0: Status / Cancel
+            const tdStatus = document.createElement('td');
+            tdStatus.className = 'col-status';
+            tdStatus.innerHTML = `<button type="button" class="excel-grid-cancel-btn js-inline-cancel" title="Annulla (Esc)">✕</button>`;
+            tr.appendChild(tdStatus);
+
+            // Col 1: PL (starting price)
+            const tdPL = document.createElement('td');
+            tdPL.className = 'col-price';
+            const plInput = document.createElement('input');
+            plInput.type = 'text';
+            plInput.inputMode = 'decimal';
+            plInput.className = `excel-grid-input js-inline-pl${isNegStart ? ' excel-grid-input--negative' : ''}`;
+            plInput.dataset.gridCol = '1';
+            plInput.placeholder = 'PL';
+            plInput.title = 'Prezzo di listino (opzionale; negativo per reso)';
+            plInput.value = draft.starting_price || '';
+            plInput.addEventListener('input', () => {
+                state.inlineDraft.starting_price = plInput.value;
+                const n = parseFloat(plInput.value.replace(',', '.'));
+                plInput.classList.toggle('excel-grid-input--negative', !Number.isNaN(n) && n < 0);
+            });
+            bindExcelGridKeyNav(plInput, 1);
+            tdPL.appendChild(plInput);
+            tr.appendChild(tdPL);
+
+            // Cols 2..9: 8 individual Category columns (B..O+A)
+            const catInputs = [];
+            CATEGORY_COLUMNS.forEach((cat, i) => {
+                const gridCol = 2 + i;
+                const tdCat = document.createElement('td');
+                tdCat.className = 'col-cat';
+                const catInput = document.createElement('input');
+                catInput.type = 'text';
+                catInput.inputMode = 'decimal';
+                const isThisCat = activeCatIdx === cat.index && String(draft.selling_price || '').trim() !== '';
+                catInput.className = `excel-grid-input js-inline-cat-cell${isThisCat ? ' excel-grid-input--active-cat' : ''}${isThisCat && isNegSell ? ' excel-grid-input--negative' : ''}`;
+                catInput.dataset.gridCol = String(gridCol);
+                catInput.dataset.catIndex = String(cat.index);
+                catInput.placeholder = cat.header;
+                catInput.title = `Importo ${cat.header} (inserisci un valore negativo per registrare un reso, poi premi Invio)`;
+                catInput.value = isThisCat ? draft.selling_price : '';
+                catInput.addEventListener('input', () => {
+                    const val = catInput.value;
+                    if (val.trim() !== '') {
+                        state.inlineDraft.excel_file_column = cat.index;
+                        state.inlineDraft.selling_price = val;
+                        // Clear other category cells in this row (1 price per row, like Excel)
+                        catInputs.forEach((other) => {
+                            if (other !== catInput && other.value !== '') {
+                                other.value = '';
+                                other.classList.remove('excel-grid-input--active-cat', 'excel-grid-input--negative');
+                            }
+                        });
+                        const n = parseFloat(val.replace(',', '.'));
+                        catInput.classList.add('excel-grid-input--active-cat');
+                        catInput.classList.toggle('excel-grid-input--negative', !Number.isNaN(n) && n < 0);
+                    } else if (state.inlineDraft.excel_file_column === cat.index) {
+                        state.inlineDraft.selling_price = '';
+                        state.inlineDraft.excel_file_column = null;
+                        catInput.classList.remove('excel-grid-input--active-cat', 'excel-grid-input--negative');
+                    }
+                });
+                bindExcelGridKeyNav(catInput, gridCol);
+                catInputs.push(catInput);
+                tdCat.appendChild(catInput);
+                tr.appendChild(tdCat);
+            });
+
+            // Col 10: Articolo (raw_article_code)
+            const tdCode = document.createElement('td');
+            tdCode.className = 'col-recon';
+            const codeInput = document.createElement('input');
+            codeInput.type = 'text';
+            codeInput.className = 'excel-grid-input excel-grid-input--text js-inline-code';
+            codeInput.dataset.gridCol = '10';
+            codeInput.placeholder = 'Cod. art.';
+            codeInput.value = draft.raw_article_code || '';
+            codeInput.addEventListener('input', () => {
+                state.inlineDraft.raw_article_code = codeInput.value;
+            });
+            bindExcelGridKeyNav(codeInput, 10);
+            tdCode.appendChild(codeInput);
+            tr.appendChild(tdCode);
+
+            // Col 11: Cliente + Open tx target + Save button
+            const tdCust = document.createElement('td');
+            tdCust.className = 'col-customer';
+            tdCust.innerHTML = `
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                    ${openTxOptionsHtml ? `<select class="inline-sale-select js-inline-tx-target" style="font-size: 11px; padding: 3px 5px;"><option value="">Nuova transazione</option>${openTxOptionsHtml}</select>` : ''}
+                    <div style="display: flex; align-items: center; gap: 4px;">
+                        <div class="js-inline-cust-wrap" style="flex: 1; min-width: 0; position: relative;">
+                            <div class="js-inline-cust-chip" style="display: none;"></div>
+                            <input type="text" class="inline-sale-input js-inline-cust-input" data-grid-col="11" placeholder="Cliente (opz.)..." value="${_esc(draft.customer_query)}">
+                            <div class="inline-cust-dropdown js-inline-cust-dropdown" style="display: none;"></div>
+                        </div>
+                        <button type="button" class="btn-inline-save js-inline-save" title="Salva riga (Invio)" style="padding: 4px 8px; flex-shrink: 0;">✓</button>
+                    </div>
+                </div>
+            `;
+            tr.appendChild(tdCust);
+
+            const custIn = tdCust.querySelector('.js-inline-cust-input');
+            if (custIn) bindExcelGridKeyNav(custIn, 11);
+
+            bindInlineCustomerAutocomplete(tr);
+
+            const btnSave = tr.querySelector('.js-inline-save');
+            const btnCancel = tr.querySelector('.js-inline-cancel');
+            if (btnSave) btnSave.addEventListener('click', submitInlineSaleDraft);
+            if (btnCancel) {
+                btnCancel.addEventListener('click', () => {
+                    state.inlineEditorOpen = false;
+                    resetInlineDraft();
+                    renderTable();
+                });
+            }
+        }
+        dom.tbody.appendChild(tr);
+    }
+
+    // 2. Mobile Table Bottom '+' Row (negative price = automatic return, no checkbox)
+    if (dom.tbodyMobile) {
+        const trMob = document.createElement('tr');
+        if (!state.inlineEditorOpen) {
+            trMob.className = 'sales-inline-trigger-row';
+            trMob.innerHTML = `
+                <td colspan="5">
+                    <button type="button" class="btn-open-inline-sale js-open-inline-mob">
+                        <span>＋</span>
+                        <span>Aggiungi vendita / reso</span>
+                    </button>
+                </td>
+            `;
+            const btnMob = trMob.querySelector('.js-open-inline-mob');
+            if (btnMob) {
+                btnMob.addEventListener('click', () => {
+                    openInlineExcelRow(1);
+                });
+            }
+        } else {
+            const { catOptionsHtml, openTxOptionsHtml } = buildInlineEditorControls();
+            trMob.className = 'sales-inline-editor-row';
+            trMob.innerHTML = `
+                <td colspan="5" style="padding: 8px 6px !important;">
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+                        <input type="text" inputmode="decimal" class="inline-sale-input js-mob-pl" placeholder="Listino € (opz.)" value="${_esc(draft.starting_price)}">
+                        <input type="text" inputmode="decimal" class="inline-sale-input js-mob-sell" placeholder="Prezzo € * (- per reso)" value="${_esc(draft.selling_price)}">
+                        <select class="inline-sale-select js-mob-cat">${catOptionsHtml}</select>
+                        <input type="text" class="inline-sale-input js-mob-code" placeholder="Cod. articolo" value="${_esc(draft.raw_article_code)}">
+                    </div>
+                    <div style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px;">
+                        ${openTxOptionsHtml ? `<select class="inline-sale-select js-inline-tx-target"><option value="">Nuova transazione</option>${openTxOptionsHtml}</select>` : ''}
+                        <div class="js-inline-cust-wrap">
+                            <div class="js-inline-cust-chip" style="display: none;"></div>
+                            <input type="text" class="inline-sale-input js-inline-cust-input" placeholder="Cliente (nome o cellulare)..." value="${_esc(draft.customer_query)}">
+                            <div class="inline-cust-dropdown js-inline-cust-dropdown" style="display: none;"></div>
+                        </div>
+                        <div class="inline-sale-actions">
+                            <button type="button" class="btn-inline-save js-mob-save">Salva vendita</button>
+                            <button type="button" class="btn-inline-cancel js-mob-cancel">Annulla</button>
+                        </div>
+                    </div>
+                </td>
+            `;
+            const plM = trMob.querySelector('.js-mob-pl');
+            const sellM = trMob.querySelector('.js-mob-sell');
+            const catM = trMob.querySelector('.js-mob-cat');
+            const codeM = trMob.querySelector('.js-mob-code');
+            if (plM) plM.addEventListener('input', () => { state.inlineDraft.starting_price = plM.value; });
+            if (sellM) sellM.addEventListener('input', () => { state.inlineDraft.selling_price = sellM.value; });
+            if (catM) {
+                if (state.inlineDraft.excel_file_column === null) {
+                    state.inlineDraft.excel_file_column = parseInt(catM.value, 10) || 0;
+                }
+                catM.addEventListener('change', () => { state.inlineDraft.excel_file_column = parseInt(catM.value, 10); });
+            }
+            if (codeM) codeM.addEventListener('input', () => { state.inlineDraft.raw_article_code = codeM.value; });
+
+            bindInlineCustomerAutocomplete(trMob);
+
+            const saveM = trMob.querySelector('.js-mob-save');
+            const cancelM = trMob.querySelector('.js-mob-cancel');
+            if (saveM) saveM.addEventListener('click', submitInlineSaleDraft);
+            if (cancelM) {
+                cancelM.addEventListener('click', () => {
+                    state.inlineEditorOpen = false;
+                    resetInlineDraft();
+                    renderTable();
+                });
+            }
+        }
+        dom.tbodyMobile.appendChild(trMob);
     }
 }
 
@@ -1105,7 +1944,7 @@ function setActiveCell(rowIndex, colIndex, triggerContext = false, shouldFocus =
     const mobileCol = Math.min(clampedCol, mobileMaxCol);
 
     // Set new active on desktop via logical matrix (handles rowspan seamlessly)
-    const newTr = dom.tbody ? dom.tbody.children[rowIndex] : null;
+    const newTr = dom.tbody ? dom.tbody.querySelector(`tr[data-row-index="${rowIndex}"]`) : null;
     const newTd = state.desktopCellMatrix[rowIndex]
         ? state.desktopCellMatrix[rowIndex][desktopCol]
         : null;
@@ -1121,7 +1960,9 @@ function setActiveCell(rowIndex, colIndex, triggerContext = false, shouldFocus =
     }
 
     // Set new active on mobile via logical matrix
-    const newTrMobile = dom.tbodyMobile ? dom.tbodyMobile.children[rowIndex] : null;
+    const newTrMobile = dom.tbodyMobile
+        ? dom.tbodyMobile.querySelector(`tr[data-row-index="${rowIndex}"]`)
+        : null;
     const newTdMobile = state.mobileCellMatrix[rowIndex]
         ? state.mobileCellMatrix[rowIndex][mobileCol]
         : null;
@@ -1193,6 +2034,15 @@ function handleKeyNav(e) {
             if (spanEnd < maxRow) {
                 row = spanEnd + 1;
                 changed = true;
+            } else if (!isMobile && canManageSales) {
+                e.preventDefault();
+                const targetCol = Math.max(1, Math.min(11, col));
+                if (!state.inlineEditorOpen) {
+                    openInlineExcelRow(targetCol);
+                } else {
+                    focusInlineGridColumn(targetCol);
+                }
+                return;
             }
             break;
         case 'ArrowLeft':
@@ -1209,7 +2059,7 @@ function handleKeyNav(e) {
 
         // Scroll into view if needed
         const targetTbody = isMobile ? dom.tbodyMobile : dom.tbody;
-        const tr = targetTbody ? targetTbody.children[row] : null;
+        const tr = targetTbody ? targetTbody.querySelector(`tr[data-row-index="${row}"]`) : null;
         if (tr) {
             tr.scrollIntoView({ behavior: 'auto', block: 'nearest' });
         }

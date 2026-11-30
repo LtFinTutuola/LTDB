@@ -152,22 +152,35 @@ class TestPhoneNormalizationAndAdapters:
 
         res_summary = meta_provider.send_post_purchase_summary(
             phone_number="3401234567",
-            customer_name="Mario Rossi",
+            customer_name="Mario",
             points_balance=600,
             transaction_id="tx-1",
-            quick_replies=[{"code": "TIER_500_5EUR", "label": "500 Punti -> 5€"}],
         )
         assert res_summary["status"] == "sent"
-        assert captured_calls[-1]["json"]["type"] == "interactive"
+        assert captured_calls[-1]["json"]["type"] == "template"
+        from src.core.whatsapp_templates import render_meta_creation
 
-        res_otp = meta_provider.send_redemption_otp(
+        expected_tpl_name = render_meta_creation("post_purchase_summary")["name"]
+        assert captured_calls[-1]["json"]["template"]["name"] == expected_tpl_name
+
+        res_menu = meta_provider.send_discount_menu(
             phone_number="3401234567",
-            otp_code="123456",
-            tier_code="TIER_500_5EUR",
-            tier_label="500 Punti -> 5€",
+            customer_name="Mario",
+            points_balance=600,
+            discounts=[
+                {
+                    "rule_code": "TIER_500_5PCT",
+                    "display_text": "Sconto 5% (max 25€) — 500 pt",
+                    "button_label": "Sconto 5% max 25€",
+                }
+            ],
         )
-        assert res_otp["status"] == "sent"
-        assert captured_calls[-1]["json"]["type"] == "text"
+        assert res_menu["status"] == "sent"
+        assert captured_calls[-1]["json"]["type"] == "interactive"
+        assert (
+            captured_calls[-1]["json"]["interactive"]["action"]["buttons"][0]["reply"]["id"]
+            == "DISC:TIER_500_5PCT"
+        )
 
         res_conf = meta_provider.send_onboarding_confirmation(
             phone_number="3401234567",

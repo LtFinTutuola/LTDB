@@ -5,6 +5,10 @@
 {% block extra_head %}
 <link rel="stylesheet" href="/static/css/tabs.css">
 <link rel="stylesheet" href="/static/css/sales_table.css">
+<script>
+    window.__LTDB_SALES_CONFIG__ = {{ sales_config_json | default('{}') | safe }};
+    window.__LTDB_USER__ = {{ user_json | default('{"role":"base"}') | safe }};
+</script>
 {% endblock %}
 
 {% block content %}

@@ -1,9 +1,9 @@
 """
 src/services/whatsapp_service.py
 --------------------------------
-Adapter Pattern for WhatsApp Business Platform (WABA) onboarding flow delivery.
-Provides a deterministic, inspectable MockWhatsAppProvider for Phase 1/2 and
-a MetaCloudWhatsAppProvider interface ready for live WABA integration.
+Adapter Pattern for WhatsApp Business Platform (WABA) messaging, backed by the
+central template catalog in `src/whatsapp_templates.yaml`.
+Provides a deterministic, inspectable MockWhatsAppProvider and a live MetaCloudWhatsAppProvider.
 """
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -11,219 +11,209 @@ import hashlib
 import hmac
 import json
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import uuid
 
 import requests
 
 from src.core.config import settings
 from src.core.logger import get_logger
+from src.core.whatsapp_templates import render
 
 logger = get_logger()
 
 
 class WhatsAppProvider(ABC):
-    """Abstract interface for WhatsApp Business onboarding flow and loyalty notification providers."""
+    """Abstract interface for WhatsApp Business template and interactive message delivery."""
+
+    @staticmethod
+    def format_recipient_phone(phone_number: str) -> str:
+        """
+        Formats a stored LTDB phone number (e.g. '3401234567' or '3921234567') into the
+        international E.164 digits format required by Meta Graph API (e.g. '393401234567').
+        """
+        digits = re.sub(r"\D+", "", (phone_number or "").strip())
+        if digits.startswith("00"):
+            digits = digits[2:]
+        prefix = re.sub(r"\D+", "", (settings.WHATSAPP_DEFAULT_COUNTRY_PREFIX or "39").strip()) or "39"
+        if len(digits) <= 10 or not digits.startswith(prefix):
+            return f"{prefix}{digits}"
+        return digits
 
     @abstractmethod
-    def send_onboarding_flow(self, phone_number: str, flow_token: str) -> Dict[str, Any]:
-        """
-        Sends the onboarding WhatsApp Flow message to the specified normalized phone number.
-        Returns a dictionary with delivery metadata (`status`, `message_id`, `flow_token`).
-        """
+    def send_template(
+        self,
+        key: str,
+        phone_number: str,
+        variables: Optional[Dict[str, Any]] = None,
+        dynamic_buttons: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Renders `key` from `whatsapp_templates.yaml` and dispatches it to `phone_number`."""
         raise NotImplementedError
 
-    @abstractmethod
+    def send_onboarding_flow(self, phone_number: str, flow_token: str) -> Dict[str, Any]:
+        """Sends the onboarding WhatsApp Flow template message."""
+        template_name = (settings.WHATSAPP_ONBOARDING_TEMPLATE_NAME or "onboarding_flow").strip()
+        template_lang = (settings.WHATSAPP_ONBOARDING_TEMPLATE_LANGUAGE or "it").strip()
+        res = self.send_template(
+            key="onboarding_flow",
+            phone_number=phone_number,
+            variables={
+                "flow_token": flow_token,
+                "template_name": template_name,
+                "language": template_lang,
+            },
+        )
+        res["flow_token"] = flow_token
+        return res
+
     def send_post_purchase_summary(
         self,
         phone_number: str,
         customer_name: str,
         points_balance: int,
-        transaction_id: str,
-        quick_replies: List[Dict[str, Any]],
+        transaction_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Sends the post-purchase WhatsApp summary with updated points balance and up to 3
-        Quick Reply buttons for the highest unlocked discount tiers.
+        Sends the fixed post-purchase confirmation Meta Template with updated points balance
+        and the single 'Mostra i miei sconti' Quick Reply CTA button.
         """
-        raise NotImplementedError
+        res = self.send_template(
+            key="post_purchase_summary",
+            phone_number=phone_number,
+            variables={
+                "customer_name": customer_name,
+                "points_balance": int(points_balance),
+            },
+        )
+        res["points_balance"] = int(points_balance)
+        if transaction_id is not None:
+            res["transaction_id"] = transaction_id
+        return res
 
-    @abstractmethod
-    def send_redemption_otp(
+    def send_discount_menu(
         self,
         phone_number: str,
-        otp_code: str,
-        tier_code: str,
-        tier_label: str,
+        customer_name: str,
+        points_balance: int,
+        discounts: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """
-        Sends the generated 6-digit discount redemption OTP code to the customer in WhatsApp chat.
+        Sends the interactive free-form Quick Reply message (within the 24h window opened by
+        the customer's CTA tap) containing up to 3 unlocked loyalty discounts.
         """
-        raise NotImplementedError
+        discounts_list = "\n".join(f"• {d['display_text']}" for d in discounts)
+        dynamic_buttons = [
+            {
+                "rule_code": str(d["rule_code"]),
+                "button_label": str(d["button_label"]),
+            }
+            for d in discounts
+        ]
+        res = self.send_template(
+            key="discount_menu",
+            phone_number=phone_number,
+            variables={
+                "customer_name": customer_name,
+                "points_balance": int(points_balance),
+                "discounts_list": discounts_list,
+            },
+            dynamic_buttons=dynamic_buttons,
+        )
+        res["points_balance"] = int(points_balance)
+        res["discounts"] = list(discounts)
+        return res
 
-    @abstractmethod
+    def send_text_template(
+        self,
+        key: str,
+        phone_number: str,
+        **variables: Any,
+    ) -> Dict[str, Any]:
+        """Renders and sends a free-form text message defined in `whatsapp_templates.yaml`."""
+        return self.send_template(
+            key=key,
+            phone_number=phone_number,
+            variables=dict(variables),
+        )
+
     def send_onboarding_confirmation(
         self,
         phone_number: str,
         customer_name: str,
     ) -> Dict[str, Any]:
-        """
-        Sends an automatic welcome/confirmation message in WhatsApp chat immediately
-        after the customer submits the onboarding Flow and their profile is activated.
-        """
-        raise NotImplementedError
+        """Sends the welcome confirmation message after WhatsApp Flow activation."""
+        res = self.send_template(
+            key="onboarding_confirmation",
+            phone_number=phone_number,
+            variables={"customer_name": customer_name},
+        )
+        res["customer_name"] = customer_name
+        return res
 
 
 class MockWhatsAppProvider(WhatsAppProvider):
     """
     Deterministic Mock WABA provider for development, staging, and automated testing.
-    Stores sent messages in an in-memory outbox and logs every dispatch.
+    Renders exact JSON payloads via `whatsapp_templates.yaml` and stores them in `self.outbox`.
     """
 
     def __init__(self) -> None:
         self.outbox: List[Dict[str, Any]] = []
 
-    def send_onboarding_flow(self, phone_number: str, flow_token: str) -> Dict[str, Any]:
-        message_id = f"wamid.mock.{uuid.uuid4()}"
-        sent_at = datetime.now(timezone.utc).isoformat()
-
-        outbox_entry = {
-            "type": "onboarding_flow",
-            "status": "sent",
-            "message_id": message_id,
-            "phone_number": phone_number,
-            "flow_token": flow_token,
-            "sent_at": sent_at,
-        }
-        self.outbox.append(outbox_entry)
-
-        logger.log_execution(
-            "whatsapp_service",
-            "mock_send_onboarding_flow",
-            "ok",
-            phone_number=phone_number,
-            message_id=message_id,
-            flow_token=flow_token,
-        )
-
-        return {
-            "status": "sent",
-            "message_id": message_id,
-            "flow_token": flow_token,
-        }
-
-    def send_post_purchase_summary(
+    def send_template(
         self,
+        key: str,
         phone_number: str,
-        customer_name: str,
-        points_balance: int,
-        transaction_id: str,
-        quick_replies: List[Dict[str, Any]],
+        variables: Optional[Dict[str, Any]] = None,
+        dynamic_buttons: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        recipient = self.format_recipient_phone(phone_number)
+        rendered_payload = render(
+            key=key,
+            to=recipient,
+            variables=variables,
+            dynamic_buttons=dynamic_buttons,
+        )
         message_id = f"wamid.mock.{uuid.uuid4()}"
         sent_at = datetime.now(timezone.utc).isoformat()
 
-        outbox_entry = {
-            "type": "post_purchase_summary",
+        outbox_entry: Dict[str, Any] = {
+            "type": key,
+            "template_key": key,
             "status": "sent",
             "message_id": message_id,
             "phone_number": phone_number,
-            "customer_name": customer_name,
-            "points_balance": points_balance,
-            "transaction_id": transaction_id,
-            "quick_replies": list(quick_replies),
+            "recipient": recipient,
+            "variables": dict(variables or {}),
+            "dynamic_buttons": list(dynamic_buttons or []),
+            "payload": rendered_payload,
             "sent_at": sent_at,
         }
+        if variables and "flow_token" in variables:
+            outbox_entry["flow_token"] = variables["flow_token"]
+        if variables and "points_balance" in variables:
+            outbox_entry["points_balance"] = variables["points_balance"]
+        if variables and "customer_name" in variables:
+            outbox_entry["customer_name"] = variables["customer_name"]
+
         self.outbox.append(outbox_entry)
 
         logger.log_execution(
             "whatsapp_service",
-            "mock_send_post_purchase_summary",
+            f"mock_send_{key}",
             "ok",
             phone_number=phone_number,
+            recipient=recipient,
             message_id=message_id,
-            transaction_id=transaction_id,
-            points_balance=points_balance,
-            quick_replies_count=len(quick_replies),
+            template_key=key,
         )
 
         return {
             "status": "sent",
             "message_id": message_id,
-            "transaction_id": transaction_id,
-            "points_balance": points_balance,
-            "quick_replies": list(quick_replies),
-        }
-
-    def send_redemption_otp(
-        self,
-        phone_number: str,
-        otp_code: str,
-        tier_code: str,
-        tier_label: str,
-    ) -> Dict[str, Any]:
-        message_id = f"wamid.mock.{uuid.uuid4()}"
-        sent_at = datetime.now(timezone.utc).isoformat()
-
-        outbox_entry = {
-            "type": "redemption_otp",
-            "status": "sent",
-            "message_id": message_id,
-            "phone_number": phone_number,
-            "otp_code": otp_code,
-            "tier_code": tier_code,
-            "tier_label": tier_label,
-            "sent_at": sent_at,
-        }
-        self.outbox.append(outbox_entry)
-
-        logger.log_execution(
-            "whatsapp_service",
-            "mock_send_redemption_otp",
-            "ok",
-            phone_number=phone_number,
-            message_id=message_id,
-            tier_code=tier_code,
-        )
-
-        return {
-            "status": "sent",
-            "message_id": message_id,
-            "otp_code": otp_code,
-            "tier_code": tier_code,
-        }
-
-    def send_onboarding_confirmation(
-        self,
-        phone_number: str,
-        customer_name: str,
-    ) -> Dict[str, Any]:
-        message_id = f"wamid.mock.{uuid.uuid4()}"
-        sent_at = datetime.now(timezone.utc).isoformat()
-
-        outbox_entry = {
-            "type": "onboarding_confirmation",
-            "status": "sent",
-            "message_id": message_id,
-            "phone_number": phone_number,
-            "customer_name": customer_name,
-            "sent_at": sent_at,
-        }
-        self.outbox.append(outbox_entry)
-
-        logger.log_execution(
-            "whatsapp_service",
-            "mock_send_onboarding_confirmation",
-            "ok",
-            phone_number=phone_number,
-            message_id=message_id,
-            customer_name=customer_name,
-        )
-
-        return {
-            "status": "sent",
-            "message_id": message_id,
-            "customer_name": customer_name,
+            "template_key": key,
+            "payload": rendered_payload,
         }
 
     def simulate_flow_completion(self, flow_token: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -234,7 +224,6 @@ class MockWhatsAppProvider(WhatsAppProvider):
         body_dict = dict(payload)
         body_dict["flow_token"] = flow_token
 
-        # Serialize deterministically (converting date objects if present)
         raw_body = json.dumps(body_dict, default=str, separators=(",", ":")).encode("utf-8")
         digest = hmac.new(
             settings.WHATSAPP_WEBHOOK_SECRET.encode("utf-8"),
@@ -256,19 +245,66 @@ class MockWhatsAppProvider(WhatsAppProvider):
             "payload": body_dict,
         }
 
-    def simulate_quick_reply_click(
-        self, phone_number: str, discount_rule_code: str
+    def simulate_tap(
+        self,
+        phone_number: str,
+        button_payload: str,
+        wamid: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Builds a signed webhook payload simulating a customer tapping a discount Quick Reply button.
-        Computes the X-Hub-Signature-256 HMAC header using WHATSAPP_WEBHOOK_SECRET.
+        Builds an HMAC-signed Meta Cloud API webhook payload simulating a customer tapping:
+        - 'SHOW_DISCOUNTS' (template Quick Reply button tap -> `type: "button"`)
+        - 'DISC:<rule_code>' (interactive Quick Reply button tap -> `type: "interactive"`)
         """
-        body_dict = {
-            "event_type": "quick_reply",
-            "phone_number": phone_number,
-            "discount_rule_code": discount_rule_code,
+        recipient = self.format_recipient_phone(phone_number)
+        msg_id = wamid or f"wamid.tap.{uuid.uuid4()}"
+        clean_payload = str(button_payload or "").strip()
+
+        if clean_payload == "SHOW_DISCOUNTS":
+            msg_obj: Dict[str, Any] = {
+                "from": recipient,
+                "id": msg_id,
+                "timestamp": str(int(datetime.now(timezone.utc).timestamp())),
+                "type": "button",
+                "button": {
+                    "payload": "SHOW_DISCOUNTS",
+                    "text": "Mostra i miei sconti",
+                },
+            }
+        else:
+            msg_obj = {
+                "from": recipient,
+                "id": msg_id,
+                "timestamp": str(int(datetime.now(timezone.utc).timestamp())),
+                "type": "interactive",
+                "interactive": {
+                    "type": "button_reply",
+                    "button_reply": {
+                        "id": clean_payload,
+                        "title": clean_payload[:20],
+                    },
+                },
+            }
+
+        envelope = {
+            "object": "whatsapp_business_account",
+            "entry": [
+                {
+                    "id": settings.WHATSAPP_BUSINESS_ACCOUNT_ID or "MOCK_WABA_ID",
+                    "changes": [
+                        {
+                            "field": "messages",
+                            "value": {
+                                "messaging_product": "whatsapp",
+                                "messages": [msg_obj],
+                            },
+                        }
+                    ],
+                }
+            ],
         }
-        raw_body = json.dumps(body_dict, default=str, separators=(",", ":")).encode("utf-8")
+
+        raw_body = json.dumps(envelope, default=str, separators=(",", ":")).encode("utf-8")
         digest = hmac.new(
             settings.WHATSAPP_WEBHOOK_SECRET.encode("utf-8"),
             raw_body,
@@ -278,16 +314,18 @@ class MockWhatsAppProvider(WhatsAppProvider):
 
         logger.log_execution(
             "whatsapp_service",
-            "mock_simulate_quick_reply_click",
+            "mock_simulate_tap",
             "ok",
             phone_number=phone_number,
-            discount_rule_code=discount_rule_code,
+            button_payload=clean_payload,
+            wamid=msg_id,
         )
 
         return {
             "raw_body": raw_body,
             "signature": signature,
-            "payload": body_dict,
+            "payload": envelope,
+            "wamid": msg_id,
         }
 
     def clear_outbox(self) -> None:
@@ -299,21 +337,6 @@ class MetaCloudWhatsAppProvider(WhatsAppProvider):
     """
     Production Meta Cloud API WABA provider connected to the Meta Graph API.
     """
-
-    @staticmethod
-    def format_recipient_phone(phone_number: str) -> str:
-        """
-        Formats a stored LTDB phone number (e.g. '3401234567' or '3921234567') into the
-        international E.164 digits format required by Meta Graph API (e.g. '393401234567').
-        """
-        digits = re.sub(r"\D+", "", (phone_number or "").strip())
-        if digits.startswith("00"):
-            digits = digits[2:]
-        prefix = re.sub(r"\D+", "", (settings.WHATSAPP_DEFAULT_COUNTRY_PREFIX or "39").strip()) or "39"
-        # Italian normalized numbers stored by normalize_phone_number have 9 or 10 digits
-        if len(digits) <= 10 or not digits.startswith(prefix):
-            return f"{prefix}{digits}"
-        return digits
 
     def _post_graph_messages(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Executes an authenticated POST request to the Meta Graph API /messages endpoint."""
@@ -352,109 +375,20 @@ class MetaCloudWhatsAppProvider(WhatsAppProvider):
 
         return resp_data if isinstance(resp_data, dict) else {}
 
-    def send_onboarding_flow(self, phone_number: str, flow_token: str) -> Dict[str, Any]:
-        recipient = self.format_recipient_phone(phone_number)
-        template_name = (settings.WHATSAPP_ONBOARDING_TEMPLATE_NAME or "onboarding_flow").strip()
-        template_lang = (settings.WHATSAPP_ONBOARDING_TEMPLATE_LANGUAGE or "it").strip()
-
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": recipient,
-            "type": "template",
-            "template": {
-                "name": template_name,
-                "language": {"code": template_lang},
-                "components": [
-                    {
-                        "type": "button",
-                        "sub_type": "flow",
-                        "index": "0",
-                        "parameters": [
-                            {
-                                "type": "action",
-                                "action": {
-                                    "flow_token": flow_token,
-                                },
-                            }
-                        ],
-                    }
-                ],
-            },
-        }
-
-        resp_data = self._post_graph_messages(payload)
-        messages = resp_data.get("messages")
-        message_id = (
-            messages[0].get("id")
-            if isinstance(messages, list) and messages and isinstance(messages[0], dict)
-            else f"wamid.meta.{uuid.uuid4()}"
-        )
-
-        logger.log_execution(
-            "whatsapp_service",
-            "meta_send_onboarding_flow",
-            "ok",
-            phone_number=phone_number,
-            recipient=recipient,
-            message_id=message_id,
-            flow_token=flow_token,
-            template_name=template_name,
-        )
-
-        return {
-            "status": "sent",
-            "message_id": message_id,
-            "flow_token": flow_token,
-        }
-
-    def send_post_purchase_summary(
+    def send_template(
         self,
+        key: str,
         phone_number: str,
-        customer_name: str,
-        points_balance: int,
-        transaction_id: str,
-        quick_replies: List[Dict[str, Any]],
+        variables: Optional[Dict[str, Any]] = None,
+        dynamic_buttons: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         recipient = self.format_recipient_phone(phone_number)
-        body_text = (
-            f"Ciao {customer_name}, grazie per il tuo acquisto! "
-            f"Il tuo nuovo saldo fedeltà è di {points_balance} punti."
+        payload = render(
+            key=key,
+            to=recipient,
+            variables=variables,
+            dynamic_buttons=dynamic_buttons,
         )
-
-        buttons = []
-        for qr in (quick_replies or [])[:3]:
-            code = str(qr.get("code", "")).strip()
-            label = str(qr.get("label") or code).strip()[:20]
-            if code:
-                buttons.append(
-                    {
-                        "type": "reply",
-                        "reply": {
-                            "id": f"REDEEM_TIER:{code}",
-                            "title": label,
-                        },
-                    }
-                )
-
-        if buttons:
-            payload: Dict[str, Any] = {
-                "messaging_product": "whatsapp",
-                "to": recipient,
-                "type": "interactive",
-                "interactive": {
-                    "type": "button",
-                    "body": {"text": body_text},
-                    "action": {"buttons": buttons},
-                },
-            }
-        else:
-            payload = {
-                "messaging_product": "whatsapp",
-                "to": recipient,
-                "type": "text",
-                "text": {"body": body_text},
-            }
-
         resp_data = self._post_graph_messages(payload)
         messages = resp_data.get("messages")
         message_id = (
@@ -465,105 +399,19 @@ class MetaCloudWhatsAppProvider(WhatsAppProvider):
 
         logger.log_execution(
             "whatsapp_service",
-            "meta_send_post_purchase_summary",
+            f"meta_send_{key}",
             "ok",
             phone_number=phone_number,
             recipient=recipient,
             message_id=message_id,
-            points_balance=points_balance,
-            transaction_id=transaction_id,
+            template_key=key,
         )
 
         return {
             "status": "sent",
             "message_id": message_id,
-            "points_balance": points_balance,
-            "quick_replies": list(quick_replies),
-        }
-
-    def send_redemption_otp(
-        self,
-        phone_number: str,
-        otp_code: str,
-        tier_code: str,
-        tier_label: str,
-    ) -> Dict[str, Any]:
-        recipient = self.format_recipient_phone(phone_number)
-        body_text = (
-            f"Ecco il tuo codice OTP per lo sconto ({tier_label}): {otp_code}\n"
-            f"Comunicalo in cassa al prossimo acquisto."
-        )
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": recipient,
-            "type": "text",
-            "text": {"body": body_text},
-        }
-
-        resp_data = self._post_graph_messages(payload)
-        messages = resp_data.get("messages")
-        message_id = (
-            messages[0].get("id")
-            if isinstance(messages, list) and messages and isinstance(messages[0], dict)
-            else f"wamid.meta.{uuid.uuid4()}"
-        )
-
-        logger.log_execution(
-            "whatsapp_service",
-            "meta_send_redemption_otp",
-            "ok",
-            phone_number=phone_number,
-            recipient=recipient,
-            message_id=message_id,
-            tier_code=tier_code,
-        )
-
-        return {
-            "status": "sent",
-            "message_id": message_id,
-            "otp_code": otp_code,
-            "tier_code": tier_code,
-        }
-
-    def send_onboarding_confirmation(
-        self,
-        phone_number: str,
-        customer_name: str,
-    ) -> Dict[str, Any]:
-        recipient = self.format_recipient_phone(phone_number)
-        body_text = (
-            f"Benvenuto a bordo, {customer_name}! 💙\n\n"
-            f"Il tuo profilo fedeltà La Triestina è ufficialmente attivo."
-        )
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": recipient,
-            "type": "text",
-            "text": {"body": body_text},
-        }
-
-        resp_data = self._post_graph_messages(payload)
-        messages = resp_data.get("messages")
-        message_id = (
-            messages[0].get("id")
-            if isinstance(messages, list) and messages and isinstance(messages[0], dict)
-            else f"wamid.meta.{uuid.uuid4()}"
-        )
-
-        logger.log_execution(
-            "whatsapp_service",
-            "meta_send_onboarding_confirmation",
-            "ok",
-            phone_number=phone_number,
-            recipient=recipient,
-            message_id=message_id,
-            customer_name=customer_name,
-        )
-
-        return {
-            "status": "sent",
-            "message_id": message_id,
-            "customer_name": customer_name,
+            "template_key": key,
+            "payload": payload,
         }
 
 

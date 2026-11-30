@@ -2,20 +2,22 @@
 src/routers/customers_router.py
 -------------------------------
 CRM Customers router:
-- Phase 2: WhatsApp Onboarding, Resend Flow, and Mock Flow Completion.
-- Phase 3: Customer Search, Full Profile Detail with KPIs, Demographic/Consent Patch,
+- WhatsApp Onboarding, Resend Flow, Mock Flow Completion, and Mock 2-Step WhatsApp Tap Simulator.
+- Customer Search, Full Profile Detail with KPIs & `customer_discounts`, Demographic/Consent Patch,
   Admin Manual Points Adjustment, GDPR Anonymization, and Profile Merge.
 """
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from src.core.auth import get_current_user, require_cassa_or_admin
+from src.core.config import settings
 from src.core.database import get_db
 from src.core.logger import get_logger
 from src.core.request_context import AuthUser
 from src.models.crm import CustomerStatus
+from src.repositories.crm_repo import crm_customer_repo
 from src.schemas.crm import (
     CustomerDetailOut,
     CustomerListItemOut,
@@ -25,15 +27,16 @@ from src.schemas.crm import (
     CustomerOut,
     CustomerPatchRequest,
     CustomerPointsAdjustmentRequest,
+    MockWhatsAppTapRequest,
+    MockWhatsAppTapResponse,
     WhatsAppFlowCompletionPayload,
-    WhatsAppQuickReplyPayload,
-    WhatsAppQuickReplyResponse,
 )
 from src.services import customer_onboarding_service, loyalty_service
 from src.services.customer_onboarding_service import (
     CustomerAlreadyExistsError,
     CustomerNotFoundError,
 )
+from src.services.whatsapp_service import mock_whatsapp_provider
 
 logger = get_logger()
 
@@ -62,10 +65,7 @@ def list_customers(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(get_current_user),
 ):
-    """
-    Searches and filters CRM customers, including dynamically calculated `points_balance`
-    and `is_birthday_window_active` for each profile.
-    """
+    """Searches and filters CRM customers, including dynamically calculated `points_balance`."""
     try:
         return loyalty_service.list_customers(
             db=db,
@@ -92,12 +92,7 @@ def start_customer_onboarding(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Initiates customer onboarding via WhatsApp Flow from the cash register:
-    - 201 Created: new PENDING_ONBOARDING customer created and Flow sent.
-    - 200 OK: existing PENDING_ONBOARDING customer token regenerated, TTL extended +72h, Flow resent.
-    - 409 Conflict: phone number already belongs to an ACTIVE or INACTIVE_EXPIRED customer.
-    """
+    """Initiates customer onboarding via WhatsApp Flow from the cash register."""
     try:
         customer, delivery, is_resent = customer_onboarding_service.initiate_onboarding(
             db=db,
@@ -139,10 +134,7 @@ def merge_customer_profiles(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Cassa/Admin operation: merges `source_customer_id` into `target_customer_id` by reassigning
-    all transactions and loyalty ledger entries to the target profile and deleting the source profile.
-    """
+    """Cassa/Admin operation: merges `source_customer_id` into `target_customer_id`."""
     try:
         return loyalty_service.merge_customers(db=db, payload=payload)
     except CustomerNotFoundError as exc:
@@ -170,11 +162,7 @@ def get_customer_detail(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(get_current_user),
 ):
-    """
-    Returns full customer profile including demographics, GDPR consents, `points_balance`,
-    KPIs (`total_spent`, `transactions_count`, `avg_ticket`), transactions with `excel_sales`
-    lines and PIM metadata, and `loyalty_point_ledger` history.
-    """
+    """Returns full customer profile including KPIs, `discounts`, transactions, and ledger."""
     try:
         return loyalty_service.get_customer_detail(db=db, customer_id=customer_id)
     except CustomerNotFoundError as exc:
@@ -198,11 +186,7 @@ def update_customer_profile(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Cassa/Admin operation: updates customer demographic data (`first_name`, `last_name`,
-    `birth_date`, `address`, `phone_number`) and GDPR consent flags (`consent_marketing`,
-    `consent_profiling`).
-    """
+    """Cassa/Admin operation: updates customer demographic data and GDPR consent flags."""
     try:
         return loyalty_service.update_customer(
             db=db,
@@ -245,9 +229,7 @@ def adjust_customer_points(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Cassa/Admin operation: inserts an immutable `ADMIN_ADJUSTMENT` entry into `loyalty_point_ledger`.
-    """
+    """Cassa/Admin operation: inserts an immutable `ADMIN_ADJUSTMENT` entry into `loyalty_point_ledger`."""
     try:
         return loyalty_service.adjust_customer_points(
             db=db,
@@ -279,11 +261,7 @@ def anonymize_customer_profile(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Cassa/Admin GDPR Right-to-be-Forgotten operation: anonymizes personal data,
-    zeroes out any positive points balance via a closing ledger entry, and preserves
-    associated `transactions` and `excel_sales`.
-    """
+    """Cassa/Admin GDPR Right-to-be-Forgotten operation."""
     try:
         return loyalty_service.anonymize_customer(db=db, customer_id=customer_id)
     except CustomerNotFoundError as exc:
@@ -311,9 +289,7 @@ def resend_customer_onboarding_whatsapp(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Re-sends the WhatsApp Flow to a PENDING_ONBOARDING customer and resets their 72h TTL.
-    """
+    """Re-sends the WhatsApp Flow to a PENDING_ONBOARDING customer and resets their 72h TTL."""
     try:
         customer, delivery = customer_onboarding_service.resend_onboarding_whatsapp(
             db=db,
@@ -350,10 +326,12 @@ def mock_complete_customer_onboarding(
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
-    """
-    Development/Test helper with Mock WABA: simulates the customer submitting the WhatsApp Flow
-    by internally generating and HMAC-signing the webhook payload and invoking the webhook logic.
-    """
+    """Development/Test helper with Mock WABA: simulates WhatsApp Flow onboarding submission."""
+    if (settings.WHATSAPP_PROVIDER or "").strip().lower() != "mock":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Il simulatore WhatsApp è disponibile solo con WHATSAPP_PROVIDER='mock'.",
+        )
     try:
         customer = customer_onboarding_service.simulate_mock_onboarding_completion(
             db=db,
@@ -378,26 +356,29 @@ def mock_complete_customer_onboarding(
 
 
 @router.post(
-    "/{customer_id}/mock-quick-reply-otp",
-    response_model=WhatsAppQuickReplyResponse,
+    "/{customer_id}/mock-whatsapp-tap",
+    response_model=MockWhatsAppTapResponse,
     status_code=status.HTTP_200_OK,
 )
-def mock_quick_reply_redemption_otp(
+def mock_whatsapp_tap(
     customer_id: str,
-    payload: WhatsAppQuickReplyPayload,
+    payload: MockWhatsAppTapRequest,
     db: Session = Depends(get_db),
     current_user: AuthUser = Depends(require_cassa_or_admin),
 ):
     """
-    Development/Test helper with Mock WABA: simulates the customer tapping a discount Quick Reply
-    button in WhatsApp, generating and saving a 6-digit redemption OTP on the customer profile.
+    Development/Test helper (enabled ONLY when `WHATSAPP_PROVIDER == 'mock'`):
+    Simulates a customer tapping either `"SHOW_DISCOUNTS"` or `"DISC:<code>"` in WhatsApp
+    by generating an HMAC-signed webhook payload and running the full webhook pipeline.
     """
     try:
-        return customer_onboarding_service.simulate_mock_quick_reply_otp(
+        return customer_onboarding_service.simulate_mock_whatsapp_tap(
             db=db,
             customer_id=customer_id,
-            discount_rule_code=payload.discount_rule_code,
+            button_payload=payload.button_payload,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except CustomerNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except ValueError as exc:
@@ -405,10 +386,42 @@ def mock_quick_reply_redemption_otp(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except Exception as exc:
         db.rollback()
-        logger.log_execution(
-            "customers_router", "mock_quick_reply_redemption_otp", "err", exc=exc
-        )
+        logger.log_execution("customers_router", "mock_whatsapp_tap", "err", exc=exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(exc),
         )
+
+
+@router.get(
+    "/{customer_id}/mock-outbox",
+    response_model=Dict[str, Any],
+    status_code=status.HTTP_200_OK,
+)
+def get_customer_mock_outbox(
+    customer_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthUser = Depends(require_cassa_or_admin),
+):
+    """
+    Development/Test helper (enabled ONLY when `WHATSAPP_PROVIDER == 'mock'`):
+    Returns the recent simulated WhatsApp messages delivered to this customer's phone number.
+    """
+    if (settings.WHATSAPP_PROVIDER or "").strip().lower() != "mock":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="L'outbox simulato WhatsApp è disponibile solo con WHATSAPP_PROVIDER='mock'.",
+        )
+    customer = crm_customer_repo.get(db, customer_id)
+    if not customer:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Cliente '{customer_id}' non trovato",
+        )
+    phone = (customer.phone_number or "").strip()
+    msgs = [
+        m
+        for m in mock_whatsapp_provider.outbox
+        if phone and (m.get("phone_number") == phone or str(m.get("to") or "").endswith(phone))
+    ]
+    return {"status": "ok", "messages": msgs[-20:]}

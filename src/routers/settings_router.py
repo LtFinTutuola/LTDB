@@ -18,6 +18,9 @@ from src.core.request_context import AuthUser
 from src.schemas.settings import (
     ExcelSettingsResponse,
     ExcelSettingsUpdateRequest,
+    LoyaltyRedemptionTierSchema,
+    LoyaltySettingsResponse,
+    LoyaltySettingsUpdateRequest,
     SettingsResponse,
     SettingsUpdateRequest,
     normalize_excel_column_letter,
@@ -50,7 +53,6 @@ def _apply_excel_settings_and_enqueue_commands(
     new_code_col: str,
     new_phone_col: str,
     new_status_col: str,
-    new_otp_col: str,
 ) -> None:
     """
     Mutates `cfg` with updated Excel settings, syncs in-memory `settings`, and enqueues
@@ -60,19 +62,16 @@ def _apply_excel_settings_and_enqueue_commands(
     old_code_col = str(cfg.get("excel_code_column", "N") or "N").strip().upper()
     old_phone_col = str(cfg.get("excel_phone_column", "O") or "O").strip().upper()
     old_status_col = str(cfg.get("excel_status_column", "P") or "P").strip().upper()
-    old_otp_col = str(cfg.get("excel_otp_column", "Q") or "Q").strip().upper()
 
     cfg["excel_file_path"] = new_excel_path
     cfg["excel_code_column"] = new_code_col
     cfg["excel_phone_column"] = new_phone_col
     cfg["excel_status_column"] = new_status_col
-    cfg["excel_otp_column"] = new_otp_col
 
     settings.EXCEL_FILE_PATH = new_excel_path.replace("{BASE_DIR}", str(BASE_DIR))
     settings.EXCEL_CODE_COLUMN = new_code_col
     settings.EXCEL_PHONE_COLUMN = new_phone_col
     settings.EXCEL_STATUS_COLUMN = new_status_col
-    settings.EXCEL_OTP_COLUMN = new_otp_col
 
     if new_excel_path and new_excel_path != old_excel_path:
         excel_synchronization_service.enqueue_agent_command({
@@ -87,8 +86,6 @@ def _apply_excel_settings_and_enqueue_commands(
         changed_cols["excel_phone_column"] = new_phone_col
     if new_status_col and new_status_col != old_status_col:
         changed_cols["excel_status_column"] = new_status_col
-    if new_otp_col and new_otp_col != old_otp_col:
-        changed_cols["excel_otp_column"] = new_otp_col
 
     if changed_cols:
         excel_synchronization_service.enqueue_agent_command({
@@ -101,9 +98,7 @@ def _apply_excel_settings_and_enqueue_commands(
 def get_settings(
     _admin: AuthUser = Depends(require_admin),
 ):
-    """
-    Retrieve current configurable settings from config.yaml and gemini.yaml (Admin only).
-    """
+    """Retrieve current configurable settings from config.yaml and gemini.yaml (Admin only)."""
     logger.log_execution("settings_router", "get_settings", "ok")
     try:
         cfg = _read_yaml(CONFIG_YAML_PATH)
@@ -115,7 +110,6 @@ def get_settings(
             excel_code_column=str(cfg.get("excel_code_column", "N") or "N"),
             excel_phone_column=str(cfg.get("excel_phone_column", "O") or "O"),
             excel_status_column=str(cfg.get("excel_status_column", "P") or "P"),
-            excel_otp_column=str(cfg.get("excel_otp_column", "Q") or "Q"),
             api_key=str(gem.get("api_key", "")),
             codes_deduction_agent_model=str(gem.get("codes_deduction_agent_model", "")),
         )
@@ -162,11 +156,19 @@ def update_settings(
             if request.excel_status_column is not None
             else str(cfg.get("excel_status_column", "P") or "P").strip().upper()
         )
-        new_otp_col = (
-            normalize_excel_column_letter(request.excel_otp_column, "Colonna codici sconto")
-            if request.excel_otp_column is not None
-            else str(cfg.get("excel_otp_column", "Q") or "Q").strip().upper()
-        )
+
+        # Ensure the 3 Excel columns remain distinct
+        seen_cols: Dict[str, str] = {}
+        for label, val in [
+            ("Colonna codice articolo", new_code_col),
+            ("Colonna numero di telefono", new_phone_col),
+            ("Colonna info cliente", new_status_col),
+        ]:
+            if val in seen_cols:
+                raise ValueError(
+                    f"Conflitto di mappatura Excel: '{label}' e '{seen_cols[val]}' non possono usare la stessa colonna '{val}'."
+                )
+            seen_cols[val] = label
 
         _apply_excel_settings_and_enqueue_commands(
             cfg=cfg,
@@ -174,7 +176,6 @@ def update_settings(
             new_code_col=new_code_col,
             new_phone_col=new_phone_col,
             new_status_col=new_status_col,
-            new_otp_col=new_otp_col,
         )
         _write_yaml(CONFIG_YAML_PATH, cfg)
 
@@ -192,7 +193,6 @@ def update_settings(
             excel_code_column=cfg["excel_code_column"],
             excel_phone_column=cfg["excel_phone_column"],
             excel_status_column=cfg["excel_status_column"],
-            excel_otp_column=cfg["excel_otp_column"],
             api_key=gem["api_key"],
             codes_deduction_agent_model=gem["codes_deduction_agent_model"],
         )
@@ -225,7 +225,6 @@ def get_excel_settings(
             excel_code_column=str(cfg.get("excel_code_column", "N") or "N").strip().upper(),
             excel_phone_column=str(cfg.get("excel_phone_column", "O") or "O").strip().upper(),
             excel_status_column=str(cfg.get("excel_status_column", "P") or "P").strip().upper(),
-            excel_otp_column=str(cfg.get("excel_otp_column", "Q") or "Q").strip().upper(),
         )
     except Exception as exc:
         logger.log_execution("settings_router", "get_excel_settings_error", "err", exc=exc)
@@ -253,7 +252,6 @@ def update_excel_settings(
             new_code_col=request.excel_code_column,
             new_phone_col=request.excel_phone_column,
             new_status_col=request.excel_status_column,
-            new_otp_col=request.excel_otp_column,
         )
         _write_yaml(CONFIG_YAML_PATH, cfg)
 
@@ -263,7 +261,6 @@ def update_excel_settings(
             excel_code_column=cfg["excel_code_column"],
             excel_phone_column=cfg["excel_phone_column"],
             excel_status_column=cfg["excel_status_column"],
-            excel_otp_column=cfg["excel_otp_column"],
         )
     except HTTPException:
         raise
@@ -272,4 +269,154 @@ def update_excel_settings(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Impossibile salvare le impostazioni Excel: {str(exc)}",
+        )
+
+
+@router.get("/loyalty", response_model=LoyaltySettingsResponse)
+def get_loyalty_settings(
+    _admin: AuthUser = Depends(require_admin),
+):
+    """Retrieve Loyalty program & discount redemption tiers configuration (Admin only)."""
+    logger.log_execution("settings_router", "get_loyalty_settings", "ok")
+    try:
+        cfg = _read_yaml(CONFIG_YAML_PATH)
+        loyalty_cfg = cfg.get("loyalty") or {}
+        raw_tiers = loyalty_cfg.get("redemption_tiers")
+        if raw_tiers is None:
+            raw_tiers = settings.LOYALTY_REDEMPTION_TIERS or []
+
+        tiers = [
+            LoyaltyRedemptionTierSchema(
+                code=str(t.get("code", "")),
+                points_required=int(t.get("points_required", 1)),
+                discount_type=str(t.get("discount_type", "PERCENTAGE")).upper(),
+                discount_value=float(t.get("discount_value", 5.0)),
+                max_discount_amount=(
+                    float(t["max_discount_amount"])
+                    if t.get("max_discount_amount") is not None
+                    else None
+                ),
+                button_label=str(t.get("button_label") or t.get("label") or "")[:20],
+                display_text=str(t.get("display_text") or t.get("label") or ""),
+                active=bool(t.get("active", True)),
+            )
+            for t in raw_tiers
+            if isinstance(t, dict) and t.get("code")
+        ]
+
+        return LoyaltySettingsResponse(
+            earning_euro_per_point=float(
+                loyalty_cfg.get("earning_euro_per_point", settings.LOYALTY_EARNING_EURO_PER_POINT)
+            ),
+            birthday_multiplier=int(
+                loyalty_cfg.get("birthday_multiplier", settings.LOYALTY_BIRTHDAY_MULTIPLIER)
+            ),
+            birthday_window_days=int(
+                loyalty_cfg.get("birthday_window_days", settings.LOYALTY_BIRTHDAY_WINDOW_DAYS)
+            ),
+            max_discount_buttons=int(
+                loyalty_cfg.get("max_discount_buttons", settings.LOYALTY_MAX_DISCOUNT_BUTTONS)
+            ),
+            redemption_window_seconds=int(
+                loyalty_cfg.get("redemption_window_seconds", settings.LOYALTY_REDEMPTION_WINDOW_SECONDS)
+            ),
+            pending_confirmation_timeout_seconds=int(
+                loyalty_cfg.get(
+                    "pending_confirmation_timeout_seconds",
+                    settings.LOYALTY_PENDING_CONFIRMATION_TIMEOUT_SECONDS,
+                )
+            ),
+            manual_window_max_minutes=int(
+                loyalty_cfg.get("manual_window_max_minutes", settings.LOYALTY_MANUAL_WINDOW_MAX_MINUTES)
+            ),
+            redemption_tiers=tiers,
+        )
+    except Exception as exc:
+        logger.log_execution("settings_router", "get_loyalty_settings_error", "err", exc=exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Impossibile leggere le impostazioni del programma fedeltà: {str(exc)}",
+        )
+
+
+@router.put("/loyalty", response_model=LoyaltySettingsResponse)
+def update_loyalty_settings(
+    request: LoyaltySettingsUpdateRequest,
+    _admin: AuthUser = Depends(require_admin),
+):
+    """
+    Update Loyalty program parameters & discount redemption tiers in config.yaml (Admin only)
+    and hot-reload in-memory `settings` without requiring a server restart.
+    """
+    logger.log_execution("settings_router", "update_loyalty_settings_request", "ok")
+    try:
+        cfg = _read_yaml(CONFIG_YAML_PATH)
+        serialized_tiers = []
+        for t in request.redemption_tiers:
+            tier_dict: Dict[str, Any] = {
+                "code": t.code,
+                "points_required": int(t.points_required),
+                "discount_type": t.discount_type,
+                "discount_value": float(t.discount_value),
+            }
+            if t.max_discount_amount is not None:
+                tier_dict["max_discount_amount"] = float(t.max_discount_amount)
+            tier_dict["button_label"] = t.button_label
+            tier_dict["display_text"] = t.display_text
+            tier_dict["active"] = bool(t.active)
+            serialized_tiers.append(tier_dict)
+
+        loyalty_cfg = dict(cfg.get("loyalty") or {})
+        loyalty_cfg["earning_euro_per_point"] = float(request.earning_euro_per_point)
+        loyalty_cfg["birthday_multiplier"] = int(request.birthday_multiplier)
+        loyalty_cfg["birthday_window_days"] = int(request.birthday_window_days)
+        loyalty_cfg["max_discount_buttons"] = int(request.max_discount_buttons)
+        loyalty_cfg["redemption_window_seconds"] = int(request.redemption_window_seconds)
+        loyalty_cfg["pending_confirmation_timeout_seconds"] = int(
+            request.pending_confirmation_timeout_seconds
+        )
+        loyalty_cfg["manual_window_max_minutes"] = int(request.manual_window_max_minutes)
+        loyalty_cfg["redemption_tiers"] = serialized_tiers
+        cfg["loyalty"] = loyalty_cfg
+
+        _write_yaml(CONFIG_YAML_PATH, cfg)
+
+        # Hot-reload in-memory settings
+        settings.LOYALTY_EARNING_EURO_PER_POINT = float(request.earning_euro_per_point)
+        settings.LOYALTY_BIRTHDAY_MULTIPLIER = int(request.birthday_multiplier)
+        settings.LOYALTY_BIRTHDAY_WINDOW_DAYS = int(request.birthday_window_days)
+        settings.LOYALTY_MAX_DISCOUNT_BUTTONS = int(request.max_discount_buttons)
+        settings.LOYALTY_REDEMPTION_WINDOW_SECONDS = int(request.redemption_window_seconds)
+        settings.LOYALTY_PENDING_CONFIRMATION_TIMEOUT_SECONDS = int(
+            request.pending_confirmation_timeout_seconds
+        )
+        settings.LOYALTY_MANUAL_WINDOW_MAX_MINUTES = int(request.manual_window_max_minutes)
+        settings.LOYALTY_REDEMPTION_TIERS = serialized_tiers
+
+        logger.log_execution(
+            "settings_router",
+            "update_loyalty_settings_success",
+            "ok",
+            tiers_count=len(serialized_tiers),
+        )
+        return LoyaltySettingsResponse(
+            earning_euro_per_point=request.earning_euro_per_point,
+            birthday_multiplier=request.birthday_multiplier,
+            birthday_window_days=request.birthday_window_days,
+            max_discount_buttons=request.max_discount_buttons,
+            redemption_window_seconds=request.redemption_window_seconds,
+            pending_confirmation_timeout_seconds=request.pending_confirmation_timeout_seconds,
+            manual_window_max_minutes=request.manual_window_max_minutes,
+            redemption_tiers=request.redemption_tiers,
+        )
+    except ValueError as val_exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(val_exc),
+        )
+    except Exception as exc:
+        logger.log_execution("settings_router", "update_loyalty_settings_error", "err", exc=exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Impossibile salvare le impostazioni del programma fedeltà: {str(exc)}",
         )

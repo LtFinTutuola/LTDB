@@ -138,9 +138,15 @@
             <span class="kpi-card__value" id="kpi-avg-ticket">€ 0,00</span>
           </div>
         </div>
+      </div>
 
-        <!-- Contextual Onboarding / Mock Simulator Box (cassa & admin only) -->
+      <!-- Resizable Contextual Discounts / Onboarding Panel -->
+      <div class="detail-contextual-pane" id="detail-contextual-pane" style="display: none;">
         <div id="detail-contextual-actions" style="display: none;"></div>
+      </div>
+      <div class="detail-vertical-resizer" id="customers-discounts-resizer" style="display: none;"
+        title="Trascina su o giù per ridimensionare il pannello sconti">
+        <span class="detail-vertical-resizer__handle"></span>
       </div>
 
       <!-- Detail Internal Tabs -->
@@ -195,13 +201,13 @@
 
             <div
               style="display: flex; flex-direction: column; gap: 8px; padding-top: 4px; border-top: 1px solid var(--border-color);">
-              <label class="crm-checkbox-row">
-                <input type="checkbox" id="edit-consent-marketing">
-                <span>Consenso comunicazioni promozionali e marketing (WhatsApp/SMS)</span>
+              <label class="crm-checkbox-row" style="opacity: 0.85; cursor: not-allowed;" title="Consenso gestito esclusivamente dal cliente tramite WhatsApp">
+                <input type="checkbox" id="edit-consent-marketing" disabled>
+                <span>Consenso comunicazioni promozionali e marketing (WhatsApp/SMS) <em style="color: var(--text-muted); font-size: 11px;">(sola lettura)</em></span>
               </label>
-              <label class="crm-checkbox-row">
-                <input type="checkbox" id="edit-consent-profiling">
-                <span>Consenso analisi preferenze d'acquisto e profilazione offerte</span>
+              <label class="crm-checkbox-row" style="opacity: 0.85; cursor: not-allowed;" title="Consenso gestito esclusivamente dal cliente tramite WhatsApp">
+                <input type="checkbox" id="edit-consent-profiling" disabled>
+                <span>Consenso analisi preferenze d'acquisto e profilazione offerte <em style="color: var(--text-muted); font-size: 11px;">(sola lettura)</em></span>
               </label>
               <div id="edit-consent-timestamp" style="font-size: 11px; color: var(--text-muted);"></div>
             </div>

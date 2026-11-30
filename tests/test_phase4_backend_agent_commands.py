@@ -31,19 +31,18 @@ from scripts.excel_agent.ltdb_forwarder import (
 from src.main import app
 import src.routers.settings_router as settings_router
 from src.services import excel_synchronization_service
+from src.services.transaction_window_service import cancel_all_window_timers
 
 
 @pytest.fixture(autouse=True)
 def _clean_agent_queues():
-    """Ensures in-memory Edge Agent command queue, async updates, and diagnostic status are clean."""
+    """Ensures in-memory Edge Agent command queue, window timers, and diagnostic status are clean."""
     excel_synchronization_service.clear_agent_commands()
-    excel_synchronization_service.clear_async_row_updates()
     excel_synchronization_service.reset_agent_status()
-    excel_synchronization_service.cancel_all_post_purchase_timers()
+    cancel_all_window_timers()
     yield
-    excel_synchronization_service.cancel_all_post_purchase_timers()
+    cancel_all_window_timers()
     excel_synchronization_service.clear_agent_commands()
-    excel_synchronization_service.clear_async_row_updates()
     excel_synchronization_service.reset_agent_status()
 
 
@@ -280,7 +279,7 @@ def test_end_to_end_backend_force_sync_and_forwarder_execution(client, tmp_path)
         rows,
         timeout,
         logger,
-        out_row_updates=None,
+        out_full_state=None,
         agent_status=None,
         out_agent_commands=None,
     ):
@@ -291,9 +290,9 @@ def test_end_to_end_backend_force_sync_and_forwarder_execution(client, tmp_path)
         resp = client.post(push_endpoint, json=payload)
         assert resp.status_code == 200
         data = resp.json()
-        if out_row_updates is not None:
-            out_row_updates.extend(data.get("row_updates", []))
-            out_row_updates.extend(data.get("async_row_updates", []))
+        if out_full_state is not None and isinstance(data.get("full_state"), dict):
+            out_full_state.clear()
+            out_full_state.update(data["full_state"])
         if out_agent_commands is not None:
             out_agent_commands.extend(data.get("agent_commands", []))
         return data["confirmed_row_indexes"]

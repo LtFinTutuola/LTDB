@@ -3,7 +3,20 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import Boolean, Date, DateTime, Enum, ForeignKey, Integer, Numeric, String, func
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.models.base import Base, TimestampMixin, UUIDMixin
@@ -26,6 +39,21 @@ class CustomerIdentificationStatus(str, enum.Enum):
 
     IDENTIFICATION_PENDING = "IDENTIFICATION_PENDING"
     IDENTIFICATION_CONFIRMED = "IDENTIFICATION_CONFIRMED"
+
+
+class CustomerDiscountStatus(str, enum.Enum):
+    """Lifecycle status of a pre-activated customer discount record."""
+
+    AVAILABLE = "AVAILABLE"
+    UNAVAILABLE = "UNAVAILABLE"
+    REDEEMED = "REDEEMED"
+
+
+class TransactionWindowMode(str, enum.Enum):
+    """Closing mode of the discount redemption window on a Transaction."""
+
+    AUTO_TIMER = "AUTO_TIMER"
+    MANUAL = "MANUAL"
 
 
 class LoyaltyLedgerReason(str, enum.Enum):
@@ -66,8 +94,6 @@ class Customer(Base, UUIDMixin, TimestampMixin):
     whatsapp_flow_token: Mapped[Optional[str]] = mapped_column(
         String(128), index=True, nullable=True
     )
-    redemption_otp_code: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
-    redemption_rule_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     last_purchase_date: Mapped[Optional[date]] = mapped_column(Date, index=True, nullable=True)
     retention_expires_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime, index=True, nullable=True
@@ -79,6 +105,9 @@ class Customer(Base, UUIDMixin, TimestampMixin):
     )
     loyalty_ledger_entries: Mapped[List["LoyaltyPointLedger"]] = relationship(
         "LoyaltyPointLedger", back_populates="customer", cascade="all, delete-orphan"
+    )
+    discounts: Mapped[List["CustomerDiscount"]] = relationship(
+        "CustomerDiscount", back_populates="customer", cascade="all, delete-orphan"
     )
 
 
@@ -104,6 +133,17 @@ class Transaction(Base, UUIDMixin, TimestampMixin):
         default=CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED,
     )
 
+    window_mode: Mapped[TransactionWindowMode] = mapped_column(
+        Enum(TransactionWindowMode, validate_strings=True),
+        nullable=False,
+        default=TransactionWindowMode.AUTO_TIMER,
+    )
+    window_opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    window_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True, nullable=True)
+    close_reason: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    post_purchase_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
     # Relationships
     customer: Mapped[Optional["Customer"]] = relationship(
         "Customer", back_populates="transactions"
@@ -113,6 +153,61 @@ class Transaction(Base, UUIDMixin, TimestampMixin):
     )
     loyalty_ledger_entries: Mapped[List["LoyaltyPointLedger"]] = relationship(
         "LoyaltyPointLedger", back_populates="transaction"
+    )
+    redeemed_discount: Mapped[Optional["CustomerDiscount"]] = relationship(
+        "CustomerDiscount", back_populates="transaction", uselist=False
+    )
+
+
+class CustomerDiscount(Base, UUIDMixin, TimestampMixin):
+    """Registry of pre-activated loyalty discounts unlocked by a customer via WhatsApp."""
+
+    __tablename__ = "customer_discounts"
+    __table_args__ = (
+        UniqueConstraint("transaction_id", name="uq_customer_discounts_transaction"),
+        Index(
+            "uq_customer_discounts_open",
+            "customer_id",
+            "discount_rule_code",
+            unique=True,
+            sqlite_where=text("status IN ('AVAILABLE', 'UNAVAILABLE')"),
+        ),
+    )
+
+    customer_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey(
+            "customers.id",
+            name="fk_customer_discounts_customer_id_customers",
+            ondelete="CASCADE",
+        ),
+        index=True,
+        nullable=False,
+    )
+    discount_rule_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    display_text: Mapped[str] = mapped_column(String(255), nullable=False)
+    points_required: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[CustomerDiscountStatus] = mapped_column(
+        Enum(CustomerDiscountStatus, validate_strings=True),
+        nullable=False,
+        default=CustomerDiscountStatus.AVAILABLE,
+    )
+    transaction_id: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey(
+            "transactions.id",
+            name="fk_customer_discounts_transaction_id_transactions",
+            ondelete="SET NULL",
+        ),
+        index=True,
+        nullable=True,
+    )
+    redeemed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    # Relationships
+    customer: Mapped["Customer"] = relationship("Customer", back_populates="discounts")
+    transaction: Mapped[Optional["Transaction"]] = relationship(
+        "Transaction", back_populates="redeemed_discount"
     )
 
 
@@ -132,6 +227,16 @@ class LoyaltyPointLedger(Base, UUIDMixin):
         ForeignKey(
             "transactions.id",
             name="fk_loyalty_ledger_transaction_id_transactions",
+            ondelete="SET NULL",
+        ),
+        index=True,
+        nullable=True,
+    )
+    customer_discount_id: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey(
+            "customer_discounts.id",
+            name="fk_loyalty_ledger_customer_discount_id",
             ondelete="SET NULL",
         ),
         index=True,

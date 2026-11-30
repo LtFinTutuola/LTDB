@@ -2,24 +2,30 @@
 scripts/excel_agent/ltdb_forwarder.py
 --------------------------------------
 Lightweight standalone Edge Forwarder for LTDB.
-Designed for Python 3.12 (x86) on Windows.
+Designed for Python 3.12 (x86) on Windows and macOS development environments.
 
-Dependencies:
-  - openpyxl (pure-Python)
-  - Python standard library (urllib, hashlib, json, logging, os, time, datetime, pathlib)
+Synchronization model (Declarative `full_state`, D1):
+- Reads valued Excel rows (`start_row..698`, stopping when A..I are all empty) and pushes
+  delta + pending confirmation rows to LTDB (`/api/v1/excel-synchronization/push-batch`).
+- Sends `applied_state_hash` inside `agent_status` on every push and control poll.
+- Applies LTDB's declarative `full_state` strictly to managed columns ONLY
+  (`Col A`, `Col B..I`, `Col L`, `code_column`, `phone_column`, `status_column`) and
+  NEVER beyond the valued rows present in `full_state["rows"]`.
+- Protects unsynced `LTDB_UI` rows with a pre-write guard so concurrent cashier typing
+  in Excel is never overwritten.
 """
 
+import hashlib
+import json
+import logging
 import os
 import sys
 import time
-import json
-import hashlib
-import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, Any, List, Optional
-import urllib.request
+from typing import Any, Dict, List, Optional, Set
 import urllib.error
+import urllib.request
 
 try:
     import openpyxl
@@ -51,7 +57,7 @@ def get_file_mtime(file_path: Optional[Path]) -> Optional[float]:
 def create_agent_state(initial_time: Optional[float] = None) -> Dict[str, Any]:
     """
     Creates the single-thread runtime state dictionary used across 0.5s ticks
-    to track file mtime (Macro-Area 3) and Dual-Timer / remote command state (Macro-Area 4).
+    to track file mtime, `applied_state_hash`, and Dual-Timer / remote command state.
     """
     now = float(initial_time) if initial_time is not None else time.time()
     return {
@@ -61,6 +67,7 @@ def create_agent_state(initial_time: Optional[float] = None) -> Dict[str, Any]:
         "last_push_time": now,
         "last_sync_iso": None,
         "force_sync_requested": False,
+        "applied_state_hash": None,
         "cached_rows_by_idx": {},
     }
 
@@ -76,7 +83,6 @@ def setup_logging(base_dir: Path) -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-    # Avoid adding duplicate handlers if re-initialized
     if not logger.handlers:
         file_handler = logging.FileHandler(str(log_file), encoding="utf-8")
         file_formatter = logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s")
@@ -111,7 +117,7 @@ def save_local_config(base_dir: Path, config_data: Dict[str, Any]) -> None:
 def fetch_remote_config(base_dir: Path, local_config: Dict[str, Any], logger: logging.Logger) -> Dict[str, Any]:
     """
     Downloads runtime configuration from LTDB cloud.
-    If the cloud is unreachable (Alternative 1B), falls back to local fallback_config.
+    If the cloud is unreachable, falls back to local `fallback_config`.
     """
     base_url = local_config.get("ltdb_base_url", "http://127.0.0.1:8000").rstrip("/")
     endpoint = local_config.get("config_endpoint", "/api/v1/excel-synchronization/agent-config")
@@ -127,30 +133,26 @@ def fetch_remote_config(base_dir: Path, local_config: Dict[str, Any], logger: lo
                 body = json.loads(response.read().decode("utf-8"))
                 remote_data = body.get("data", {})
                 logger.info(f"Remote configuration successfully retrieved: {remote_data}")
-                # Update fallback in local config cache
                 local_config["fallback_config"] = remote_data
                 save_local_config(base_dir, local_config)
                 return remote_data
     except Exception as exc:
         logger.warning(
             f"Could not connect to LTDB at startup ({exc}). "
-            f"Using cached fallback configuration (Alternative 1B): {fallback}"
+            f"Using cached fallback configuration: {fallback}"
         )
 
     return fallback
 
 
 def cleanup_old_files(base_dir: Path, retention_days: int, logger: logging.Logger) -> None:
-    """
-    Deletes state JSON files and log files older than retention_days.
-    """
+    """Deletes state JSON files and log files older than `retention_days`."""
     if retention_days <= 0:
         return
 
     cutoff_date = date.today() - timedelta(days=retention_days)
     logger.info(f"Running retention cleanup (cutoff: {cutoff_date.isoformat()}, retention: {retention_days} days)")
 
-    # 1. State files: state/hashes_YYYY-MM-DD.json
     state_dir = base_dir / "state"
     if state_dir.exists():
         for item in state_dir.glob("hashes_*.json"):
@@ -163,7 +165,6 @@ def cleanup_old_files(base_dir: Path, retention_days: int, logger: logging.Logge
             except ValueError:
                 pass
 
-    # 2. Log files: logs/agent_YYYY-MM-DD.log
     logs_dir = base_dir / "logs"
     if logs_dir.exists():
         for item in logs_dir.glob("agent_*.log"):
@@ -178,9 +179,7 @@ def cleanup_old_files(base_dir: Path, retention_days: int, logger: logging.Logge
 
 
 def is_file_eligible_for_today(file_path: Path, logger: Optional[logging.Logger] = None) -> bool:
-    """
-    Checks Level 1 (path existence) and Level 2 (mtime == today).
-    """
+    """Checks Level 1 (path existence) and Level 2 (`mtime == today`)."""
     try:
         if not file_path.exists():
             if logger:
@@ -209,12 +208,7 @@ def is_file_eligible_for_today(file_path: Path, logger: Optional[logging.Logger]
 
 
 def get_candidate_excel_paths(config: Dict[str, Any]) -> List[Path]:
-    """
-    Returns candidate Excel file paths to check.
-    Checks configured 'excel_file_path' first (if present),
-    followed by the fallback paths ("K:\\Stat € A.xlsx", "K:\\Stat € B.xlsx")
-    regardless of settings.
-    """
+    """Returns candidate Excel file paths to check (configured first, then K: fallbacks)."""
     candidates: List[Path] = []
     configured_str = (config.get("excel_file_path") or "").strip()
     if configured_str:
@@ -229,9 +223,7 @@ def get_candidate_excel_paths(config: Dict[str, Any]) -> List[Path]:
 
 
 def resolve_excel_path(config: Dict[str, Any], logger: Optional[logging.Logger] = None) -> Optional[Path]:
-    """
-    Finds the first eligible Excel file path for today among candidate paths.
-    """
+    """Finds the first eligible Excel file path for today among candidate paths."""
     for candidate in get_candidate_excel_paths(config):
         if is_file_eligible_for_today(candidate, logger):
             return candidate
@@ -241,7 +233,7 @@ def resolve_excel_path(config: Dict[str, Any], logger: Optional[logging.Logger] 
 def _clean_excel_cell_str(val: Any) -> Optional[str]:
     """
     Normalizes an Excel cell value to a stripped string.
-    Handles numeric cells stored as float/int (e.g. phone numbers or 6-digit OTPs like 3401234567.0).
+    Handles numeric cells stored as float/int (e.g. phone numbers like `3401234567.0`).
     """
     if val is None:
         return None
@@ -258,7 +250,7 @@ def _clean_excel_cell_str(val: Any) -> Optional[str]:
 
 
 def compute_row_hash(row: Dict[str, Any]) -> str:
-    """Computes a deterministic SHA-256 hash for an Excel row (including Col O phone and Col Q OTP)."""
+    """Computes a deterministic SHA-256 hash for an Excel row (including Col O phone)."""
     row_idx = row.get("excel_row_index")
     start_val = row.get("starting_price")
     sell_val = row.get("selling_price")
@@ -266,18 +258,17 @@ def compute_row_hash(row: Dict[str, Any]) -> str:
     is_exch = "1" if row.get("is_exchange") else "0"
     raw_code = (row.get("raw_article_code") or "").strip()
     phone_str = (row.get("phone_number") or "").strip()
-    otp_str = (row.get("redemption_otp") or "").strip()
 
     start_str = f"{float(start_val):.2f}" if start_val is not None else ""
     sell_str = f"{float(sell_val):.2f}" if sell_val is not None else ""
     col_str = str(col_idx) if col_idx is not None else ""
 
-    canonical = f"{row_idx}|{start_str}|{sell_str}|{col_str}|{is_exch}|{raw_code}|{phone_str}|{otp_str}"
+    canonical = f"{row_idx}|{start_str}|{sell_str}|{col_str}|{is_exch}|{raw_code}|{phone_str}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def load_daily_state(state_dir: Path, target_date: date) -> Dict[str, str]:
-    """Loads the map of {row_index: row_hash} for the given date."""
+    """Loads the map of `{row_index: row_hash}` for the given date."""
     state_dir.mkdir(parents=True, exist_ok=True)
     state_file = state_dir / f"hashes_{target_date.isoformat()}.json"
     if not state_file.exists():
@@ -290,8 +281,8 @@ def load_daily_state(state_dir: Path, target_date: date) -> Dict[str, str]:
         return {}
 
 
-def load_pending_rows(state_dir: Path, target_date: date) -> set[int]:
-    """Loads the set of excel_row_index values currently in IDENTIFICATION_PENDING state."""
+def load_pending_rows(state_dir: Path, target_date: date) -> Set[int]:
+    """Loads the set of `excel_row_index` values currently in `IDENTIFICATION_PENDING` state."""
     state_dir.mkdir(parents=True, exist_ok=True)
     state_file = state_dir / f"hashes_{target_date.isoformat()}.json"
     if not state_file.exists():
@@ -304,21 +295,43 @@ def load_pending_rows(state_dir: Path, target_date: date) -> set[int]:
         return set()
 
 
+def load_applied_state_hash(state_dir: Path, target_date: date) -> Optional[str]:
+    """Loads the last `applied_state_hash` persisted for `target_date`."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / f"hashes_{target_date.isoformat()}.json"
+    if not state_file.exists():
+        return None
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            val = data.get("applied_state_hash")
+            return str(val) if val else None
+    except Exception:
+        return None
+
+
 def save_daily_state(
     state_dir: Path,
     target_date: date,
     row_hashes: Dict[str, str],
-    pending_rows: Optional[set[int]] = None,
+    pending_rows: Optional[Set[int]] = None,
+    applied_state_hash: Optional[str] = None,
 ) -> None:
-    """Saves the map of row hashes (and optional pending identification rows) atomically."""
+    """Saves the map of row hashes, pending identification rows, and `applied_state_hash` atomically."""
     state_dir.mkdir(parents=True, exist_ok=True)
     state_file = state_dir / f"hashes_{target_date.isoformat()}.json"
     tmp_file = state_dir / f"hashes_{target_date.isoformat()}.json.tmp"
+
+    resolved_hash = applied_state_hash
+    if resolved_hash is None and state_file.exists():
+        resolved_hash = load_applied_state_hash(state_dir, target_date)
+
     payload: Dict[str, Any] = {
         "date": target_date.isoformat(),
         "last_updated_at": datetime.now().isoformat(),
         "rows": row_hashes,
         "pending_rows": sorted(int(r) for r in (pending_rows or set())),
+        "applied_state_hash": resolved_hash,
     }
     with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
@@ -326,7 +339,7 @@ def save_daily_state(
 
 
 def clear_daily_state(state_dir: Path, target_date: date) -> None:
-    """Clears the daily hash cache file for target_date (used by remote command `force_sync`)."""
+    """Clears the daily hash cache file for `target_date` (used by remote command `force_sync`)."""
     state_file = state_dir / f"hashes_{target_date.isoformat()}.json"
     tmp_file = state_dir / f"hashes_{target_date.isoformat()}.json.tmp"
     state_file.unlink(missing_ok=True)
@@ -353,13 +366,12 @@ def read_excel_rows(
     start_row: int = 2,
     code_column: str = "N",
     phone_column: str = "O",
-    otp_column: str = "Q",
     status_column: str = "P",
-    logger: Optional[logging.Logger] = None
+    logger: Optional[logging.Logger] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Reads rows using openpyxl (read_only=True, data_only=True).
-    Streams from start_row up to 698, breaking when A-I cells are all None.
+    Reads rows using `openpyxl` (`read_only=True`, `data_only=True`).
+    Streams from `start_row` up to 698, breaking when A-I cells are all None.
     """
     if not openpyxl:
         if logger:
@@ -368,28 +380,25 @@ def read_excel_rows(
 
     code_col_idx = _col_letter_to_zero_idx(code_column, "N") if code_column else None
     phone_col_idx = _col_letter_to_zero_idx(phone_column, "O")
-    otp_col_idx = _col_letter_to_zero_idx(otp_column, "Q")
     status_col_idx = _col_letter_to_zero_idx(status_column, "P")
 
     max_col_to_read = max(
-        17,
+        16,
         (code_col_idx + 1) if code_col_idx is not None else 0,
         phone_col_idx + 1,
-        otp_col_idx + 1,
         status_col_idx + 1,
     )
 
     wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=True)
     sheet = wb.active
 
-    extracted_rows = []
+    extracted_rows: List[Dict[str, Any]] = []
 
     try:
         for row_idx, row in enumerate(
             sheet.iter_rows(min_row=start_row, max_row=698, min_col=1, max_col=max_col_to_read),
-            start=start_row
+            start=start_row,
         ):
-            # Break if A-I are all empty
             if all(cell.value is None for cell in row[0:9]):
                 break
 
@@ -398,7 +407,6 @@ def read_excel_rows(
             found_category_col = None
             is_unprocessable = False
 
-            # Starting price (Column A, index 0)
             try:
                 val_a = row[0].value
                 if val_a is not None:
@@ -406,7 +414,6 @@ def read_excel_rows(
             except (ValueError, TypeError):
                 is_unprocessable = True
 
-            # Selling price (Columns B-I, index 1-8)
             for col_idx in range(1, 9):
                 cell = row[col_idx]
                 if cell.value is not None:
@@ -417,7 +424,6 @@ def read_excel_rows(
                         is_unprocessable = True
                     break
 
-            # is_exchange (Column L, index 11 OR negative price)
             is_exchange = False
             if len(row) > 11:
                 val_l = row[11].value
@@ -428,34 +434,28 @@ def read_excel_rows(
             ):
                 is_exchange = True
 
-            # raw_article_code
             raw_article_code = None
             if code_col_idx is not None and code_col_idx < len(row):
                 val_code = row[code_col_idx].value
                 if val_code is not None:
-                    raw_article_code = str(val_code).strip()
+                    raw_article_code = str(val_code).strip() or None
 
-            # phone_number (configured phone_column, default Column O / index 14)
             phone_number = None
             if phone_col_idx < len(row):
                 phone_number = _clean_excel_cell_str(row[phone_col_idx].value)
 
-            # redemption_otp (configured otp_column, default Column Q / index 16)
-            redemption_otp = None
-            if otp_col_idx < len(row):
-                redemption_otp = _clean_excel_cell_str(row[otp_col_idx].value)
-
-            extracted_rows.append({
-                "excel_row_index": row_idx,
-                "excel_file_column": found_category_col,
-                "starting_price": starting_price_val,
-                "selling_price": selling_price_val,
-                "is_exchange": is_exchange,
-                "raw_article_code": raw_article_code,
-                "is_unprocessable": is_unprocessable,
-                "phone_number": phone_number,
-                "redemption_otp": redemption_otp,
-            })
+            extracted_rows.append(
+                {
+                    "excel_row_index": row_idx,
+                    "excel_file_column": found_category_col,
+                    "starting_price": starting_price_val,
+                    "selling_price": selling_price_val,
+                    "is_exchange": is_exchange,
+                    "raw_article_code": raw_article_code,
+                    "is_unprocessable": is_unprocessable,
+                    "phone_number": phone_number,
+                }
+            )
     finally:
         wb.close()
 
@@ -469,16 +469,17 @@ def push_batch_to_ltdb(
     rows: List[Dict[str, Any]],
     timeout: int,
     logger: logging.Logger,
-    out_row_updates: Optional[List[Dict[str, Any]]] = None,
+    out_full_state: Optional[Dict[str, Any]] = None,
     agent_status: Optional[Dict[str, Any]] = None,
     out_agent_commands: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[List[int]]:
     """
     Sends rows (or control/status poll if empty) to LTDB cloud API.
-    Returns confirmed_row_indexes if 200 OK.
-    If `out_row_updates` is provided, populates it with `row_updates` and `async_row_updates`.
-    If `out_agent_commands` is provided, populates it with `agent_commands`.
-    Returns None if error occurred.
+    Returns `confirmed_row_indexes` if 200 OK.
+    If `out_full_state` (a mutable dict) is provided and LTDB returned a non-null `full_state`,
+    updates `out_full_state` with `resp_data["full_state"]`.
+    If `out_agent_commands` is provided, appends `resp_data["agent_commands"]`.
+    Returns None if an HTTP/network error occurred.
     """
     url = f"{base_url.rstrip('/')}{push_endpoint}"
     payload: Dict[str, Any] = {
@@ -494,9 +495,9 @@ def push_batch_to_ltdb(
         data=payload_bytes,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "LTDB-Edge-Forwarder/1.0"
+            "User-Agent": "LTDB-Edge-Forwarder/1.0",
         },
-        method="POST"
+        method="POST",
     )
 
     try:
@@ -504,9 +505,9 @@ def push_batch_to_ltdb(
             if response.status == 200:
                 resp_data = json.loads(response.read().decode("utf-8"))
                 confirmed = resp_data.get("confirmed_row_indexes", [])
-                if out_row_updates is not None:
-                    out_row_updates.extend(resp_data.get("row_updates", []) or [])
-                    out_row_updates.extend(resp_data.get("async_row_updates", []) or [])
+                if out_full_state is not None and isinstance(resp_data.get("full_state"), dict):
+                    out_full_state.clear()
+                    out_full_state.update(resp_data["full_state"])
                 if out_agent_commands is not None:
                     out_agent_commands.extend(resp_data.get("agent_commands", []) or [])
                 logger.info(
@@ -526,125 +527,213 @@ def push_batch_to_ltdb(
     return None
 
 
-def recalculate_hashes_for_updated_rows(
-    saved_hashes: Dict[str, str],
-    current_rows_by_idx: Dict[int, Dict[str, Any]],
-    row_updates: List[Dict[str, Any]],
-) -> None:
-    """
-    Updates the in-memory row representations with values returned by LTDB (`col_o_phone`,
-    `selling_price`) and immediately recalculates their SHA-256 hashes in `saved_hashes`
-    so that restored Col O phones or spread OTP discount prices never cause duplicate pushes.
-    """
-    for upd in row_updates:
-        upd_idx = upd.get("excel_row_index")
-        if upd_idx is None:
-            continue
-        upd_idx_int = int(upd_idx)
-        row_dict = current_rows_by_idx.get(upd_idx_int)
-        if row_dict is None:
-            continue
-
-        if upd.get("col_o_phone") is not None:
-            row_dict["phone_number"] = _clean_excel_cell_str(upd.get("col_o_phone"))
-
-        if upd.get("selling_price") is not None:
-            new_sell = float(upd["selling_price"])
-            row_dict["selling_price"] = new_sell
-            if new_sell < 0:
-                row_dict["is_exchange"] = True
-
-        saved_hashes[str(upd_idx_int)] = compute_row_hash(row_dict)
+def _numbers_equal(a: Any, b: Any) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        return round(float(a), 2) == round(float(b), 2)
+    except (ValueError, TypeError):
+        return False
 
 
-def _apply_updates_via_openpyxl(
+def _strings_equal(a: Any, b: Any) -> bool:
+    sa = _clean_excel_cell_str(a) or ""
+    sb = _clean_excel_cell_str(b) or ""
+    return sa == sb
+
+
+def _row_matches_sheet_cells(
+    sheet_row_values_a_to_i: List[Any],
+    state_row: Dict[str, Any],
+) -> bool:
+    """Checks whether an existing non-empty A..I row in Excel already matches `state_row`."""
+    if not _numbers_equal(sheet_row_values_a_to_i[0], state_row.get("starting_price")):
+        return False
+    cat_col = state_row.get("excel_file_column")
+    sell_val = state_row.get("selling_price")
+    for idx in range(1, 9):
+        expected = sell_val if (cat_col is not None and idx == int(cat_col) + 1) else None
+        if not _numbers_equal(sheet_row_values_a_to_i[idx], expected):
+            return False
+    return True
+
+
+def _apply_full_state_via_openpyxl(
     excel_path: Path,
-    row_updates: List[Dict[str, Any]],
-    current_rows_by_idx: Dict[int, Dict[str, Any]],
+    full_state: Dict[str, Any],
+    known_row_indices: Set[int],
+    code_column: str = "N",
     phone_column: str = "O",
     status_column: str = "P",
     logger: Optional[logging.Logger] = None,
 ) -> bool:
     """
-    Writes LTDB `row_updates` (`col_o_phone` -> phone_column, `col_p_status` -> status_column,
-    `selling_price` -> Col B..I) directly to the `.xlsx` file on disk using openpyxl.
-    Used when `target_os` is `"mac"` or as fallback when Excel Desktop COM is not active.
+    Writes LTDB's declarative `full_state` strictly to managed columns (`Col A`, `Col B..I`,
+    `Col L`, `code_column`, `phone_column`, `status_column`) and ONLY on the valued rows in
+    `full_state["rows"]` via `openpyxl`.
+    Returns True if the state is fully applied in Excel (even if 0 cells needed modification),
+    or False if deferred (e.g. concurrent cashier typing detected by write-guard or file error).
     """
-    if not openpyxl or not row_updates:
+    rows = full_state.get("rows") or []
+    if not rows:
+        return True
+    if not openpyxl:
         return False
 
+    code_col_1b = _col_letter_to_zero_idx(code_column, "N") + 1 if code_column else None
     phone_col_1b = _col_letter_to_zero_idx(phone_column, "O") + 1
     status_col_1b = _col_letter_to_zero_idx(status_column, "P") + 1
 
     try:
         wb = openpyxl.load_workbook(str(excel_path))
+    except Exception as exc:
+        if logger:
+            logger.error(f"Failed to open {excel_path} for full_state via openpyxl: {exc}")
+        return False
+
+    try:
         sheet = wb.active
+
+        # Pre-write guard: ensure no newly appended LTDB_UI row collides with concurrent cashier typing
+        for s_row in rows:
+            r_idx = int(s_row["excel_row_index"])
+            if r_idx not in known_row_indices:
+                live_a_to_i = [sheet.cell(row=r_idx, column=c).value for c in range(1, 10)]
+                if any(v is not None for v in live_a_to_i) and not _row_matches_sheet_cells(
+                    live_a_to_i, s_row
+                ):
+                    if logger:
+                        logger.warning(
+                            f"Write-guard triggered on row {r_idx}: concurrent Excel entry detected; "
+                            f"deferring full_state to let LTDB shift UI row on next tick."
+                        )
+                    wb.close()
+                    return False
+
         modified = False
+        for s_row in rows:
+            r_idx = int(s_row["excel_row_index"])
+            start_val = (
+                float(s_row["starting_price"])
+                if s_row.get("starting_price") is not None
+                else None
+            )
+            sell_val = (
+                float(s_row["selling_price"])
+                if s_row.get("selling_price") is not None
+                else None
+            )
+            cat_col = s_row.get("excel_file_column")
+            is_exch = bool(s_row.get("is_exchange"))
+            raw_code = (s_row.get("raw_article_code") or "").strip() or None
+            col_o_val = (s_row.get("col_o_phone") or "").strip() or None
+            col_p_val = (s_row.get("col_p_status") or "").strip() or None
 
-        for upd in row_updates:
-            upd_idx = upd.get("excel_row_index")
-            if upd_idx is None:
-                continue
-            r_idx = int(upd_idx)
-
-            if upd.get("col_o_phone") is not None:
-                sheet.cell(row=r_idx, column=phone_col_1b, value=str(upd["col_o_phone"]))
+            # Col A (1): starting_price
+            cur_a = sheet.cell(row=r_idx, column=1).value
+            if not _numbers_equal(cur_a, start_val):
+                sheet.cell(row=r_idx, column=1).value = start_val
                 modified = True
 
-            if upd.get("col_p_status") is not None:
-                sheet.cell(row=r_idx, column=status_col_1b, value=str(upd["col_p_status"]))
-                modified = True
+            # Col B..I (2..9): selling_price in target category column, None in other B..I cells
+            if cat_col is not None:
+                target_col_1b = int(cat_col) + 2
+                for col_1b in range(2, 10):
+                    desired = sell_val if col_1b == target_col_1b else None
+                    cur_v = sheet.cell(row=r_idx, column=col_1b).value
+                    if not _numbers_equal(cur_v, desired):
+                        sheet.cell(row=r_idx, column=col_1b).value = desired
+                        modified = True
+            elif sell_val is None:
+                for col_1b in range(2, 10):
+                    if sheet.cell(row=r_idx, column=col_1b).value is not None:
+                        sheet.cell(row=r_idx, column=col_1b).value = None
+                        modified = True
 
-            if upd.get("selling_price") is not None:
-                sell_val = float(upd["selling_price"])
-                row_info = current_rows_by_idx.get(r_idx) or {}
-                cat_col = row_info.get("excel_file_column")
-                target_col_1based: Optional[int] = None
-                if cat_col is not None:
-                    target_col_1based = int(cat_col) + 2  # Col B = 2 (cat 0) .. Col I = 9 (cat 7)
-                else:
-                    for col_1b in range(2, 10):
-                        if sheet.cell(row=r_idx, column=col_1b).value is not None:
-                            target_col_1based = col_1b
-                            break
-                if target_col_1based is not None:
-                    sheet.cell(row=r_idx, column=target_col_1based, value=sell_val)
+            # Col L (12): exchange marker ('X' when positive-price return or already marked; None when not exchange)
+            cur_l = _clean_excel_cell_str(sheet.cell(row=r_idx, column=12).value)
+            has_neg_price = (start_val is not None and start_val < 0) or (
+                sell_val is not None and sell_val < 0
+            )
+            if not is_exch:
+                if cur_l is not None and cur_l.upper() == "X":
+                    sheet.cell(row=r_idx, column=12).value = None
                     modified = True
+            else:
+                if not has_neg_price and (cur_l is None or cur_l.upper() != "X"):
+                    sheet.cell(row=r_idx, column=12).value = "X"
+                    modified = True
+
+            # Configured code_column (default Col N)
+            if code_col_1b is not None:
+                cur_code = sheet.cell(row=r_idx, column=code_col_1b).value
+                if not _strings_equal(cur_code, raw_code):
+                    sheet.cell(row=r_idx, column=code_col_1b).value = raw_code
+                    modified = True
+
+            # Configured phone_column (default Col O — None wipes GDPR PII)
+            cur_o = sheet.cell(row=r_idx, column=phone_col_1b).value
+            if not _strings_equal(cur_o, col_o_val):
+                sheet.cell(row=r_idx, column=phone_col_1b).value = col_o_val
+                modified = True
+
+            # Configured status_column (default Col P — None wipes GDPR PII)
+            cur_p = sheet.cell(row=r_idx, column=status_col_1b).value
+            if not _strings_equal(cur_p, col_p_val):
+                sheet.cell(row=r_idx, column=status_col_1b).value = col_p_val
+                modified = True
 
         if modified:
             wb.save(str(excel_path))
         wb.close()
-        return modified
+        return True
     except Exception as exc:
         if logger:
-            logger.error(f"Failed to apply row_updates via openpyxl on {excel_path}: {exc}")
+            logger.error(f"Failed to apply full_state via openpyxl on {excel_path}: {exc}")
+        try:
+            wb.close()
+        except Exception:
+            pass
         return False
 
 
-def _apply_updates_via_windows_com(
+def _apply_full_state_via_windows_com(
     excel_path: Path,
-    row_updates: List[Dict[str, Any]],
-    current_rows_by_idx: Dict[int, Dict[str, Any]],
+    full_state: Dict[str, Any],
+    known_row_indices: Set[int],
+    code_column: str = "N",
     phone_column: str = "O",
     status_column: str = "P",
     logger: Optional[logging.Logger] = None,
     max_retries: int = 10,
-) -> bool:
+) -> Optional[bool]:
     """
-    Writes LTDB `row_updates` live into an open Excel workbook via `pywin32` COM
-    (`win32com.client.GetActiveObject("Excel.Application")`), retrying with progressive
-    backoff if the cashier is currently in cell Edit Mode.
+    Writes LTDB's declarative `full_state` live into an open Excel workbook via `pywin32` COM,
+    touching ONLY managed columns and ONLY valued rows in `full_state["rows"]`.
+    Returns:
+    - `True` if applied via COM,
+    - `False` if aborted due to concurrent cashier write-guard or Edit Mode timeout,
+    - `None` if `win32com` is unavailable or workbook is not open in Excel (caller may fallback to openpyxl).
     """
+    rows = full_state.get("rows") or []
+    if not rows:
+        return True
+
     try:
         import win32com.client  # type: ignore
     except ImportError:
-        return False
+        return None
 
+    code_col_1b = _col_letter_to_zero_idx(code_column, "N") + 1 if code_column else None
     phone_col_1b = _col_letter_to_zero_idx(phone_column, "O") + 1
     status_col_1b = _col_letter_to_zero_idx(status_column, "P") + 1
 
     target_name = excel_path.name.lower()
-    target_resolved = str(excel_path.resolve()).lower() if excel_path.exists() else str(excel_path).lower()
+    target_resolved = (
+        str(excel_path.resolve()).lower() if excel_path.exists() else str(excel_path).lower()
+    )
 
     for attempt in range(1, max_retries + 1):
         try:
@@ -658,98 +747,170 @@ def _apply_updates_via_windows_com(
                     break
 
             if target_wb is None:
-                return False
+                return None
 
             sheet = target_wb.ActiveSheet
+
+            # Pre-write guard on COM sheet
+            for s_row in rows:
+                r_idx = int(s_row["excel_row_index"])
+                if r_idx not in known_row_indices:
+                    live_a_to_i = [sheet.Cells(r_idx, c).Value for c in range(1, 10)]
+                    if any(v is not None for v in live_a_to_i) and not _row_matches_sheet_cells(
+                        live_a_to_i, s_row
+                    ):
+                        if logger:
+                            logger.warning(
+                                f"COM write-guard triggered on row {r_idx}: concurrent Excel entry detected."
+                            )
+                        return False
+
             modified = False
-            for upd in row_updates:
-                upd_idx = upd.get("excel_row_index")
-                if upd_idx is None:
-                    continue
-                r_idx = int(upd_idx)
+            for s_row in rows:
+                r_idx = int(s_row["excel_row_index"])
+                start_val = (
+                    float(s_row["starting_price"])
+                    if s_row.get("starting_price") is not None
+                    else None
+                )
+                sell_val = (
+                    float(s_row["selling_price"])
+                    if s_row.get("selling_price") is not None
+                    else None
+                )
+                cat_col = s_row.get("excel_file_column")
+                is_exch = bool(s_row.get("is_exchange"))
+                raw_code = (s_row.get("raw_article_code") or "").strip() or None
+                col_o_val = (s_row.get("col_o_phone") or "").strip() or None
+                col_p_val = (s_row.get("col_p_status") or "").strip() or None
 
-                if upd.get("col_o_phone") is not None:
-                    sheet.Cells(r_idx, phone_col_1b).Value = str(upd["col_o_phone"])
+                if not _numbers_equal(sheet.Cells(r_idx, 1).Value, start_val):
+                    sheet.Cells(r_idx, 1).Value = start_val
                     modified = True
 
-                if upd.get("col_p_status") is not None:
-                    sheet.Cells(r_idx, status_col_1b).Value = str(upd["col_p_status"])
-                    modified = True
+                if cat_col is not None:
+                    target_col_1b = int(cat_col) + 2
+                    for col_1b in range(2, 10):
+                        desired = sell_val if col_1b == target_col_1b else None
+                        if not _numbers_equal(sheet.Cells(r_idx, col_1b).Value, desired):
+                            sheet.Cells(r_idx, col_1b).Value = desired
+                            modified = True
+                elif sell_val is None:
+                    for col_1b in range(2, 10):
+                        if sheet.Cells(r_idx, col_1b).Value is not None:
+                            sheet.Cells(r_idx, col_1b).Value = None
+                            modified = True
 
-                if upd.get("selling_price") is not None:
-                    sell_val = float(upd["selling_price"])
-                    row_info = current_rows_by_idx.get(r_idx) or {}
-                    cat_col = row_info.get("excel_file_column")
-                    target_col_1based: Optional[int] = None
-                    if cat_col is not None:
-                        target_col_1based = int(cat_col) + 2
-                    else:
-                        for col_1b in range(2, 10):
-                            if sheet.Cells(r_idx, col_1b).Value is not None:
-                                target_col_1based = col_1b
-                                break
-                    if target_col_1based is not None:
-                        sheet.Cells(r_idx, target_col_1based).Value = sell_val
+                cur_l = _clean_excel_cell_str(sheet.Cells(r_idx, 12).Value)
+                has_neg_price = (start_val is not None and start_val < 0) or (
+                    sell_val is not None and sell_val < 0
+                )
+                if not is_exch:
+                    if cur_l is not None and cur_l.upper() == "X":
+                        sheet.Cells(r_idx, 12).Value = None
                         modified = True
+                else:
+                    if not has_neg_price and (cur_l is None or cur_l.upper() != "X"):
+                        sheet.Cells(r_idx, 12).Value = "X"
+                        modified = True
+
+                if code_col_1b is not None:
+                    if not _strings_equal(sheet.Cells(r_idx, code_col_1b).Value, raw_code):
+                        sheet.Cells(r_idx, code_col_1b).Value = raw_code
+                        modified = True
+
+                if not _strings_equal(sheet.Cells(r_idx, phone_col_1b).Value, col_o_val):
+                    sheet.Cells(r_idx, phone_col_1b).Value = col_o_val
+                    modified = True
+
+                if not _strings_equal(sheet.Cells(r_idx, status_col_1b).Value, col_p_val):
+                    sheet.Cells(r_idx, status_col_1b).Value = col_p_val
+                    modified = True
 
             if modified:
                 target_wb.Save()
-            return modified
+            return True
         except Exception as exc:
             if logger:
                 logger.warning(
-                    f"COM write attempt {attempt}/{max_retries} deferred (Excel Edit Mode / busy): {exc}"
+                    f"COM full_state write attempt {attempt}/{max_retries} deferred (Excel Edit Mode / busy): {exc}"
                 )
             time.sleep(min(0.5 * attempt, 2.0))
 
     return False
 
 
-def apply_row_updates_to_excel(
+def apply_full_state_to_excel(
     excel_path: Path,
-    row_updates: List[Dict[str, Any]],
-    current_rows_by_idx: Dict[int, Dict[str, Any]],
+    full_state: Dict[str, Any],
+    known_row_indices: Optional[Set[int]] = None,
     target_os: str = "mac",
     logger: Optional[logging.Logger] = None,
+    code_column: str = "N",
     phone_column: str = "O",
     status_column: str = "P",
 ) -> bool:
     """
-    Applies LTDB `row_updates` (`col_o_phone`, `col_p_status`, `selling_price`) to the Excel file
-    according to the configured `target_os` parameter in `config.json`:
-    - `"windows"` / `"win32"`: writes live via `pywin32` COM if open in Excel, with openpyxl fallback.
-    - `"mac"` / `"macos"`: writes directly to the `.xlsx` file on disk via `openpyxl`.
+    Applies LTDB's declarative `full_state` strictly to managed columns and valued rows.
+    Returns True only when the state has been cleanly verified/persisted on `excel_path`.
     """
-    actionable = [
-        u
-        for u in (row_updates or [])
-        if u.get("col_o_phone") is not None
-        or u.get("col_p_status") is not None
-        or u.get("selling_price") is not None
-    ]
-    if not actionable:
+    if not full_state or not isinstance(full_state, dict):
         return False
 
+    known = set(known_row_indices or set())
     norm_os = (target_os or "mac").strip().lower()
     if norm_os in ("windows", "win", "win32"):
-        if _apply_updates_via_windows_com(
+        com_result = _apply_full_state_via_windows_com(
             excel_path=excel_path,
-            row_updates=actionable,
-            current_rows_by_idx=current_rows_by_idx,
+            full_state=full_state,
+            known_row_indices=known,
+            code_column=code_column,
             phone_column=phone_column,
             status_column=status_column,
             logger=logger,
-        ):
-            return True
+        )
+        if com_result is not None:
+            return com_result
 
-    return _apply_updates_via_openpyxl(
+    return _apply_full_state_via_openpyxl(
         excel_path=excel_path,
-        row_updates=actionable,
-        current_rows_by_idx=current_rows_by_idx,
+        full_state=full_state,
+        known_row_indices=known,
+        code_column=code_column,
         phone_column=phone_column,
         status_column=status_column,
         logger=logger,
     )
+
+
+def reconcile_hashes_from_full_state(
+    full_state: Dict[str, Any],
+    saved_hashes: Dict[str, str],
+    pending_rows: Set[int],
+    current_rows_by_idx: Dict[int, Dict[str, Any]],
+) -> None:
+    """
+    Reconciles `saved_hashes`, `pending_rows`, and `current_rows_by_idx` from an applied
+    `full_state` so GDPR wipes, spread percentage discounts, and `LTDB_UI` rows never cause
+    self-triggering delta pushes on subsequent ticks.
+    """
+    pending_rows.clear()
+    for s_row in full_state.get("rows") or []:
+        r_idx = int(s_row["excel_row_index"])
+        row_dict = {
+            "excel_row_index": r_idx,
+            "excel_file_column": s_row.get("excel_file_column"),
+            "starting_price": s_row.get("starting_price"),
+            "selling_price": s_row.get("selling_price"),
+            "is_exchange": bool(s_row.get("is_exchange")),
+            "raw_article_code": (s_row.get("raw_article_code") or "").strip() or None,
+            "is_unprocessable": False,
+            "phone_number": (s_row.get("col_o_phone") or "").strip() or None,
+        }
+        current_rows_by_idx[r_idx] = row_dict
+        saved_hashes[str(r_idx)] = compute_row_hash(row_dict)
+        if bool(s_row.get("identification_pending")):
+            pending_rows.add(r_idx)
 
 
 def execute_agent_commands(
@@ -762,11 +923,10 @@ def execute_agent_commands(
     logger: logging.Logger,
 ) -> None:
     """
-    Sequentially executes remote management commands received from LTDB in the single thread:
-    - `update_excel_path`: updates runtime_config["excel_file_path"] in RAM, persists once to config.json,
-      and resets last_seen_mtime to hook onto the new file immediately.
-    - `force_sync`: clears the daily hash cache and forces a full scan & push on the next tick.
-    - `update_config`: updates operational parameters in RAM and persists once to config.json.
+    Sequentially executes remote management commands received from LTDB:
+    - `update_excel_path`
+    - `force_sync`
+    - `update_config`
     """
     if not commands:
         return
@@ -791,6 +951,7 @@ def execute_agent_commands(
                 if agent_state is not None:
                     agent_state["last_seen_mtime"] = None
                     agent_state["active_excel_path"] = None
+                    agent_state["applied_state_hash"] = None
                     agent_state["cached_rows_by_idx"] = {}
 
         elif cmd_name == "force_sync":
@@ -799,6 +960,7 @@ def execute_agent_commands(
             if agent_state is not None:
                 agent_state["force_sync_requested"] = True
                 agent_state["last_seen_mtime"] = None
+                agent_state["applied_state_hash"] = None
                 agent_state["cached_rows_by_idx"] = {}
 
         elif cmd_name == "update_config":
@@ -816,7 +978,6 @@ def execute_agent_commands(
                     "excel_code_column",
                     "excel_phone_column",
                     "excel_status_column",
-                    "excel_otp_column",
                     "start_row",
                     "excel_polling_interval",
                     "retention_days",
@@ -835,15 +996,13 @@ def execute_agent_commands(
                     "excel_code_column",
                     "excel_phone_column",
                     "excel_status_column",
-                    "excel_otp_column",
                     "start_row",
                 }
                 for key, val in update_data.items():
                     if val is None:
                         continue
-                    if key in structural_keys:
-                        if runtime_config.get(key) != val:
-                            reset_mtime = True
+                    if key in structural_keys and runtime_config.get(key) != val:
+                        reset_mtime = True
                     if key in runtime_keys:
                         runtime_config[key] = val
                         fallback_cfg[key] = val
@@ -854,110 +1013,97 @@ def execute_agent_commands(
                 if reset_mtime and agent_state is not None:
                     agent_state["last_seen_mtime"] = None
                     agent_state["active_excel_path"] = None
+                    agent_state["applied_state_hash"] = None
                     agent_state["cached_rows_by_idx"] = {}
         else:
             logger.warning(f"Unknown remote command ignored: {cmd_name}")
 
 
-def _apply_updates_and_sync_state(
+def _apply_full_state_and_sync_cache(
     excel_path: Path,
-    row_updates: List[Dict[str, Any]],
+    full_state: Dict[str, Any],
     current_rows_by_idx: Dict[int, Dict[str, Any]],
     saved_hashes: Dict[str, str],
-    pending_rows: set[int],
+    pending_rows: Set[int],
     state_dir: Path,
     target_date: date,
     target_os: str,
     start_row: int,
     code_col: str,
+    phone_col: str,
+    status_col: str,
     logger: logging.Logger,
     agent_state: Optional[Dict[str, Any]] = None,
-    phone_col: str = "O",
-    status_col: str = "P",
-    otp_col: str = "Q",
-) -> None:
+) -> bool:
     """
-    Applies LTDB synchronous (`row_updates`) or asynchronous (`async_row_updates`) updates
-    to the Excel file via COM/openpyxl, recalculates SHA-256 hashes for updated rows, updates
-    `pending_rows`, persists daily state, and immediately refreshes `last_seen_mtime` to prevent
-    self-triggering loops on the next 0.5s Fast Data Watcher tick.
+    Applies `full_state` to `excel_path` (if non-empty), updates `saved_hashes`, `pending_rows`,
+    and `applied_state_hash` ONLY if the write succeeded, and refreshes `last_seen_mtime`.
     """
-    if row_updates:
-        # Ensure current_rows_by_idx is available if an async update modifies price or phone
-        needs_row_context = any(
-            u.get("selling_price") is not None or u.get("col_o_phone") is not None
-            for u in row_updates
-        )
-        if not current_rows_by_idx and needs_row_context:
-            if agent_state is not None and agent_state.get("cached_rows_by_idx"):
-                current_rows_by_idx = {
-                    k: dict(v) for k, v in agent_state["cached_rows_by_idx"].items()
-                }
-            else:
-                try:
-                    loaded_rows = read_excel_rows(
-                        excel_path,
-                        start_row=start_row,
-                        code_column=code_col,
-                        phone_column=phone_col,
-                        otp_column=otp_col,
-                        status_column=status_col,
-                        logger=logger,
-                    )
-                    current_rows_by_idx = {
-                        int(r["excel_row_index"]): dict(r) for r in loaded_rows
-                    }
-                except Exception:
-                    current_rows_by_idx = {}
-
-        apply_row_updates_to_excel(
-            excel_path=excel_path,
-            row_updates=row_updates,
-            current_rows_by_idx=current_rows_by_idx,
-            target_os=target_os,
-            logger=logger,
-            phone_column=phone_col,
-            status_column=status_col,
-        )
-        recalculate_hashes_for_updated_rows(
-            saved_hashes=saved_hashes,
-            current_rows_by_idx=current_rows_by_idx,
-            row_updates=row_updates,
-        )
-
-        for upd in row_updates:
-            upd_idx = upd.get("excel_row_index")
-            if upd_idx is None:
-                continue
-            upd_idx_int = int(upd_idx)
-            col_p = str(upd.get("col_p_status") or "")
-            is_pending = bool(upd.get("identification_pending")) or (
-                "Salva il file per confermare" in col_p
+    if not current_rows_by_idx:
+        if agent_state is not None and agent_state.get("cached_rows_by_idx"):
+            current_rows_by_idx.update(
+                {int(k): dict(v) for k, v in agent_state["cached_rows_by_idx"].items()}
             )
-            if is_pending:
-                pending_rows.add(upd_idx_int)
-            else:
-                pending_rows.discard(upd_idx_int)
+        else:
+            try:
+                loaded_rows = read_excel_rows(
+                    excel_path,
+                    start_row=start_row,
+                    code_column=code_col,
+                    phone_column=phone_col,
+                    status_column=status_col,
+                    logger=logger,
+                )
+                for r in loaded_rows:
+                    current_rows_by_idx[int(r["excel_row_index"])] = dict(r)
+            except Exception:
+                pass
 
-    save_daily_state(state_dir, target_date, saved_hashes, pending_rows=pending_rows)
+    known_indices = set(current_rows_by_idx.keys())
+    applied_ok = apply_full_state_to_excel(
+        excel_path=excel_path,
+        full_state=full_state,
+        known_row_indices=known_indices,
+        target_os=target_os,
+        logger=logger,
+        code_column=code_col,
+        phone_column=phone_col,
+        status_column=status_col,
+    )
+    if not applied_ok:
+        save_daily_state(state_dir, target_date, saved_hashes, pending_rows=pending_rows)
+        return False
+
+    reconcile_hashes_from_full_state(
+        full_state=full_state,
+        saved_hashes=saved_hashes,
+        pending_rows=pending_rows,
+        current_rows_by_idx=current_rows_by_idx,
+    )
+    new_state_hash = str(full_state.get("state_hash") or "") or None
+    save_daily_state(
+        state_dir=state_dir,
+        target_date=target_date,
+        row_hashes=saved_hashes,
+        pending_rows=pending_rows,
+        applied_state_hash=new_state_hash,
+    )
 
     if agent_state is not None:
-        if current_rows_by_idx:
-            agent_state["cached_rows_by_idx"] = {
-                k: dict(v) for k, v in current_rows_by_idx.items()
-            }
+        agent_state["applied_state_hash"] = new_state_hash
+        agent_state["cached_rows_by_idx"] = {
+            k: dict(v) for k, v in current_rows_by_idx.items()
+        }
         post_save_mtime = get_file_mtime(excel_path)
         if post_save_mtime is not None:
             agent_state["last_seen_mtime"] = post_save_mtime
         agent_state["active_excel_path"] = str(excel_path)
 
+    return True
+
 
 def _get_control_poll_interval(config: Dict[str, Any], local_config: Dict[str, Any]) -> float:
-    """
-    Determines the Timer 2 (Control & Status Polling) interval in seconds.
-    Prefers explicit `control_polling_interval_seconds`, falling back to `heartbeat_interval_seconds`
-    or `excel_polling_interval`.
-    """
+    """Determines the Timer 2 (Control & Status Polling) interval in seconds."""
     if "control_polling_interval_seconds" in config:
         return float(config["control_polling_interval_seconds"])
     if "control_polling_interval_seconds" in local_config:
@@ -974,13 +1120,24 @@ def _build_agent_status(
     excel_path: Optional[Path],
     file_readable: bool,
     agent_state: Optional[Dict[str, Any]],
+    state_dir: Path,
+    target_date: date,
 ) -> Dict[str, Any]:
-    """Builds the diagnostic status payload sent to LTDB during pushes and control polls."""
+    """Builds the diagnostic status payload (with `applied_state_hash`) sent to LTDB."""
+    applied_hash = None
+    if agent_state is not None:
+        applied_hash = agent_state.get("applied_state_hash")
+    if applied_hash is None:
+        applied_hash = load_applied_state_hash(state_dir, target_date)
+        if agent_state is not None and applied_hash is not None:
+            agent_state["applied_state_hash"] = applied_hash
+
     return {
         "configured_file": configured_str or None,
         "monitored_file": str(excel_path) if excel_path is not None else None,
         "file_readable": bool(file_readable and excel_path is not None),
         "last_sync_at": agent_state.get("last_sync_iso") if agent_state is not None else None,
+        "applied_state_hash": applied_hash,
     }
 
 
@@ -994,12 +1151,12 @@ def run_cycle(
 ) -> float:
     """
     Executes a single iteration of the Single-Thread Dual-Timer loop:
-    - Timer 1 (Fast Data Watcher, every 0.5s): checks if the active Excel file mtime changed
-      (or force_sync was requested). Reads rows, pushes delta + pending rows, applies live
-      COM/openpyxl updates, recalculates hashes, and aligns `last_seen_mtime`.
-    - Timer 2 (Control & Status Polling, every 5-10s): runs ALWAYS (even when `excel_path is None`),
-      sends diagnostic status to LTDB, executes remote `agent_commands`, and applies `async_row_updates`.
-    Returns updated last_push_time.
+    - Timer 1 (Fast Data Watcher, every 0.5s): reads active Excel file on mtime change or `force_sync`,
+      pushes delta + pending confirmation rows, applies declarative `full_state` if returned, and
+      updates `applied_state_hash` + `last_seen_mtime`.
+    - Timer 2 (Control & Status Polling, every 5s): runs ALWAYS, reports `applied_state_hash`,
+      executes remote `agent_commands`, and applies `full_state` (GDPR wipes, WhatsApp discounts,
+      `LTDB_UI` rows) whenever LTDB signals a hash mismatch.
     """
     today = date.today()
     candidates = get_candidate_excel_paths(config)
@@ -1009,7 +1166,6 @@ def run_cycle(
     code_col = str(config.get("excel_code_column", "N"))
     phone_col = str(config.get("excel_phone_column", "O"))
     status_col = str(config.get("excel_status_column", "P"))
-    otp_col = str(config.get("excel_otp_column", "Q"))
     base_url = local_config.get("ltdb_base_url", "http://127.0.0.1:8000")
     push_endpoint = local_config.get("push_endpoint", "/api/v1/excel-synchronization/push-batch")
     timeout = local_config.get("http_timeout_seconds", 10)
@@ -1021,7 +1177,6 @@ def run_cycle(
     state_dir = base_dir / "state"
     now = time.time()
 
-    # 1. Resolve candidate Excel file eligible for today (via cheap filesystem mtime check)
     excel_path: Optional[Path] = None
     for candidate in candidates:
         if is_file_eligible_for_today(candidate, logger):
@@ -1035,7 +1190,6 @@ def run_cycle(
     current_mtime = get_file_mtime(excel_path) if excel_path is not None else None
     file_readable = excel_path is not None and current_mtime is not None
 
-    # Determine whether Timer 1 (Fast Data Watcher) should read the Excel file on this tick
     force_sync = bool(agent_state.get("force_sync_requested")) if agent_state is not None else False
     mtime_changed = True
     if agent_state is not None and not force_sync:
@@ -1053,7 +1207,7 @@ def run_cycle(
     current_rows_by_idx: Dict[int, Dict[str, Any]] = {}
 
     # -----------------------------------------------------------------------
-    # TIMER 1: Fast Data Watcher (triggers only when file exists & mtime changed or force_sync)
+    # TIMER 1: Fast Data Watcher
     # -----------------------------------------------------------------------
     if excel_path is not None and mtime_changed:
         current_rows = None
@@ -1063,14 +1217,12 @@ def run_cycle(
                 start_row=start_row,
                 code_column=code_col,
                 phone_column=phone_col,
-                otp_column=otp_col,
                 status_column=status_col,
                 logger=logger,
             )
         except Exception as exc:
             logger.error(f"Failed to read Excel file at {excel_path}: {exc}")
             file_readable = False
-            # Try next eligible fallback candidate if primary failed to parse
             for candidate in candidates:
                 if candidate == excel_path or not is_file_eligible_for_today(candidate, logger):
                     continue
@@ -1080,7 +1232,6 @@ def run_cycle(
                         start_row=start_row,
                         code_column=code_col,
                         phone_column=phone_col,
-                        otp_column=otp_col,
                         status_column=status_col,
                         logger=logger,
                     )
@@ -1108,7 +1259,6 @@ def run_cycle(
                 h = compute_row_hash(row)
                 computed_hashes_by_row[row_idx_str] = h
 
-                # Re-send rows whose hash changed OR that are awaiting 2nd-save confirmation (IDENTIFICATION_PENDING)
                 if (
                     row_idx_str not in saved_hashes
                     or saved_hashes[row_idx_str] != h
@@ -1125,10 +1275,10 @@ def run_cycle(
                 logger.info(
                     f"Detected {len(delta_rows)} modified/new/pending row(s). Pushing delta to LTDB..."
                 )
-                received_row_updates: List[Dict[str, Any]] = []
+                received_full_state: Dict[str, Any] = {}
                 received_commands: List[Dict[str, Any]] = []
                 agent_status = _build_agent_status(
-                    configured_str, excel_path, file_readable, agent_state
+                    configured_str, excel_path, file_readable, agent_state, state_dir, today
                 )
                 confirmed_indexes = push_batch_to_ltdb(
                     base_url=base_url,
@@ -1137,7 +1287,7 @@ def run_cycle(
                     rows=delta_rows,
                     timeout=timeout,
                     logger=logger,
-                    out_row_updates=received_row_updates,
+                    out_full_state=received_full_state,
                     agent_status=agent_status,
                     out_agent_commands=received_commands,
                 )
@@ -1151,32 +1301,36 @@ def run_cycle(
                         agent_state["last_control_poll_time"] = now
                         agent_state["last_sync_iso"] = datetime.now().isoformat()
 
-                    # 1. Update baseline state for confirmed rows
                     for idx in confirmed_indexes:
                         idx_str = str(idx)
                         if idx_str in computed_hashes_by_row:
                             saved_hashes[idx_str] = computed_hashes_by_row[idx_str]
 
-                    # 2. Apply LTDB row_updates to Excel, recalculate hashes, save state, and sync last_seen_mtime
-                    _apply_updates_and_sync_state(
-                        excel_path=excel_path,
-                        row_updates=received_row_updates,
-                        current_rows_by_idx=current_rows_by_idx,
-                        saved_hashes=saved_hashes,
-                        pending_rows=pending_rows,
-                        state_dir=state_dir,
-                        target_date=today,
-                        target_os=target_os,
-                        start_row=start_row,
-                        code_col=code_col,
-                        logger=logger,
-                        agent_state=agent_state,
-                        phone_col=phone_col,
-                        status_col=status_col,
-                        otp_col=otp_col,
-                    )
+                    if received_full_state:
+                        _apply_full_state_and_sync_cache(
+                            excel_path=excel_path,
+                            full_state=received_full_state,
+                            current_rows_by_idx=current_rows_by_idx,
+                            saved_hashes=saved_hashes,
+                            pending_rows=pending_rows,
+                            state_dir=state_dir,
+                            target_date=today,
+                            target_os=target_os,
+                            start_row=start_row,
+                            code_col=code_col,
+                            phone_col=phone_col,
+                            status_col=status_col,
+                            logger=logger,
+                            agent_state=agent_state,
+                        )
+                    else:
+                        save_daily_state(state_dir, today, saved_hashes, pending_rows=pending_rows)
+                        if agent_state is not None:
+                            post_mtime = get_file_mtime(excel_path)
+                            if post_mtime is not None:
+                                agent_state["last_seen_mtime"] = post_mtime
+                            agent_state["active_excel_path"] = str(excel_path)
 
-                    # 3. Execute any piggybacked remote commands sequentially
                     if received_commands:
                         execute_agent_commands(
                             commands=received_commands,
@@ -1189,13 +1343,12 @@ def run_cycle(
                         )
                     return last_push_time
             else:
-                # File was saved/inspected with 0 delta rows -> align last_seen_mtime so we don't re-read next tick
                 if agent_state is not None and current_mtime is not None:
                     agent_state["last_seen_mtime"] = current_mtime
                     agent_state["active_excel_path"] = str(excel_path)
 
     # -----------------------------------------------------------------------
-    # TIMER 2: Control & Status Polling (runs every 5-10s even if excel_path is None!)
+    # TIMER 2: Control & Status Polling
     # -----------------------------------------------------------------------
     last_control_time = (
         float(agent_state["last_control_poll_time"])
@@ -1204,15 +1357,14 @@ def run_cycle(
     )
 
     if not pushed_in_timer1 and (now - last_control_time) >= control_interval:
-        # Backward compatibility when called in legacy unit tests without agent_state and excel_path is None
         if agent_state is None and excel_path is None:
             return last_push_time
 
         logger.debug("Control & Status Polling threshold reached. Polling LTDB...")
-        hb_updates: List[Dict[str, Any]] = []
+        hb_full_state: Dict[str, Any] = {}
         hb_commands: List[Dict[str, Any]] = []
         agent_status = _build_agent_status(
-            configured_str, excel_path, file_readable, agent_state
+            configured_str, excel_path, file_readable, agent_state, state_dir, today
         )
         poll_ack = push_batch_to_ltdb(
             base_url=base_url,
@@ -1221,7 +1373,7 @@ def run_cycle(
             rows=[],
             timeout=timeout,
             logger=logger,
-            out_row_updates=hb_updates,
+            out_full_state=hb_full_state,
             agent_status=agent_status,
             out_agent_commands=hb_commands,
         )
@@ -1234,7 +1386,6 @@ def run_cycle(
             if poll_ack is not None:
                 agent_state["last_sync_iso"] = datetime.now().isoformat()
 
-        # 1. Execute remote commands sequentially (e.g. update_excel_path, force_sync, update_config)
         if hb_commands:
             execute_agent_commands(
                 commands=hb_commands,
@@ -1246,13 +1397,12 @@ def run_cycle(
                 logger=logger,
             )
 
-        # 2. Apply any async_row_updates (e.g. WhatsApp registration completion) live to Excel
-        if hb_updates and excel_path is not None:
+        if hb_full_state and excel_path is not None:
             saved_hashes = load_daily_state(state_dir, today)
             pending_rows = load_pending_rows(state_dir, today)
-            _apply_updates_and_sync_state(
+            _apply_full_state_and_sync_cache(
                 excel_path=excel_path,
-                row_updates=hb_updates,
+                full_state=hb_full_state,
                 current_rows_by_idx=current_rows_by_idx,
                 saved_hashes=saved_hashes,
                 pending_rows=pending_rows,
@@ -1261,11 +1411,10 @@ def run_cycle(
                 target_os=target_os,
                 start_row=start_row,
                 code_col=code_col,
-                logger=logger,
-                agent_state=agent_state,
                 phone_col=phone_col,
                 status_col=status_col,
-                otp_col=otp_col,
+                logger=logger,
+                agent_state=agent_state,
             )
 
         return last_push_time

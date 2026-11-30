@@ -73,8 +73,7 @@ def push_batch(
             message=f"Successfully processed {len(result['confirmed_row_indexes'])} rows",
             confirmed_row_indexes=result["confirmed_row_indexes"],
             inserted_ids=result["inserted_ids"],
-            row_updates=result.get("row_updates", []),
-            async_row_updates=result.get("async_row_updates", []),
+            full_state=result.get("full_state"),
             agent_commands=result.get("agent_commands", []),
         )
     except HistoricalFileError as e:

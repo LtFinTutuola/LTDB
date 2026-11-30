@@ -1,0 +1,160 @@
+version: 1
+defaults:
+  language: it
+  business_name: "La Triestina"
+
+templates:
+  onboarding_flow:
+    kind: meta_template
+    registration: external
+    params:
+      - flow_token
+    send:
+      messaging_product: whatsapp
+      recipient_type: individual
+      to: "{{to}}"
+      type: template
+      template:
+        name: "{{template_name}}"
+        language:
+          code: "{{language}}"
+        components:
+          - type: button
+            sub_type: flow
+            index: "0"
+            parameters:
+              - type: action
+                action:
+                  flow_token: "{{flow_token}}"
+
+  post_purchase_summary:
+    kind: meta_template
+    registration: managed
+    params:
+      - customer_name
+      - points_balance
+    meta_creation:
+      name: post_purchase_points_summary
+      language: it
+      category: UTILITY
+      components:
+        - type: BODY
+          text: "Ciao {{1}}, grazie per il tuo acquisto da La Triestina! 💙\r\nIl tuo punti aggiornato è di {{2}} punti. ✨🎁"
+          example:
+            body_text:
+              - - "Mario"
+                - "250"
+        - type: BUTTONS
+          buttons:
+            - type: QUICK_REPLY
+              text: "Mostra i miei sconti"
+    send:
+      messaging_product: whatsapp
+      recipient_type: individual
+      to: "{{to}}"
+      type: template
+      template:
+        name: post_purchase_points_summary
+        language:
+          code: it
+        components:
+          - type: body
+            parameters:
+              - type: text
+                text: "{{customer_name}}"
+              - type: text
+                text: "{{points_balance}}"
+          - type: button
+            sub_type: quick_reply
+            index: "0"
+            parameters:
+              - type: payload
+                payload: "SHOW_DISCOUNTS"
+
+  discount_menu:
+    kind: interactive_buttons
+    params:
+      - customer_name
+      - points_balance
+      - discounts_list
+    max_buttons: 3
+    send:
+      messaging_product: whatsapp
+      recipient_type: individual
+      to: "{{to}}"
+      type: interactive
+      interactive:
+        type: button
+        body:
+          text: "Ciao {{customer_name}}! 🎁 Hai {{points_balance}} punti e puoi attivare:\n\n{{discounts_list}}\n\nTocca lo sconto che vuoi usare quando sei in cassa: vale per un solo acquisto."
+        footer:
+          text: "La Triestina · Programma Fedeltà"
+        action:
+          buttons: "__DYNAMIC__"
+    button_template:
+      type: reply
+      reply:
+        id: "DISC:{{rule_code}}"
+        title: "{{button_label}}"
+
+  discount_near_miss:
+    kind: text
+    params:
+      - customer_name
+      - points_balance
+      - missing_points
+      - next_discount_text
+    body: "Ciao {{customer_name}}, hai {{points_balance}} punti. Ti mancano solo {{missing_points}} punti per sbloccare «{{next_discount_text}}»: alla prossima visita ci sei quasi! 😉"
+
+  discount_no_tiers_left:
+    kind: text
+    params:
+      - customer_name
+      - points_balance
+    body: "Ciao {{customer_name}}, hai {{points_balance}} punti e hai già sbloccato tutti i premi disponibili. Grazie per la tua fedeltà! 💙"
+
+  discount_activated:
+    kind: text
+    params:
+      - discount_text
+    body: "✅ {{discount_text}} attivato! Verrà applicato al tuo acquisto in corso."
+
+  discount_outside_window:
+    kind: text
+    params:
+      - discount_text
+    body: "Il tuo «{{discount_text}}» è pronto, ma si attiva solo durante un acquisto: tocca di nuovo il pulsante mentre sei in cassa. 🛍️"
+
+  discount_error_already_applied_to_transaction:
+    kind: text
+    params: []
+    body: "Su questo acquisto hai già uno sconto attivo: è possibile usarne uno solo per transazione."
+
+  discount_error_already_redeemed:
+    kind: text
+    params:
+      - discount_text
+    body: "Lo sconto «{{discount_text}}» è già stato utilizzato. Tocca «Mostra i miei sconti» per vedere quelli disponibili."
+
+  discount_error_insufficient_points:
+    kind: text
+    params:
+      - discount_text
+      - missing_points
+    body: "«{{discount_text}}» non è più disponibile perché il tuo saldo non è sufficiente. Accumula altri {{missing_points}} punti per poterlo usare! 💪"
+
+  discount_error_not_found:
+    kind: text
+    params: []
+    body: "Questo sconto non è più valido. Tocca «Mostra i miei sconti» per vedere quelli disponibili."
+
+  discount_not_eligible:
+    kind: text
+    params: []
+    body: "Il tuo profilo fedeltà non è attivo per il riscatto degli sconti. Passa in negozio per assistenza."
+
+  onboarding_confirmation:
+    kind: text
+    params:
+      - customer_name
+    body: "Benvenuto a bordo, {{customer_name}}! 💙\n\nIl tuo profilo fedeltà La Triestina è ufficialmente attivo."

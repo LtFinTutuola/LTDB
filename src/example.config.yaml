@@ -7,7 +7,6 @@ excel_polling_interval: 20
 excel_code_column: N
 excel_phone_column: O
 excel_status_column: P
-excel_otp_column: Q
 excel_start_row: 2
 excel_retention_days: 30
 logging:
@@ -21,3 +20,28 @@ auth:
   cookie_name: ltdb_token
   cookie_secure: false
   min_password_length: 4
+loyalty:
+  earning_euro_per_point: 1.0
+  birthday_multiplier: 2
+  birthday_window_days: 3
+  max_discount_buttons: 3
+  redemption_window_seconds: 120
+  pending_confirmation_timeout_seconds: 120
+  manual_window_max_minutes: 30
+  redemption_tiers:
+  - code: TIER_500_5PCT
+    points_required: 500
+    discount_type: PERCENTAGE
+    discount_value: 5.0
+    max_discount_amount: 25.0
+    button_label: Sconto 5% max 25€
+    display_text: Sconto 5% (fino a 25 €)
+    active: true
+  - code: TIER_1000_10PCT
+    points_required: 1000
+    discount_type: PERCENTAGE
+    discount_value: 10.0
+    max_discount_amount: 50.0
+    button_label: Sconto 10% max 50€
+    display_text: Sconto 10% (fino a 50 €)
+    active: true

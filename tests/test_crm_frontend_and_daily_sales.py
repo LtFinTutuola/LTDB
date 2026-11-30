@@ -22,16 +22,16 @@ from src.core.auth import get_current_user
 from src.core.request_context import AuthUser, current_user_var
 from src.main import app
 from src.models.crm import Customer, CustomerStatus, LoyaltyLedgerReason, LoyaltyPointLedger
-from src.services.excel_synchronization_service import cancel_all_post_purchase_timers
+from src.services.transaction_window_service import cancel_all_window_timers
 from src.services.whatsapp_service import mock_whatsapp_provider
 
 
 @pytest.fixture(autouse=True)
 def _cleanup_timers_and_outbox():
     mock_whatsapp_provider.clear_outbox()
-    cancel_all_post_purchase_timers()
+    cancel_all_window_timers()
     yield
-    cancel_all_post_purchase_timers()
+    cancel_all_window_timers()
     mock_whatsapp_provider.clear_outbox()
 
 
@@ -135,12 +135,13 @@ class TestCrmFrontendRoutesAndAssets:
         assert res_js.status_code == 200
         assert "selectCustomer" in res_js.text
         assert "mockCompleteCustomerOnboarding" in res_js.text
-        assert "mockQuickReplyOtp" in res_js.text
+        assert "mockWhatsappTap" in res_js.text
+        assert "mockQuickReplyOtp" not in res_js.text
 
         res_vendite = client.get("/vendite")
         assert res_vendite.status_code == 200
         assert '<th class="col-customer">Cliente</th>' in res_vendite.text
-        assert "Registra Vendita" not in res_vendite.text
+        assert "window.__LTDB_SALES_CONFIG__" in res_vendite.text
 
 
 class TestCrmStrictRolePermissions:
@@ -216,9 +217,13 @@ class TestCrmStrictRolePermissions:
         )
         assert (
             client.post(
-                f"/api/v1/customers/{existing_active.id}/mock-quick-reply-otp",
-                json={"discount_rule_code": "TIER_500_5EUR"},
+                f"/api/v1/customers/{existing_active.id}/mock-whatsapp-tap",
+                json={"button_payload": "SHOW_DISCOUNTS"},
             ).status_code
+            == 403
+        )
+        assert (
+            client.get(f"/api/v1/customers/{existing_active.id}/mock-outbox").status_code
             == 403
         )
         assert (
@@ -249,7 +254,7 @@ class TestCrmStrictRolePermissions:
             == 403
         )
 
-        # 3. Switch back to 'cassa': resend, mock-complete-onboarding, and mock-quick-reply-otp succeed
+        # 3. Switch back to 'cassa': resend, mock-complete-onboarding, and mock-whatsapp-tap succeed
         set_user(fake_cassa)
         assert (
             client.post(f"/api/v1/customers/{pending_id}/resend-whatsapp").status_code
@@ -271,12 +276,12 @@ class TestCrmStrictRolePermissions:
         assert act_res.json()["status"] == "ACTIVE"
         assert act_res.json()["first_name"] == "Anna"
 
-        otp_res = client.post(
-            f"/api/v1/customers/{existing_active.id}/mock-quick-reply-otp",
-            json={"discount_rule_code": "TIER_500_5EUR"},
+        tap_res = client.post(
+            f"/api/v1/customers/{existing_active.id}/mock-whatsapp-tap",
+            json={"button_payload": "SHOW_DISCOUNTS"},
         )
-        assert otp_res.status_code == 200
-        assert len(otp_res.json()["redemption_otp_code"]) == 6
+        assert tap_res.status_code == 200
+        assert tap_res.json()["action"] == "discount_menu_sent"
 
 
 class TestDailySalesTransactionEnrichment:
@@ -296,13 +301,13 @@ class TestDailySalesTransactionEnrichment:
             initial_points=600,
         )
 
-        # Generate an OTP for TIER_500_5EUR on cust
-        otp_resp = client.post(
-            f"/api/v1/customers/{cust.id}/mock-quick-reply-otp",
-            json={"discount_rule_code": "TIER_500_5EUR"},
+        # Customer pre-activates available discounts via WhatsApp "Mostra i miei sconti"
+        show_resp = client.post(
+            f"/api/v1/customers/{cust.id}/mock-whatsapp-tap",
+            json={"button_payload": "SHOW_DISCOUNTS"},
         )
-        assert otp_resp.status_code == 200
-        otp_code = otp_resp.json()["redemption_otp_code"]
+        assert show_resp.status_code == 200
+        assert show_resp.json()["action"] == "discount_menu_sent"
 
         # 1st push from Excel:
         # - Row 10: anonymous sale (no phone)
@@ -327,7 +332,6 @@ class TestDailySalesTransactionEnrichment:
                     "is_exchange": False,
                     "raw_article_code": "ELENA-1",
                     "phone_number": "3408889990",
-                    "redemption_otp": otp_code,
                 },
                 {
                     "excel_row_index": 12,
@@ -367,38 +371,59 @@ class TestDailySalesTransactionEnrichment:
         assert daily_1[1]["transaction_id"] == daily_1[2]["transaction_id"]
         tx_pending = daily_1[1]["transaction"]
         assert tx_pending["identification_status"] == "IDENTIFICATION_PENDING"
+        assert tx_pending["window_open"] is False
         assert tx_pending["items_count"] == 2
         assert tx_pending["customer"]["id"] == cust.id
         assert tx_pending["customer"]["display_name"] == "Elena Conti"
         assert tx_pending["customer"]["is_birthday_window_active"] is True
 
-        # Row 13: new PENDING_ONBOARDING customer
+        # Row 13: new PENDING_ONBOARDING customer (points deferred until closure)
         tx_new = daily_1[3]["transaction"]
         assert tx_new is not None
         assert tx_new["identification_status"] == "IDENTIFICATION_CONFIRMED"
-        assert tx_new["points_net_delta"] == 45
+        assert tx_new["points_net_delta"] == 0
         assert tx_new["customer"]["status"] == "PENDING_ONBOARDING"
         assert tx_new["customer"]["display_name"] == "In attesa di compilazione..."
 
-        # 2nd push on rows 11 & 12 (2nd Ctrl+S confirms Elena's transaction & redeems 5 EUR OTP discount + x2 bday points!)
+        # 2nd push on rows 11 & 12 (2nd Ctrl+S confirms Elena's transaction and opens the 120s window!)
         res_push_2 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={"date": target_day, "rows": push_payload_1["rows"][1:3]},
         )
         assert res_push_2.status_code == 200
 
+        # Customer taps Quick Reply button on WhatsApp to redeem TIER_500_5PCT (5% of full list 120+80=200 EUR = 10.00 EUR)
+        redeem_resp = client.post(
+            f"/api/v1/customers/{cust.id}/mock-whatsapp-tap",
+            json={"button_payload": "DISC:TIER_500_5PCT"},
+        )
+        assert redeem_resp.status_code == 200
+        assert redeem_resp.json()["action"] == "discount_redeemed"
+
         daily_2 = client.get(
             f"/api/v1/excel-synchronization/daily-sales?target_date={target_day}"
         ).json()["data"]
         tx_conf = daily_2[1]["transaction"]
         assert tx_conf["identification_status"] == "IDENTIFICATION_CONFIRMED"
-        assert tx_conf["loyalty_discount_amount"] == 5.0
-        assert tx_conf["net_payable"] == 175.0
-        assert tx_conf["points_redeemed_total"] == 500
-        # 175 EUR net -> 175 base + 175 birthday bonus = 350 earned; net delta = 350 - 500 = -150
-        assert tx_conf["points_earned_total"] == 350
-        assert tx_conf["points_net_delta"] == -150
-        assert tx_conf["customer"]["points_balance"] == 450  # 600 - 150
+        assert tx_conf["window_open"] is True
+        assert tx_conf["loyalty_discount_amount"] == 10.0
+        assert tx_conf["net_payable"] == 170.0
+        # While open, points are deferred until closure
+        assert tx_conf["points_redeemed_total"] == 0
+        assert tx_conf["points_earned_total"] == 0
+
+        # Close transaction -> points finalized: -500 redemption + 170 base + 170 birthday bonus = -160 net
+        close_res = client.post(f"/api/v1/transactions/{tx_conf['id']}/close")
+        assert close_res.status_code == 200
+        daily_3 = client.get(
+            f"/api/v1/excel-synchronization/daily-sales?target_date={target_day}"
+        ).json()["data"]
+        tx_closed = daily_3[1]["transaction"]
+        assert tx_closed["window_open"] is False
+        assert tx_closed["points_redeemed_total"] == 500
+        assert tx_closed["points_earned_total"] == 340
+        assert tx_closed["points_net_delta"] == -160
+        assert tx_closed["customer"]["points_balance"] == 440  # 600 - 160
 
 
 class TestFrontendJsModulesAndPartitionLogic:
@@ -413,6 +438,7 @@ class TestFrontendJsModulesAndPartitionLogic:
             "src/static/js/api.js",
             "src/static/js/customers_page.js",
             "src/static/js/sales_page.js",
+            "src/static/js/settings_page.js",
         ]:
             chk = subprocess.run([node_bin, "--check", js_file], capture_output=True, text=True)
             assert chk.returncode == 0, f"SyntaxError in {js_file}: {chk.stderr}"
@@ -497,3 +523,21 @@ class TestFrontendJsModulesAndPartitionLogic:
         )
         assert res.returncode == 0, f"JS unit test failed: {res.stderr}"
         assert "ALL_JS_ASSERTIONS_OK" in res.stdout
+
+    def test_clienti_consents_are_readonly_and_discounts_banner_always_shown(self):
+        from pathlib import Path
+
+        client = TestClient(app)
+        res = client.get("/clienti")
+        assert res.status_code == 200
+        html = res.text
+        assert 'id="edit-consent-marketing" disabled' in html
+        assert 'id="edit-consent-profiling" disabled' in html
+
+        js_src = (
+            Path(__file__).resolve().parents[1] / "src" / "static" / "js" / "customers_page.js"
+        ).read_text(encoding="utf-8")
+        assert "dom.editConsentMkt.disabled = true;" in js_src
+        assert "dom.editConsentProf.disabled = true;" in js_src
+        assert "if (!discounts.length && !isMock) return;" not in js_src
+        assert "Sconti pre-attivati (WhatsApp):" in js_src

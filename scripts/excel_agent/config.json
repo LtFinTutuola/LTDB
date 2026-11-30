@@ -12,7 +12,6 @@
     "excel_code_column": "N",
     "excel_phone_column": "O",
     "excel_status_column": "P",
-    "excel_otp_column": "Q",
     "start_row": 10,
     "excel_polling_interval": 5,
     "retention_days": 30

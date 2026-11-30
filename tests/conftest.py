@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 from src.models.base import Base
 # Import all model modules so every table is registered on Base.metadata
-from src.models import pim, wms, sales, staging, excel_sales, users, crm  # noqa: F401
+from src.models import pim, wms, sales, staging, excel_sales, users, crm, whatsapp  # noqa: F401
 
 # Register the test logger plugin hooks
 from tests.test_logger_plugin import pytest_runtest_makereport, pytest_sessionfinish  # noqa: F401
@@ -32,10 +32,14 @@ def _auth_override(monkeypatch):
     so that all existing tests continue to pass without 401 Unauthorized errors,
     and defaults WHATSAPP_PROVIDER to 'mock' so automated tests never hit live Meta APIs.
     """
+    from copy import deepcopy
     from src.main import app
-    from src.core.config import settings
+    from src.core.config import default_redemption_tiers, settings
 
     monkeypatch.setattr(settings, "WHATSAPP_PROVIDER", "mock")
+    monkeypatch.setattr(settings, "LOYALTY_REDEMPTION_TIERS", deepcopy(default_redemption_tiers))
+    monkeypatch.setattr(settings, "LOYALTY_MAX_DISCOUNT_BUTTONS", 3)
+    monkeypatch.setattr(settings, "LOYALTY_EARNING_EURO_PER_POINT", 1.0)
 
     def override_user():
         current_user_var.set(FAKE_ADMIN)

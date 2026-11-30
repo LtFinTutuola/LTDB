@@ -12,7 +12,7 @@ class ExcelSaleStatus(str, Enum):
 
 class ExcelSaleBase(BaseModel):
     date: date
-    excel_row_index: int
+    excel_row_index: Optional[int] = None
     excel_file_column: Optional[int] = None
     status: ExcelSaleStatus = ExcelSaleStatus.ORPHAN
     starting_price: Optional[float] = None
@@ -42,7 +42,7 @@ class ExcelSaleResponse(ExcelSaleBase):
 class ExcelSaleListItem(BaseModel):
     id: str
     date: str
-    excel_row_index: int
+    excel_row_index: Optional[int] = None
     excel_file_column: Optional[int] = None
     status: ExcelSaleStatus
     starting_price: Optional[float] = None
@@ -53,7 +53,6 @@ class ExcelSaleListItem(BaseModel):
     photo_url: Optional[str] = None
 
 
-
 class ColumnAggregation(BaseModel):
     col_index: int
     total_revenue: float
@@ -62,6 +61,7 @@ class ColumnAggregation(BaseModel):
     total_sales: int
     avg_price: float
 
+
 class MetricComparison(BaseModel):
     today: float
     dow_avg: float
@@ -69,6 +69,7 @@ class MetricComparison(BaseModel):
     general_avg: float
     general_diff: float
     is_constant: bool = False
+
 
 class PnLSummary(BaseModel):
     total_list_price: MetricComparison
@@ -83,6 +84,7 @@ class PnLSummary(BaseModel):
     residuo: MetricComparison
     imposizione_mutuo: MetricComparison
     net_margin: MetricComparison
+
 
 class AggregationsResponse(BaseModel):
     columns: list[ColumnAggregation]
@@ -105,7 +107,6 @@ class ExcelAgentConfigData(BaseModel):
     excel_code_column: str
     excel_phone_column: str = "O"
     excel_status_column: str = "P"
-    excel_otp_column: str = "Q"
     start_row: int
     excel_polling_interval: int
     retention_days: int
@@ -125,15 +126,24 @@ class ExcelRowPushItem(BaseModel):
     raw_article_code: Optional[str] = None
     is_unprocessable: bool = False
     phone_number: Optional[str] = None
-    redemption_otp: Optional[str] = None
 
 
-class ExcelRowUpdateItem(BaseModel):
+class FullStateRow(BaseModel):
     excel_row_index: int
-    col_p_status: Optional[str] = None
+    excel_file_column: Optional[int] = None
+    starting_price: Optional[float] = None
     selling_price: Optional[float] = None
-    col_o_phone: Optional[str] = None
+    is_exchange: bool = False
+    raw_article_code: Optional[str] = None
+    col_o_phone: str = ""
+    col_p_status: str = ""
     identification_pending: bool = False
+
+
+class FullState(BaseModel):
+    date: str
+    state_hash: str
+    rows: list[FullStateRow] = []
 
 
 class ExcelAgentStatusPayload(BaseModel):
@@ -141,6 +151,7 @@ class ExcelAgentStatusPayload(BaseModel):
     monitored_file: Optional[str] = None
     file_readable: bool = False
     last_sync_at: Optional[str] = None
+    applied_state_hash: Optional[str] = None
 
 
 class ExcelPushBatchRequest(BaseModel):
@@ -154,6 +165,5 @@ class ExcelPushBatchResponse(BaseModel):
     message: str
     confirmed_row_indexes: list[int]
     inserted_ids: list[str] = []
-    row_updates: list[ExcelRowUpdateItem] = []
-    async_row_updates: list[ExcelRowUpdateItem] = []
+    full_state: Optional[FullState] = None
     agent_commands: list[dict[str, Any]] = []

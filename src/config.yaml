@@ -7,7 +7,6 @@ excel_polling_interval: 5
 excel_code_column: N
 excel_phone_column: O
 excel_status_column: P
-excel_otp_column: Q
 excel_start_row: 10
 excel_retention_days: 30
 logging:
@@ -25,15 +24,39 @@ loyalty:
   earning_euro_per_point: 1.0
   birthday_multiplier: 2
   birthday_window_days: 3
-  post_purchase_debounce_seconds: 5
+  max_discount_buttons: 3
+  redemption_window_seconds: 120
+  pending_confirmation_timeout_seconds: 120
+  manual_window_max_minutes: 30
   redemption_tiers:
-  - code: TIER_500_5EUR
-    points_required: 500
-    discount_type: FIXED
-    discount_value: 5.0
-    label: 500 Punti → 5,00 € di sconto
+  - code: TIER_500_5PCTS
+    points_required: 550
+    discount_type: PERCENTAGE
+    discount_value: 10.0
+    max_discount_amount: 30.0
+    button_label: Sconto 10% max 30€
+    display_text: Sconto 10% (fino a 30 €)
+    active: true
   - code: TIER_1000_10PCT
     points_required: 1000
     discount_type: PERCENTAGE
     discount_value: 10.0
-    label: 1.000 Punti → 10% di sconto
+    max_discount_amount: 50.0
+    button_label: Sconto 10% max 50€
+    display_text: Sconto 10% (fino a 50 €)
+    active: true
+  - code: TIER_7500_5EUR
+    points_required: 750
+    discount_type: FIXED
+    discount_value: 5.0
+    button_label: Sconto 5€
+    display_text: 750 Punti → 5,00 € di sconto
+    active: true
+  - code: TIER_1500_PCT
+    points_required: 1500
+    discount_type: PERCENTAGE
+    discount_value: 20.0
+    max_discount_amount: 100.0
+    button_label: Sconto 20% max 100€
+    display_text: Sconto 20% (fino a 100 €)
+    active: true

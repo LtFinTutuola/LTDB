@@ -226,9 +226,9 @@
 }
 
 .col-customer {
-    width: 175px;
-    min-width: 155px;
-    max-width: 220px;
+    width: 225px;
+    min-width: 195px;
+    max-width: 270px;
     vertical-align: middle !important;
     padding: 4px 8px !important;
 }
@@ -249,6 +249,117 @@
     border-bottom: 2px solid rgba(168, 199, 250, 0.32);
 }
 
+/* Active Open Transaction Highlight across ALL composing rows */
+.sales-table tbody tr.tx-row--window-open td {
+    background: rgba(16, 185, 129, 0.085);
+}
+
+.sales-table tbody tr.tx-row--window-open:hover td {
+    background: rgba(16, 185, 129, 0.12);
+}
+
+.sales-table tbody tr.tx-row--window-open.tx-group-start td,
+.sales-table tbody tr.tx-row--window-open.tx-group-single td {
+    border-top: 2px solid rgba(52, 211, 153, 0.65);
+}
+
+.sales-table tbody tr.tx-row--window-open.tx-group-end td,
+.sales-table tbody tr.tx-row--window-open.tx-group-single td {
+    border-bottom: 2px solid rgba(52, 211, 153, 0.65);
+}
+
+.sales-table tbody tr.tx-row--window-open td:first-child {
+    box-shadow: inset 3px 0 0 #34d399;
+}
+
+.sales-table tbody tr.tx-row--window-open td.col-customer {
+    background: rgba(16, 185, 129, 0.11);
+    border-left: 2px solid rgba(52, 211, 153, 0.5);
+    border-right: 2px solid rgba(52, 211, 153, 0.65);
+}
+
+/* External Action Bar Row below an Open Transaction (outside the highlighted sale rows) */
+.sales-table tbody tr.tx-open-actions-row {
+    height: auto !important;
+    background: transparent !important;
+}
+
+.sales-table tbody tr.tx-open-actions-row:hover {
+    background: transparent !important;
+}
+
+.sales-table tbody tr.tx-open-actions-row td {
+    height: auto !important;
+    padding: 6px 10px 10px 10px !important;
+    border-left: none !important;
+    border-right: none !important;
+    border-top: none !important;
+    border-bottom: 1px solid var(--border-color);
+    background: rgba(16, 185, 129, 0.035);
+}
+
+.tx-open-actions-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.tx-open-actions-bar__info {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.tx-open-actions-bar__dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #34d399;
+    box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
+    flex-shrink: 0;
+}
+
+.tx-open-actions-bar__meta {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.tx-open-actions-bar__buttons {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.btn-detach-tx-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    background: transparent;
+    color: #fcd34d;
+    border: 1px solid rgba(252, 211, 77, 0.45);
+    transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.btn-detach-tx-row:hover:not(:disabled) {
+    background: rgba(252, 211, 77, 0.12);
+    border-color: #fcd34d;
+}
+
+.btn-detach-tx-row:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 .sales-table tbody td.col-customer--spanned {
     background: rgba(168, 199, 250, 0.06);
     border-left: 2px solid rgba(168, 199, 250, 0.35);
@@ -260,12 +371,31 @@
     flex-direction: column;
     gap: 3px;
     min-width: 0;
+    width: 100%;
+}
+
+.tx-customer-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+    width: 100%;
+}
+
+.tx-customer-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
 }
 
 .tx-customer-link {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
     color: var(--accent);
     font-weight: 600;
     font-size: 12px;
@@ -273,7 +403,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 100%;
 }
 
 .tx-customer-link:hover {
@@ -283,6 +412,35 @@
 
 .tx-customer-link--pending {
     color: #e3b341;
+}
+
+.btn-unlink-tx-customer {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.12s ease;
+}
+
+.btn-unlink-tx-customer:hover:not(:disabled) {
+    color: var(--error, #f85149);
+    background: rgba(248, 81, 73, 0.14);
+    border-color: rgba(248, 81, 73, 0.35);
+}
+
+.btn-unlink-tx-customer:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
 }
 
 .tx-customer-badges {
@@ -324,6 +482,231 @@
     background: rgba(168, 199, 250, 0.14);
     color: var(--accent);
     border: 1px solid rgba(168, 199, 250, 0.3);
+}
+
+.tx-mini-badge--window-open {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+    border: 1px solid rgba(16, 185, 129, 0.4);
+}
+
+.btn-close-tx-window {
+    margin-top: 0;
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 11px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    background: var(--accent);
+    color: #0b1426;
+    border: 1px solid var(--accent);
+    transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.btn-close-tx-window:hover:not(:disabled) {
+    background: var(--accent-hover, #c2dbff);
+    border-color: var(--accent-hover, #c2dbff);
+    color: #0b1426;
+}
+
+.btn-close-tx-window:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.btn-link-orphan-customer {
+    background: transparent;
+    border: 1px dashed var(--border-color);
+    color: var(--text-muted);
+    border-radius: 6px;
+    padding: 2px 7px;
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.btn-link-orphan-customer:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+/* Inline '+' Add Sale Row at bottom of Vendite table */
+.sales-inline-trigger-row td {
+    background: rgba(255, 255, 255, 0.015);
+    padding: 6px 10px !important;
+}
+
+.btn-open-inline-sale {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: 1px dashed var(--border-color);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.btn-open-inline-sale:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: rgba(168, 199, 250, 0.07);
+}
+
+.sales-inline-editor-row td {
+    background: rgba(168, 199, 250, 0.045);
+    padding: 0 !important;
+    height: 36px;
+    vertical-align: middle !important;
+    position: relative;
+}
+
+.sales-inline-editor-row td.col-status {
+    padding: 0 4px !important;
+    text-align: center;
+}
+
+.sales-inline-editor-row td.col-customer {
+    padding: 4px 6px !important;
+    height: auto !important;
+    vertical-align: middle !important;
+}
+
+.sales-inline-editor-row td:focus-within {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    background: rgba(168, 199, 250, 0.1);
+}
+
+.excel-grid-input {
+    width: 100%;
+    height: 100%;
+    min-height: 34px;
+    box-sizing: border-box;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-family: inherit;
+    text-align: center;
+    padding: 4px 5px;
+    outline: none;
+    font-variant-numeric: tabular-nums;
+}
+
+.excel-grid-input::placeholder {
+    color: var(--text-muted);
+    opacity: 0.4;
+    font-size: 11px;
+}
+
+.excel-grid-input--active-cat {
+    font-weight: 700;
+}
+
+.excel-grid-input--negative {
+    color: #f87171;
+    font-weight: 700;
+}
+
+.excel-grid-input--text {
+    text-align: left;
+    padding: 4px 7px;
+}
+
+.excel-grid-cancel-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+    line-height: 1;
+}
+
+.excel-grid-cancel-btn:hover {
+    color: var(--error, #f85149);
+    background: rgba(248, 81, 73, 0.14);
+}
+
+.inline-sale-input,
+.inline-sale-select {
+    width: 100%;
+    box-sizing: border-box;
+    background: var(--bg-app);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font-size: 12px;
+}
+
+.inline-sale-input:focus,
+.inline-sale-select:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.inline-cust-dropdown {
+    margin-top: 4px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    max-height: 150px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+}
+
+.inline-cust-option {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+    text-align: left;
+    padding: 5px 8px;
+    font-size: 11.5px;
+    cursor: pointer;
+}
+
+.inline-cust-option:hover {
+    background: rgba(168, 199, 250, 0.12);
+}
+
+.inline-sale-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 5px;
+}
+
+.btn-inline-save {
+    background: var(--accent);
+    color: #0b1426;
+    border: none;
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.btn-inline-cancel {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    cursor: pointer;
 }
 
 .tx-group-caption {

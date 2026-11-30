@@ -63,11 +63,24 @@ class ExcelSaleRepository(BaseRepository[ExcelSale, ExcelSaleCreate, ExcelSaleCr
         )
         if target_date:
             query = query.filter(self.model.date == target_date)
-        return query.order_by(self.model.excel_row_index.asc()).all()
+        return query.order_by(
+            self.model.excel_row_index.is_(None).asc(),
+            self.model.excel_row_index.asc(),
+            self.model.created_at.asc(),
+        ).all()
 
     def get_all_by_date(self, db: Session, target_date: date) -> List[ExcelSale]:
-        """Returns all records for a specific date, ordered by row index."""
-        return db.query(self.model).filter(self.model.date == target_date).order_by(self.model.excel_row_index.asc()).all()
+        """Returns all records for a specific date, ordered by row index (NULLS LAST)."""
+        return (
+            db.query(self.model)
+            .filter(self.model.date == target_date)
+            .order_by(
+                self.model.excel_row_index.is_(None).asc(),
+                self.model.excel_row_index.asc(),
+                self.model.created_at.asc(),
+            )
+            .all()
+        )
 
     def find_historical_pattern_date(
         self,

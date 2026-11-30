@@ -1,18 +1,19 @@
 """
 src/services/loyalty_service.py
 -------------------------------
-Core CRM & Loyalty Service (Phase 3):
-- 4-Step atomic mathematical engine for transactions, proportional loyalty discount spreading,
-  and immutable append-only loyalty_point_ledger movements.
+Core CRM & Loyalty Service:
+- 4-Step atomic mathematical engine for transactions, percentage+cap loyalty discount spreading
+  with `pre_loyalty_selling_price` snapshots, automatic recalculation on open windows, discount
+  release on invalidation/customer swap, and immutable append-only `loyalty_point_ledger` movements.
 - Retroactive birthday bonus calculation upon WhatsApp Flow onboarding completion.
-- Transaction creation from LTDB UI (with optional immediate WMS reconciliation),
-  transaction editing (with PRICE_CORRECTION and automatic manual_review reset),
-  and grouping of existing ExcelSale rows into a Transaction.
-- Customer CRM search, full profile detail with KPIs, demographic/consent updates,
+- Transaction creation from LTDB UI (with progressive `excel_row_index`, `MANUAL` window, and optional
+  immediate WMS reconciliation), transaction editing, explicit transaction window closure, and grouping
+  of existing ExcelSale rows into a Transaction.
+- Customer CRM search, full profile detail with KPIs and `customer_discounts`, demographic/consent updates,
   admin manual points adjustment, GDPR anonymization, and duplicate profile merge.
 """
 import calendar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
@@ -23,18 +24,23 @@ from src.core.config import settings
 from src.core.logger import get_logger
 from src.models.crm import (
     Customer,
+    CustomerDiscount,
+    CustomerDiscountStatus,
+    CustomerIdentificationStatus,
     CustomerStatus,
     LoyaltyLedgerReason,
     LoyaltyPointLedger,
     Transaction,
+    TransactionWindowMode,
 )
-from src.models.excel_sales import ExcelSale
+from src.models.excel_sales import ExcelSale, ExcelSaleOrigin
 from src.models.pim import ArticlePhoto
 from src.models.wms import Article, ArticleStatus, MovementReason
 from src.repositories.crm_repo import crm_customer_repo
 from src.repositories.wms_repo import wms_repo
 from src.schemas.crm import (
     CustomerDetailOut,
+    CustomerDiscountOut,
     CustomerKpiOut,
     CustomerListItemOut,
     CustomerMergeRequest,
@@ -42,13 +48,14 @@ from src.schemas.crm import (
     LoyaltyLedgerEntryOut,
     TransactionCreateRequest,
     TransactionFromExcelSalesRequest,
-    TransactionItemIn,
     TransactionOut,
     TransactionSaleLineOut,
+    TransactionUnlinkCustomerResponse,
     TransactionUpdateRequest,
 )
 from src.schemas.excel_sales import ExcelSaleStatus
 from src.schemas.wms import StockUpdate
+from src.services.customer_discount_service import reevaluate_customer_discounts
 from src.services.customer_onboarding_service import (
     CustomerAlreadyExistsError,
     CustomerNotFoundError,
@@ -58,6 +65,11 @@ from src.services.customer_onboarding_service import (
     normalize_title_case,
 )
 from src.services.search_service import invalidate_search_cache
+from src.services.transaction_window_service import (
+    close_transaction,
+    is_transaction_window_open,
+    open_or_extend_transaction_window,
+)
 
 logger = get_logger()
 
@@ -119,20 +131,6 @@ def get_redemption_tier(discount_rule_code: str) -> Dict[str, Any]:
     raise ValueError(f"Soglia di sconto punti non valida o inesistente: '{discount_rule_code}'")
 
 
-def get_top_redeemable_tiers(points_balance: int, max_tiers: int = 3) -> List[Dict[str, Any]]:
-    """
-    Returns up to `max_tiers` highest-threshold loyalty discount tiers currently unlocked
-    by `points_balance`, ordered from highest points_required descending.
-    """
-    tiers = [
-        tier
-        for tier in (settings.LOYALTY_REDEMPTION_TIERS or [])
-        if isinstance(tier, dict) and int(tier.get("points_required", 0)) <= points_balance
-    ]
-    tiers.sort(key=lambda t: int(t.get("points_required", 0)), reverse=True)
-    return tiers[:max_tiers]
-
-
 def is_customer_eligible_for_birthday_bonus(
     db: Session,
     customer: Optional[Customer],
@@ -162,6 +160,18 @@ def is_customer_eligible_for_birthday_bonus(
     if not used_dates:
         return True
     return all(d == tx_date for d in used_dates)
+
+
+def _next_available_excel_row_index(db: Session, target_date: date) -> int:
+    """Computes the next contiguous `excel_row_index` for `target_date`."""
+    current_max = (
+        db.query(func.max(ExcelSale.excel_row_index))
+        .filter(ExcelSale.date == target_date)
+        .scalar()
+    )
+    floor_idx = max(1, int(settings.EXCEL_START_ROW) - 1)
+    base = int(current_max) if current_max is not None and int(current_max) >= floor_idx else floor_idx
+    return base + 1
 
 
 # ---------------------------------------------------------------------------
@@ -236,11 +246,9 @@ def _unreconcile_sale_line_from_wms(
     article = wms_repo.get(db, sale_line.article_id)
     if article:
         if not sale_line.is_exchange:
-            # Revert sale -> back to AVAILABLE
             article.status = ArticleStatus.AVAILABLE
             reason_id = _get_or_create_movement_reason(db, "EXCEL_RETURN", 1)
         else:
-            # Revert return -> back to SOLD
             article.status = ArticleStatus.SOLD
             reason_id = _get_or_create_movement_reason(db, "EXCEL_SALE", -1)
         db.add(article)
@@ -264,19 +272,32 @@ def _unreconcile_sale_line_from_wms(
 
 def restore_pre_loyalty_prices(transaction: Transaction) -> None:
     """
-    Step 1 — Restores pre-loyalty selling_price on all purchase rows (is_exchange == False)
-    if the transaction currently has an active loyalty_discount_amount > 0.
-    Absorbs any rounding cent remainder on the last purchase row.
+    Step 1 — Restores pre-loyalty `selling_price` on purchase rows (`is_exchange == False`).
+    Uses the exact `pre_loyalty_selling_price` snapshot (D8) whenever recorded on rows,
+    falling back to proportional weight restoration for historical rows without snapshots.
     """
     old_discount = _to_cents(transaction.loyalty_discount_amount)
+    purchase_rows = [r for r in transaction.excel_sales if not r.is_exchange]
+
     if old_discount <= Decimal("0.00"):
+        for r in purchase_rows:
+            r.pre_loyalty_selling_price = None
         return
 
-    purchase_rows = [r for r in transaction.excel_sales if not r.is_exchange]
     if not purchase_rows:
         transaction.loyalty_discount_amount = Decimal("0.00")
         return
 
+    has_any_snapshot = any(r.pre_loyalty_selling_price is not None for r in purchase_rows)
+    if has_any_snapshot:
+        for r in purchase_rows:
+            if r.pre_loyalty_selling_price is not None:
+                r.selling_price = float(_to_cents(r.pre_loyalty_selling_price))
+                r.pre_loyalty_selling_price = None
+        transaction.loyalty_discount_amount = Decimal("0.00")
+        return
+
+    # Proportional fallback for legacy records without snapshot
     current_prices = [_to_cents(r.selling_price) for r in purchase_rows]
     current_sum = sum(current_prices, Decimal("0.00"))
 
@@ -284,7 +305,6 @@ def restore_pre_loyalty_prices(transaction: Transaction) -> None:
         weights = current_prices
         weight_sum = current_sum
     else:
-        # Fallback if a 100% / fixed discount reduced all selling_price values to 0.00
         starting_prices = [_to_cents(r.starting_price) for r in purchase_rows]
         starting_sum = sum(starting_prices, Decimal("0.00"))
         if starting_sum > Decimal("0.00"):
@@ -294,7 +314,6 @@ def restore_pre_loyalty_prices(transaction: Transaction) -> None:
             weights = [Decimal("1.00") for _ in purchase_rows]
             weight_sum = Decimal(len(purchase_rows))
 
-    # Absorb rounding cent remainder on the purchase row with the highest weight (tie-break: last row)
     remainder_idx = max(range(len(purchase_rows)), key=lambda i: (weights[i], i))
     deltas: List[Decimal] = [Decimal("0.00")] * len(purchase_rows)
     allocated_sum = Decimal("0.00")
@@ -308,8 +327,46 @@ def restore_pre_loyalty_prices(transaction: Transaction) -> None:
 
     for idx, row in enumerate(purchase_rows):
         row.selling_price = float(_to_cents(row.selling_price) + deltas[idx])
+        row.pre_loyalty_selling_price = None
 
     transaction.loyalty_discount_amount = Decimal("0.00")
+
+
+def _release_linked_discount_record(db: Session, transaction_id: str) -> Optional[str]:
+    """
+    Detaches any `CustomerDiscount` linked to `transaction_id`, reverting it to `AVAILABLE`
+    so `reevaluate_customer_discounts` can classify it according to the restored balance (Q5).
+    Returns the affected `customer_id` if a discount was detached.
+    """
+    linked = (
+        db.query(CustomerDiscount)
+        .filter(CustomerDiscount.transaction_id == transaction_id)
+        .first()
+    )
+    if linked is None:
+        return None
+    affected_cust_id = str(linked.customer_id)
+    existing_open = (
+        db.query(CustomerDiscount)
+        .filter(
+            CustomerDiscount.customer_id == affected_cust_id,
+            CustomerDiscount.discount_rule_code == linked.discount_rule_code,
+            CustomerDiscount.id != linked.id,
+            CustomerDiscount.status.in_(
+                [CustomerDiscountStatus.AVAILABLE, CustomerDiscountStatus.UNAVAILABLE]
+            ),
+        )
+        .first()
+    )
+    if existing_open is not None:
+        db.delete(linked)
+    else:
+        linked.transaction_id = None
+        linked.redeemed_at = None
+        linked.status = CustomerDiscountStatus.AVAILABLE
+        db.add(linked)
+    db.flush()
+    return affected_cust_id
 
 
 def _apply_loyalty_engine(
@@ -319,16 +376,19 @@ def _apply_loyalty_engine(
     previous_customer_id: Optional[str] = None,
     now: Optional[datetime] = None,
     preserve_manual_prices: bool = False,
+    customer_discount_id: Optional[str] = None,
 ) -> None:
     """
     Executes Steps 1 to 4 of the Loyalty Mathematical Engine inside the current DB transaction:
-    - Step 1: Restores pre-loyalty selling prices if transaction.loyalty_discount_amount > 0
-      (skipped when `preserve_manual_prices=True` for direct Excel price edits on confirmed sales).
-    - Step 2: Computes net discountable total T_netto = S_acq - S_resi.
-    - Step 3: Validates and spreads loyalty discount proportionally across purchase rows
-      (when `preserve_manual_prices=False`).
-    - Step 4: Writes immutable entries to loyalty_point_ledger (or PRICE_CORRECTION on edit),
-      preventing duplicate DISCOUNT_REDEMPTION or PURCHASE_EARN entries.
+    - Step 1: Restores pre-loyalty selling prices via `pre_loyalty_selling_price` snapshot
+      (skipped when `preserve_manual_prices=True` for direct Excel edits on closed transactions).
+    - Step 2: Computes net discountable total `T_netto = S_acq - S_resi`.
+    - Step 3: Validates and spreads loyalty discount (percentage with `max_discount_amount` cap)
+      proportionally across purchase rows (`is_exchange == False`), storing `pre_loyalty_selling_price`.
+      If an already-discounted open transaction drops to `T_netto <= 0` (Q5), automatically releases
+      the discount and restores points via `PRICE_CORRECTION`.
+    - Step 4: Writes immutable entries to `loyalty_point_ledger` (recording `customer_discount_id` on
+      `DISCOUNT_REDEMPTION`), and re-evaluates the customer's open `customer_discounts` records.
     """
     current_dt = now or _utc_now_naive()
     prior_discount_rule_code = transaction.discount_rule_code
@@ -337,7 +397,6 @@ def _apply_loyalty_engine(
     if not preserve_manual_prices and _to_cents(transaction.loyalty_discount_amount) > Decimal("0.00"):
         restore_pre_loyalty_prices(transaction)
 
-    # Fetch and validate target customer if any
     customer: Optional[Customer] = None
     if transaction.customer_id:
         customer = crm_customer_repo.get(db, transaction.customer_id)
@@ -374,13 +433,25 @@ def _apply_loyalty_engine(
     s_resi = sum((abs(_to_cents(r.selling_price)) for r in return_rows), Decimal("0.00"))
     t_netto = _to_cents(s_acq - s_resi)
 
+    # Q5: If customer changed or discount is cleared or net cart dropped <= 0 on an already-redeemed discount, release it
+    released_customer_id: Optional[str] = None
+    if prior_discount_rule_code and not preserve_manual_prices:
+        cart_no_longer_discountable = (
+            not purchase_rows or t_netto <= Decimal("0.00") or s_acq <= Decimal("0.00")
+        )
+        customer_changed = (
+            previous_customer_id is not None and previous_customer_id != transaction.customer_id
+        ) or transaction.customer_id is None
+        if customer_changed or target_discount_rule_code is None or cart_no_longer_discountable:
+            released_customer_id = _release_linked_discount_record(db, str(transaction.id))
+            if cart_no_longer_discountable or customer_changed:
+                target_discount_rule_code = None
+
     # Step 3: Validate and Spread Loyalty Discount
     tier: Optional[Dict[str, Any]] = None
     discount_amount = Decimal("0.00")
 
     if preserve_manual_prices:
-        # Excel is the single source of truth for row prices on manual post-confirmation price edits:
-        # keep existing row prices and keep any already-redeemed discount rule/amount immutable.
         if transaction.discount_rule_code:
             try:
                 tier = get_redemption_tier(transaction.discount_rule_code)
@@ -400,11 +471,11 @@ def _apply_loyalty_engine(
         points_required = int(tier["points_required"])
 
         is_same_already_redeemed_rule = (
-            has_redemption_entry and prior_discount_rule_code == target_discount_rule_code
+            (has_redemption_entry or prior_discount_rule_code == target_discount_rule_code)
+            and prior_discount_rule_code == target_discount_rule_code
         )
         if not is_same_already_redeemed_rule:
-            # Available points excluding any movements already recorded on this transaction
-            available_points = crm_customer_repo.get_points_balance(
+            available_points = crm_customer_repo.get_effective_available_points(
                 db, customer.id, exclude_transaction_id=transaction.id
             )
             if available_points < points_required:
@@ -420,32 +491,76 @@ def _apply_loyalty_engine(
         discount_type = str(tier["discount_type"]).upper()
         discount_value = Decimal(str(tier["discount_value"]))
 
+        row_prices = [_to_cents(r.selling_price) for r in purchase_rows]
+        row_list_prices = [
+            _to_cents(r.starting_price)
+            if (r.starting_price is not None and _to_cents(r.starting_price) > Decimal("0.00"))
+            else row_prices[i]
+            for i, r in enumerate(purchase_rows)
+        ]
+        s_list_acq = sum(row_list_prices, Decimal("0.00"))
+        t_list_netto = _to_cents(s_list_acq - s_resi)
+
         if discount_type == "PERCENTAGE":
-            discount_amount = _to_cents(t_netto * (discount_value / Decimal("100")))
+            # Percentage loyalty discounts are calculated on the full list price (PL / starting_price)
+            # minus returns, then capped by max_discount_amount (if any) and by payable total.
+            base_for_pct = t_list_netto if t_list_netto > Decimal("0.00") else t_netto
+            raw_disc = _to_cents(base_for_pct * (discount_value / Decimal("100")))
+            cap_val = tier.get("max_discount_amount")
+            if cap_val is not None:
+                discount_amount = min(raw_disc, _to_cents(Decimal(str(cap_val))))
+            else:
+                discount_amount = raw_disc
+            discount_amount = min(discount_amount, t_netto, s_acq)
         elif discount_type == "FIXED":
-            discount_amount = min(_to_cents(discount_value), t_netto)
+            discount_amount = min(_to_cents(discount_value), t_netto, s_acq)
         else:
             raise ValueError(f"Tipo di sconto non supportato: '{discount_type}'")
 
-        # Proportional spreading across purchase_rows (is_exchange == False),
-        # absorbing any rounding cent remainder on the highest-priced purchase row (tie-break: last row)
-        row_prices = [_to_cents(r.selling_price) for r in purchase_rows]
-        remainder_idx = max(range(len(purchase_rows)), key=lambda i: (row_prices[i], i))
+        # Proportional spreading weighted by full list prices (for PERCENTAGE) or selling prices (for FIXED)
+        weights = (
+            row_list_prices
+            if (discount_type == "PERCENTAGE" and s_list_acq > Decimal("0.00"))
+            else row_prices
+        )
+        weight_sum = sum(weights, Decimal("0.00"))
+        remainder_idx = max(range(len(purchase_rows)), key=lambda i: (weights[i], i))
         discounts: List[Decimal] = [Decimal("0.00")] * len(purchase_rows)
         allocated_discount = Decimal("0.00")
         for idx in range(len(purchase_rows)):
             if idx == remainder_idx:
                 continue
-            d_i = _to_cents(discount_amount * (row_prices[idx] / s_acq))
+            d_i = _to_cents(discount_amount * (weights[idx] / weight_sum))
             discounts[idx] = d_i
             allocated_discount += d_i
         discounts[remainder_idx] = _to_cents(discount_amount - allocated_discount)
 
+        # Safety clamp: ensure no individual row drops below 0.00 EUR, redistributing any overflow
+        overflow = Decimal("0.00")
+        for idx in range(len(purchase_rows)):
+            if discounts[idx] > row_prices[idx]:
+                overflow += _to_cents(discounts[idx] - row_prices[idx])
+                discounts[idx] = row_prices[idx]
+        if overflow > Decimal("0.00"):
+            for idx in sorted(
+                range(len(purchase_rows)),
+                key=lambda i: (row_prices[i] - discounts[i], i),
+                reverse=True,
+            ):
+                if overflow <= Decimal("0.00"):
+                    break
+                headroom = _to_cents(row_prices[idx] - discounts[idx])
+                if headroom > Decimal("0.00"):
+                    take = min(overflow, headroom)
+                    discounts[idx] = _to_cents(discounts[idx] + take)
+                    overflow = _to_cents(overflow - take)
+
         for idx, row in enumerate(purchase_rows):
+            row.pre_loyalty_selling_price = float(row_prices[idx])
             row.selling_price = float(_to_cents(row_prices[idx] - discounts[idx]))
             db.add(row)
 
-        transaction.loyalty_discount_amount = discount_amount
+        transaction.loyalty_discount_amount = sum(discounts, Decimal("0.00"))
         transaction.discount_rule_code = str(tier["code"])
     else:
         transaction.loyalty_discount_amount = Decimal("0.00")
@@ -455,7 +570,23 @@ def _apply_loyalty_engine(
     db.flush()
 
     # Step 4: Immutable writing to loyalty_point_ledger
-    # 4.a If the transaction was previously linked to a different customer, neutralize their ledger balance for this tx
+    # While a transaction is OPEN (`closed_at is None`), NO ledger entries are written yet:
+    # all point movements (first DISCOUNT_REDEMPTION, then PURCHASE_EARN / RETURN_REVERSAL /
+    # BIRTHDAY_BONUS) are deferred and finalized atomically in `finalize_transaction_ledger_on_close`.
+    if transaction.closed_at is None:
+        if previous_customer_id and previous_customer_id != transaction.customer_id:
+            reevaluate_customer_discounts(db, previous_customer_id)
+        if (
+            released_customer_id
+            and released_customer_id != previous_customer_id
+            and released_customer_id != transaction.customer_id
+        ):
+            reevaluate_customer_discounts(db, released_customer_id)
+        if customer:
+            reevaluate_customer_discounts(db, customer.id)
+        db.flush()
+        return
+
     if previous_customer_id and previous_customer_id != transaction.customer_id:
         old_entries = (
             db.query(LoyaltyPointLedger)
@@ -476,12 +607,16 @@ def _apply_loyalty_engine(
                     created_at=current_dt,
                 )
             )
+        db.flush()
+        reevaluate_customer_discounts(db, previous_customer_id)
+
+    if released_customer_id and released_customer_id != previous_customer_id and released_customer_id != transaction.customer_id:
+        reevaluate_customer_discounts(db, released_customer_id)
 
     if not customer:
         db.flush()
         return
 
-    # Compute target points for the current customer on this transaction (post-discount)
     euro_per_point = Decimal(str(settings.LOYALTY_EARNING_EURO_PER_POINT))
     post_s_acq = sum((_to_cents(r.selling_price) for r in purchase_rows), Decimal("0.00"))
     post_s_resi = sum((abs(_to_cents(r.selling_price)) for r in return_rows), Decimal("0.00"))
@@ -509,6 +644,7 @@ def _apply_loyalty_engine(
                 LoyaltyPointLedger(
                     customer_id=customer.id,
                     transaction_id=transaction.id,
+                    customer_discount_id=customer_discount_id,
                     points_delta=-p_redeem,
                     reason=LoyaltyLedgerReason.DISCOUNT_REDEMPTION,
                     created_at=current_dt,
@@ -552,6 +688,7 @@ def _apply_loyalty_engine(
                 LoyaltyPointLedger(
                     customer_id=customer.id,
                     transaction_id=transaction.id,
+                    customer_discount_id=customer_discount_id,
                     points_delta=-p_redeem,
                     reason=LoyaltyLedgerReason.DISCOUNT_REDEMPTION,
                     created_at=current_dt,
@@ -571,7 +708,6 @@ def _apply_loyalty_engine(
                 )
             )
 
-    # Update customer's last_purchase_date and 60-month rolling retention window
     if customer.last_purchase_date is None or transaction.date >= customer.last_purchase_date:
         customer.last_purchase_date = transaction.date
         if customer.status == CustomerStatus.ACTIVE:
@@ -589,6 +725,145 @@ def _apply_loyalty_engine(
         db.add(customer)
 
     db.flush()
+    reevaluate_customer_discounts(db, customer.id)
+
+
+def finalize_transaction_ledger_on_close(
+    db: Session,
+    transaction: Transaction,
+    now: Optional[datetime] = None,
+) -> None:
+    """
+    Atomically writes all deferred `loyalty_point_ledger` entries when a confirmed
+    Transaction closes:
+    1. FIRST (at `current_dt`): `DISCOUNT_REDEMPTION` (-points_required) if a loyalty
+       discount was applied on this transaction.
+    2. SECOND (at `current_dt + 1ms` for deterministic ledger ordering): `PURCHASE_EARN`,
+       `RETURN_REVERSAL`, and `BIRTHDAY_BONUS` calculated on the final post-discount totals.
+    3. Updates `customer.last_purchase_date` & `retention_expires_at` and re-evaluates
+       the customer's open `customer_discounts`.
+    """
+    if not transaction or not transaction.customer_id:
+        return
+    if transaction.identification_status != CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED:
+        return
+
+    customer = crm_customer_repo.get(db, transaction.customer_id)
+    if not customer or customer.status == CustomerStatus.ANONYMIZED:
+        return
+
+    current_dt = now or _utc_now_naive()
+    earn_dt = current_dt + timedelta(microseconds=1000)
+
+    existing_tx_entries = (
+        db.query(LoyaltyPointLedger)
+        .filter(
+            LoyaltyPointLedger.customer_id == customer.id,
+            LoyaltyPointLedger.transaction_id == transaction.id,
+        )
+        .all()
+    )
+    if existing_tx_entries:
+        # Already finalized previously; do not duplicate entries
+        reevaluate_customer_discounts(db, customer.id)
+        return
+
+    # 1. FIRST: Deduct points spent for any redeemed loyalty discount
+    if transaction.discount_rule_code:
+        linked_disc = (
+            db.query(CustomerDiscount)
+            .filter(CustomerDiscount.transaction_id == transaction.id)
+            .first()
+        )
+        p_redeem = 0
+        linked_disc_id: Optional[str] = None
+        if linked_disc is not None:
+            p_redeem = int(linked_disc.points_required)
+            linked_disc_id = str(linked_disc.id)
+        else:
+            try:
+                tier = get_redemption_tier(transaction.discount_rule_code)
+                p_redeem = int(tier["points_required"])
+            except ValueError:
+                p_redeem = 0
+
+        if p_redeem > 0:
+            db.add(
+                LoyaltyPointLedger(
+                    customer_id=customer.id,
+                    transaction_id=transaction.id,
+                    customer_discount_id=linked_disc_id,
+                    points_delta=-p_redeem,
+                    reason=LoyaltyLedgerReason.DISCOUNT_REDEMPTION,
+                    created_at=current_dt,
+                )
+            )
+            db.flush()
+
+    # 2. SECOND: Credit points earned on the final post-discount net totals
+    purchase_rows = [r for r in transaction.excel_sales if not r.is_exchange]
+    return_rows = [r for r in transaction.excel_sales if r.is_exchange]
+
+    euro_per_point = Decimal(str(settings.LOYALTY_EARNING_EURO_PER_POINT))
+    post_s_acq = sum((_to_cents(r.selling_price) for r in purchase_rows), Decimal("0.00"))
+    post_s_resi = sum((abs(_to_cents(r.selling_price)) for r in return_rows), Decimal("0.00"))
+
+    p_acq = int(post_s_acq // euro_per_point) if post_s_acq > Decimal("0.00") else 0
+    p_resi = int(post_s_resi // euro_per_point) if post_s_resi > Decimal("0.00") else 0
+
+    eligible_bday = is_customer_eligible_for_birthday_bonus(db, customer, transaction.date)
+    bday_extra_multiplier = max(0, int(settings.LOYALTY_BIRTHDAY_MULTIPLIER) - 1)
+    p_bday = (p_acq * bday_extra_multiplier) if (eligible_bday and p_acq > 0) else 0
+
+    if p_acq > 0:
+        db.add(
+            LoyaltyPointLedger(
+                customer_id=customer.id,
+                transaction_id=transaction.id,
+                points_delta=p_acq,
+                reason=LoyaltyLedgerReason.PURCHASE_EARN,
+                created_at=earn_dt,
+            )
+        )
+    if p_resi > 0:
+        db.add(
+            LoyaltyPointLedger(
+                customer_id=customer.id,
+                transaction_id=transaction.id,
+                points_delta=-p_resi,
+                reason=LoyaltyLedgerReason.RETURN_REVERSAL,
+                created_at=earn_dt,
+            )
+        )
+    if p_bday > 0:
+        db.add(
+            LoyaltyPointLedger(
+                customer_id=customer.id,
+                transaction_id=transaction.id,
+                points_delta=p_bday,
+                reason=LoyaltyLedgerReason.BIRTHDAY_BONUS,
+                created_at=earn_dt,
+            )
+        )
+
+    if customer.last_purchase_date is None or transaction.date >= customer.last_purchase_date:
+        customer.last_purchase_date = transaction.date
+        if customer.status == CustomerStatus.ACTIVE:
+            anchor_dt = datetime(
+                transaction.date.year,
+                transaction.date.month,
+                transaction.date.day,
+                current_dt.hour,
+                current_dt.minute,
+                current_dt.second,
+            )
+            customer.retention_expires_at = _add_months(
+                anchor_dt, settings.WHATSAPP_RETENTION_MONTHS
+            )
+        db.add(customer)
+
+    db.flush()
+    reevaluate_customer_discounts(db, customer.id)
 
 
 def credit_retroactive_birthday_bonus_on_activation(
@@ -599,10 +874,6 @@ def credit_retroactive_birthday_bonus_on_activation(
 ) -> int:
     """
     Called when a PENDING_ONBOARDING customer completes the WhatsApp Flow and becomes ACTIVE.
-    If the customer performed one or more transactions on `activation_date` while still
-    PENDING_ONBOARDING and their newly registered `birth_date` falls within the birthday
-    window (+/- 3 days), automatically credits the BIRTHDAY_BONUS movements for those transactions.
-    Returns total bonus points credited.
     """
     current_dt = now or _utc_now_naive()
     if not is_customer_eligible_for_birthday_bonus(db, customer, activation_date):
@@ -613,6 +884,7 @@ def credit_retroactive_birthday_bonus_on_activation(
         .filter(
             Transaction.customer_id == customer.id,
             Transaction.date == activation_date,
+            Transaction.closed_at.isnot(None),
         )
         .order_by(Transaction.created_at.asc())
         .all()
@@ -716,6 +988,11 @@ def _serialize_sale_line(db: Session, row: ExcelSale) -> TransactionSaleLineOut:
         status=row.status,
         starting_price=_to_cents(row.starting_price) if row.starting_price is not None else None,
         selling_price=_to_cents(row.selling_price) if row.selling_price is not None else None,
+        pre_loyalty_selling_price=(
+            _to_cents(row.pre_loyalty_selling_price)
+            if row.pre_loyalty_selling_price is not None
+            else None
+        ),
         is_exchange=bool(row.is_exchange),
         raw_article_code=row.raw_article_code,
         article_id=row.article_id,
@@ -730,12 +1007,13 @@ def _serialize_sale_line(db: Session, row: ExcelSale) -> TransactionSaleLineOut:
     )
 
 
-def serialize_transaction(db: Session, tx: Transaction) -> TransactionOut:
+def serialize_transaction(
+    db: Session,
+    tx: Transaction,
+    now: Optional[datetime] = None,
+) -> TransactionOut:
     """
-    Builds a full TransactionOut representation including Approach 1 economic aggregates:
-    - net_list_total = Sum(acq starting_price) - Sum(resi starting_price)
-    - net_payable = Sum(acq selling_price) - Sum(resi selling_price)
-    - base_cash_discount = (Sum(acq starting_price) - Sum(acq selling_price)) - loyalty_discount_amount
+    Builds a full TransactionOut representation including economic aggregates and window state.
     """
     indexed_lines = list(enumerate(tx.excel_sales))
     indexed_lines.sort(
@@ -765,7 +1043,6 @@ def serialize_transaction(db: Session, tx: Transaction) -> TransactionOut:
     net_payable = _to_cents(acq_selling - resi_selling)
     base_cash_discount = _to_cents((acq_starting - acq_selling) - loyalty_disc)
 
-    # Filter ledger entries belonging to the transaction's current customer (or all if unlinked)
     tx_ledger_entries = sorted(
         tx.loyalty_ledger_entries,
         key=lambda e: (e.created_at or datetime.min, str(e.id)),
@@ -785,13 +1062,30 @@ def serialize_transaction(db: Session, tx: Transaction) -> TransactionOut:
     points_net_delta = sum(int(e.points_delta) for e in active_cust_entries)
     points_earned_total = points_net_delta + points_redeemed_total
 
+    disc_display: Optional[str] = None
+    if tx.redeemed_discount is not None:
+        disc_display = tx.redeemed_discount.display_text
+    elif tx.discount_rule_code:
+        try:
+            t_obj = get_redemption_tier(tx.discount_rule_code)
+            disc_display = str(t_obj.get("display_text") or t_obj.get("label") or tx.discount_rule_code)
+        except ValueError:
+            disc_display = tx.discount_rule_code
+
     return TransactionOut(
         id=str(tx.id),
         date=tx.date,
         customer_id=tx.customer_id,
         loyalty_discount_amount=loyalty_disc,
         discount_rule_code=tx.discount_rule_code,
+        discount_display_text=disc_display,
         identification_status=tx.identification_status,
+        window_mode=tx.window_mode or TransactionWindowMode.AUTO_TIMER,
+        window_open=is_transaction_window_open(tx, now=now),
+        window_opened_at=tx.window_opened_at,
+        window_expires_at=tx.window_expires_at,
+        closed_at=tx.closed_at,
+        close_reason=tx.close_reason,
         net_list_total=net_list_total,
         net_payable=net_payable,
         base_cash_discount=base_cash_discount,
@@ -823,37 +1117,54 @@ def create_transaction(
     now: Optional[datetime] = None,
 ) -> TransactionOut:
     """
-    Creates a new Transaction from LTDB UI with one or more sale/return lines:
-    - Each ExcelSale row is created with excel_row_index = None.
-    - If article_id is provided on an item, performs immediate WMS reconciliation.
-    - Runs the 4-step loyalty discount spreading and ledger engine atomically.
+    Creates a new Transaction from LTDB UI (`window_mode = MANUAL`):
+    - Assigns contiguous `excel_row_index` values with `origin = LTDB_UI` and `excel_synced = False`.
+    - If `customer_id` is provided, opens the `MANUAL` discount redemption window immediately.
+    - Runs the 4-step loyalty ledger engine atomically (without operator discount activation).
     """
     current_dt = now or _utc_now_naive()
     tx_date = payload.date or current_dt.date()
+
+    customer_phone: Optional[str] = None
+    if payload.customer_id:
+        cust = crm_customer_repo.get(db, payload.customer_id)
+        if not cust:
+            raise CustomerNotFoundError(f"Cliente '{payload.customer_id}' non trovato")
+        if cust.status == CustomerStatus.ANONYMIZED:
+            raise ValueError("Impossibile associare una transazione a un profilo cliente anonimizzato")
+        customer_phone = cust.phone_number
 
     tx = Transaction(
         date=tx_date,
         customer_id=payload.customer_id,
         loyalty_discount_amount=Decimal("0.00"),
         discount_rule_code=None,
+        identification_status=CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED,
+        window_mode=TransactionWindowMode.MANUAL,
     )
     db.add(tx)
     db.flush()
 
+    next_row_idx = _next_available_excel_row_index(db, tx_date)
     reconciled_any_wms = False
     for item_in in payload.items:
         sale_row = ExcelSale(
             date=tx_date,
-            excel_row_index=None,
+            excel_row_index=next_row_idx,
             excel_file_column=item_in.excel_file_column,
             status=ExcelSaleStatus.ORPHAN,
             starting_price=float(_to_cents(item_in.starting_price)),
             selling_price=float(_to_cents(item_in.selling_price)),
             is_exchange=bool(item_in.is_exchange),
             raw_article_code=item_in.raw_article_code,
+            customer_phone=customer_phone,
             transaction_id=tx.id,
             manual_review=False,
+            origin=ExcelSaleOrigin.LTDB_UI,
+            excel_synced=False,
+            pii_cleaned=(payload.customer_id is None),
         )
+        next_row_idx += 1
         db.add(sale_row)
         db.flush()
 
@@ -866,10 +1177,18 @@ def create_transaction(
     _apply_loyalty_engine(
         db=db,
         transaction=tx,
-        target_discount_rule_code=payload.discount_rule_code,
+        target_discount_rule_code=None,
         previous_customer_id=None,
         now=current_dt,
     )
+
+    if tx.customer_id:
+        open_or_extend_transaction_window(
+            db=db,
+            tx=tx,
+            mode=TransactionWindowMode.MANUAL,
+            now=current_dt,
+        )
 
     db.commit()
     db.refresh(tx)
@@ -883,9 +1202,8 @@ def create_transaction(
         transaction_id=tx.id,
         customer_id=tx.customer_id,
         items_count=len(tx.excel_sales),
-        discount_rule_code=tx.discount_rule_code,
     )
-    return serialize_transaction(db, tx)
+    return serialize_transaction(db, tx, now=current_dt)
 
 
 def update_transaction(
@@ -895,11 +1213,11 @@ def update_transaction(
     now: Optional[datetime] = None,
 ) -> TransactionOut:
     """
-    Updates an existing Transaction from LTDB:
+    Updates an existing Transaction from LTDB UI:
     - Restores pre-loyalty prices on existing lines (Step 1).
-    - Applies optional updates to date, customer_id, discount_rule_code, and items.
-    - Resets manual_review = False on all ExcelSale lines belonging to the transaction.
-    - Recalculates loyalty discount spreading and appends PRICE_CORRECTION to the ledger.
+    - Applies optional updates to date, customer_id, and items (operators cannot activate discounts).
+    - If customer is changed or unlinked while a discount was active, releases the discount (Q5).
+    - Recalculates any already-applied customer discount across updated items and appends `PRICE_CORRECTION`.
     """
     current_dt = now or _utc_now_naive()
     tx = db.query(Transaction).filter(Transaction.id == transaction_id).first()
@@ -909,7 +1227,19 @@ def update_transaction(
     previous_customer_id = tx.customer_id
     fields_set = payload.model_fields_set
 
-    # Step 1 upfront: restore pre-loyalty prices on existing lines before any item/discount edits
+    # Snapshot each row's current discounted & pre-loyalty selling_price BEFORE restoring,
+    # so that if a caller resends an untouched row carrying its already-discounted price,
+    # we always recalculate discounts from scratch starting from `pre_loyalty_selling_price`.
+    prior_price_snapshots: Dict[str, tuple[Decimal, Optional[Decimal]]] = {
+        str(r.id): (
+            _to_cents(r.selling_price),
+            _to_cents(r.pre_loyalty_selling_price)
+            if r.pre_loyalty_selling_price is not None
+            else None,
+        )
+        for r in tx.excel_sales
+    }
+
     if _to_cents(tx.loyalty_discount_amount) > Decimal("0.00"):
         restore_pre_loyalty_prices(tx)
 
@@ -921,13 +1251,18 @@ def update_transaction(
     if "customer_id" in fields_set:
         tx.customer_id = payload.customer_id
 
-    target_discount_rule_code = (
-        payload.discount_rule_code
-        if "discount_rule_code" in fields_set
-        else tx.discount_rule_code
-    )
-    # If customer is removed, discount_rule_code must also be cleared unless explicitly invalid
-    if tx.customer_id is None and "discount_rule_code" not in fields_set:
+    customer_phone: Optional[str] = None
+    if tx.customer_id:
+        cust = crm_customer_repo.get(db, tx.customer_id)
+        if not cust:
+            raise CustomerNotFoundError(f"Cliente '{tx.customer_id}' non trovato")
+        if cust.status == CustomerStatus.ANONYMIZED:
+            raise ValueError("Impossibile associare una transazione a un profilo cliente anonimizzato")
+        customer_phone = cust.phone_number
+
+    # Preserve existing customer-activated discount ONLY if customer hasn't changed
+    target_discount_rule_code = tx.discount_rule_code
+    if tx.customer_id is None or (previous_customer_id and previous_customer_id != tx.customer_id):
         target_discount_rule_code = None
 
     reconciled_any_wms = False
@@ -937,13 +1272,13 @@ def update_transaction(
 
         existing_by_id = {str(r.id): r for r in tx.excel_sales}
         kept_ids = set()
+        next_row_idx = _next_available_excel_row_index(db, tx.date)
 
         for item_in in payload.items:
             if item_in.id and item_in.id in existing_by_id:
                 row = existing_by_id[item_in.id]
                 kept_ids.add(str(row.id))
 
-                # Handle WMS changes if article_id or is_exchange changed
                 if (
                     row.article_id != item_in.article_id
                     or bool(row.is_exchange) != bool(item_in.is_exchange)
@@ -959,24 +1294,46 @@ def update_transaction(
                 row.date = tx.date
                 row.excel_file_column = item_in.excel_file_column
                 row.starting_price = float(_to_cents(item_in.starting_price))
-                row.selling_price = float(_to_cents(item_in.selling_price))
+
+                incoming_sell = _to_cents(item_in.selling_price)
+                snap = prior_price_snapshots.get(str(row.id))
+                if (
+                    snap is not None
+                    and snap[1] is not None
+                    and not bool(item_in.is_exchange)
+                    and incoming_sell == snap[0]
+                ):
+                    # Caller passed back the previously discounted selling_price unchanged:
+                    # start from the clean `pre_loyalty_selling_price` so discount is recalculated from scratch.
+                    base_sell = snap[1]
+                else:
+                    base_sell = incoming_sell
+
+                row.selling_price = float(base_sell)
+                row.pre_loyalty_selling_price = None
                 row.is_exchange = bool(item_in.is_exchange)
                 row.raw_article_code = item_in.raw_article_code
+                row.customer_phone = customer_phone
                 row.manual_review = False
                 db.add(row)
             else:
                 new_row = ExcelSale(
                     date=tx.date,
-                    excel_row_index=None,
+                    excel_row_index=next_row_idx,
                     excel_file_column=item_in.excel_file_column,
                     status=ExcelSaleStatus.ORPHAN,
                     starting_price=float(_to_cents(item_in.starting_price)),
                     selling_price=float(_to_cents(item_in.selling_price)),
                     is_exchange=bool(item_in.is_exchange),
                     raw_article_code=item_in.raw_article_code,
+                    customer_phone=customer_phone,
                     transaction_id=tx.id,
                     manual_review=False,
+                    origin=ExcelSaleOrigin.LTDB_UI,
+                    excel_synced=False,
+                    pii_cleaned=(tx.closed_at is not None or tx.customer_id is None),
                 )
+                next_row_idx += 1
                 db.add(new_row)
                 db.flush()
                 if item_in.article_id:
@@ -984,7 +1341,6 @@ def update_transaction(
                     reconciled_any_wms = True
                 kept_ids.add(str(new_row.id))
 
-        # Remove lines that were omitted from payload.items
         for old_id, old_row in list(existing_by_id.items()):
             if old_id not in kept_ids:
                 if old_row.article_id:
@@ -995,11 +1351,11 @@ def update_transaction(
         db.flush()
         db.refresh(tx)
 
-    # Always reset manual_review = False on all lines of the transaction upon a legitimate LTDB PATCH
     for row in tx.excel_sales:
+        row.customer_phone = customer_phone
         if row.manual_review:
             row.manual_review = False
-            db.add(row)
+        db.add(row)
 
     _apply_loyalty_engine(
         db=db,
@@ -1008,6 +1364,16 @@ def update_transaction(
         previous_customer_id=previous_customer_id,
         now=current_dt,
     )
+
+    if tx.customer_id and tx.closed_at is None:
+        if tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_PENDING:
+            tx.identification_status = CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED
+        open_or_extend_transaction_window(
+            db=db,
+            tx=tx,
+            mode=tx.window_mode or TransactionWindowMode.MANUAL,
+            now=current_dt,
+        )
 
     db.commit()
     db.refresh(tx)
@@ -1022,7 +1388,7 @@ def update_transaction(
         customer_id=tx.customer_id,
         discount_rule_code=tx.discount_rule_code,
     )
-    return serialize_transaction(db, tx)
+    return serialize_transaction(db, tx, now=current_dt)
 
 
 def create_transaction_from_excel_sales(
@@ -1031,12 +1397,12 @@ def create_transaction_from_excel_sales(
     now: Optional[datetime] = None,
 ) -> TransactionOut:
     """
-    Groups one or more existing ExcelSale rows (with transaction_id == None) into a new Transaction,
-    associating them with an optional customer_id and discount_rule_code.
+    Groups one or more existing orphan `ExcelSale` rows (`transaction_id == None`) into a new
+    `MANUAL` Transaction from LTDB UI, optionally associating a `customer_id` and opening
+    the redemption window.
     """
     current_dt = now or _utc_now_naive()
 
-    # Preserve input order while deduplicating IDs
     unique_ids: List[str] = []
     for sid in payload.excel_sale_ids:
         if sid not in unique_ids:
@@ -1066,19 +1432,96 @@ def create_transaction_from_excel_sales(
             "Tutte le righe ExcelSale raggruppate in una transazione devono appartenere alla stessa data contabile"
         )
 
+    customer_phone: Optional[str] = None
+    if payload.customer_id:
+        cust = crm_customer_repo.get(db, payload.customer_id)
+        if not cust:
+            raise CustomerNotFoundError(f"Cliente '{payload.customer_id}' non trovato")
+        if cust.status == CustomerStatus.ANONYMIZED:
+            raise ValueError("Impossibile associare una transazione a un profilo cliente anonimizzato")
+        customer_phone = cust.phone_number
+
     tx_date = ordered_rows[0].date
+
+    # Inverse flow (A10): if the chosen customer already has an open transaction on `tx_date`,
+    # automatically merge these unlinked rows into that open transaction and recalculate any
+    # active discount from scratch starting from `pre_loyalty_selling_price`.
+    existing_open_tx: Optional[Transaction] = None
+    if payload.customer_id:
+        open_candidates = (
+            db.query(Transaction)
+            .filter(
+                Transaction.customer_id == payload.customer_id,
+                Transaction.date == tx_date,
+                Transaction.closed_at.is_(None),
+            )
+            .order_by(Transaction.created_at.desc())
+            .all()
+        )
+        for cand in open_candidates:
+            if is_transaction_window_open(cand, now=current_dt):
+                existing_open_tx = cand
+                break
+
+    if existing_open_tx is not None:
+        tx = existing_open_tx
+        if _to_cents(tx.loyalty_discount_amount) > Decimal("0.00"):
+            restore_pre_loyalty_prices(tx)
+
+        for r in ordered_rows:
+            r.transaction_id = tx.id
+            r.customer_phone = customer_phone
+            r.manual_review = False
+            r.pii_cleaned = False
+            db.add(r)
+
+        db.flush()
+        db.refresh(tx)
+
+        _apply_loyalty_engine(
+            db=db,
+            transaction=tx,
+            target_discount_rule_code=tx.discount_rule_code,
+            previous_customer_id=tx.customer_id,
+            now=current_dt,
+        )
+
+        open_or_extend_transaction_window(
+            db=db,
+            tx=tx,
+            mode=tx.window_mode or TransactionWindowMode.MANUAL,
+            now=current_dt,
+        )
+
+        db.commit()
+        db.refresh(tx)
+
+        logger.log_execution(
+            "loyalty_service",
+            "merge_excel_sales_into_open_transaction",
+            "ok",
+            transaction_id=tx.id,
+            customer_id=tx.customer_id,
+            merged_sales_count=len(ordered_rows),
+        )
+        return serialize_transaction(db, tx, now=current_dt)
+
     tx = Transaction(
         date=tx_date,
         customer_id=payload.customer_id,
         loyalty_discount_amount=Decimal("0.00"),
         discount_rule_code=None,
+        identification_status=CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED,
+        window_mode=TransactionWindowMode.MANUAL,
     )
     db.add(tx)
     db.flush()
 
     for r in ordered_rows:
         r.transaction_id = tx.id
+        r.customer_phone = customer_phone
         r.manual_review = False
+        r.pii_cleaned = (payload.customer_id is None)
         db.add(r)
 
     db.flush()
@@ -1087,10 +1530,18 @@ def create_transaction_from_excel_sales(
     _apply_loyalty_engine(
         db=db,
         transaction=tx,
-        target_discount_rule_code=payload.discount_rule_code,
+        target_discount_rule_code=None,
         previous_customer_id=None,
         now=current_dt,
     )
+
+    if tx.customer_id:
+        open_or_extend_transaction_window(
+            db=db,
+            tx=tx,
+            mode=TransactionWindowMode.MANUAL,
+            now=current_dt,
+        )
 
     db.commit()
     db.refresh(tx)
@@ -1102,9 +1553,182 @@ def create_transaction_from_excel_sales(
         transaction_id=tx.id,
         customer_id=tx.customer_id,
         grouped_sales_count=len(ordered_rows),
+    )
+    return serialize_transaction(db, tx, now=current_dt)
+
+
+def unlink_customer_and_split_transaction(
+    db: Session,
+    transaction_id: str,
+    now: Optional[datetime] = None,
+) -> TransactionUnlinkCustomerResponse:
+    """
+    Unlinks the customer from an open Transaction (A10):
+    - Restores exact `pre_loyalty_selling_price` on all purchase rows and releases any active discount.
+    - Splits every `ExcelSale` line out into standalone unlinked sales (`transaction_id = None`,
+      `customer_phone = None`, `pii_cleaned = True`).
+    - Deletes the now-empty `Transaction` container and re-evaluates the previous customer's discounts.
+    """
+    tx = db.query(Transaction).filter(Transaction.id == transaction_id).first()
+    if not tx:
+        raise TransactionNotFoundError(f"Transazione '{transaction_id}' non trovata")
+
+    if tx.closed_at is not None:
+        raise ValueError(
+            "Impossibile scollegare e separare una transazione già chiusa"
+        )
+
+    previous_customer_id = tx.customer_id
+
+    if _to_cents(tx.loyalty_discount_amount) > Decimal("0.00"):
+        restore_pre_loyalty_prices(tx)
+
+    released_cust_id = _release_linked_discount_record(db, str(tx.id))
+
+    indexed_lines = list(enumerate(tx.excel_sales))
+    indexed_lines.sort(
+        key=lambda pair: (
+            0 if pair[1].excel_row_index is not None else 1,
+            pair[1].excel_row_index if pair[1].excel_row_index is not None else pair[0],
+        )
+    )
+    detached_sale_ids: List[str] = []
+    for _, row in indexed_lines:
+        row.transaction_id = None
+        row.customer_phone = None
+        row.pii_cleaned = True
+        row.manual_review = False
+        row.pre_loyalty_selling_price = None
+        db.add(row)
+        detached_sale_ids.append(str(row.id))
+
+    db.flush()
+    db.delete(tx)
+    db.flush()
+
+    if previous_customer_id:
+        reevaluate_customer_discounts(db, previous_customer_id)
+    if released_cust_id and released_cust_id != previous_customer_id:
+        reevaluate_customer_discounts(db, released_cust_id)
+
+    db.commit()
+
+    logger.log_execution(
+        "loyalty_service",
+        "unlink_customer_and_split_transaction",
+        "ok",
+        transaction_id=transaction_id,
+        previous_customer_id=previous_customer_id,
+        detached_sales_count=len(detached_sale_ids),
+    )
+    return TransactionUnlinkCustomerResponse(
+        status="ok",
+        previous_customer_id=previous_customer_id,
+        detached_sale_ids=detached_sale_ids,
+    )
+
+
+def detach_item_from_transaction(
+    db: Session,
+    transaction_id: str,
+    sale_id: str,
+    now: Optional[datetime] = None,
+) -> TransactionOut:
+    """
+    Detaches a single `ExcelSale` row from an open multi-row Transaction (A6 "Separa transazione"):
+    - Restores `pre_loyalty_selling_price` across all rows first (so the detached row also
+      recovers its un-discounted base price).
+    - Turns the detached row into a standalone unlinked sale (`transaction_id = None`,
+      `customer_phone = None`, `pii_cleaned = True`).
+    - Recalculates any active loyalty discount from scratch on the remaining rows (or releases
+      the discount automatically if the remaining net total drops <= 0).
+    """
+    current_dt = now or _utc_now_naive()
+    tx = db.query(Transaction).filter(Transaction.id == transaction_id).first()
+    if not tx:
+        raise TransactionNotFoundError(f"Transazione '{transaction_id}' non trovata")
+
+    if tx.closed_at is not None:
+        raise ValueError("Impossibile separare righe da una transazione già chiusa")
+
+    if len(tx.excel_sales) < 2:
+        raise ValueError(
+            "Impossibile separare l'unica riga rimasta nella transazione; usa la dissociazione cliente."
+        )
+
+    target_row = next((r for r in tx.excel_sales if str(r.id) == str(sale_id)), None)
+    if target_row is None:
+        raise ValueError(
+            f"La riga vendita '{sale_id}' non appartiene alla transazione '{transaction_id}'"
+        )
+
+    active_discount_code = tx.discount_rule_code
+    if _to_cents(tx.loyalty_discount_amount) > Decimal("0.00"):
+        restore_pre_loyalty_prices(tx)
+
+    target_row.transaction_id = None
+    target_row.customer_phone = None
+    target_row.pii_cleaned = True
+    target_row.manual_review = False
+    target_row.pre_loyalty_selling_price = None
+    db.add(target_row)
+    db.flush()
+    db.refresh(tx)
+
+    _apply_loyalty_engine(
+        db=db,
+        transaction=tx,
+        target_discount_rule_code=active_discount_code,
+        previous_customer_id=tx.customer_id,
+        now=current_dt,
+    )
+
+    if tx.customer_id and tx.closed_at is None:
+        open_or_extend_transaction_window(
+            db=db,
+            tx=tx,
+            mode=tx.window_mode or TransactionWindowMode.MANUAL,
+            now=current_dt,
+        )
+
+    db.commit()
+    db.refresh(tx)
+
+    logger.log_execution(
+        "loyalty_service",
+        "detach_item_from_transaction",
+        "ok",
+        transaction_id=tx.id,
+        detached_sale_id=sale_id,
+        remaining_items=len(tx.excel_sales),
         discount_rule_code=tx.discount_rule_code,
     )
-    return serialize_transaction(db, tx)
+    return serialize_transaction(db, tx, now=current_dt)
+
+
+def close_transaction_from_ui(
+    db: Session,
+    transaction_id: str,
+    now: Optional[datetime] = None,
+) -> TransactionOut:
+    """
+    Explicitly closes a Transaction's redemption window from LTDB UI (`reason = 'MANUAL'`),
+    dispatching the post-purchase WhatsApp summary and marking rows for Excel GDPR cleanup.
+    Idempotent if already closed.
+    """
+    current_dt = now or _utc_now_naive()
+    tx = db.query(Transaction).filter(Transaction.id == transaction_id).first()
+    if not tx:
+        raise TransactionNotFoundError(f"Transazione '{transaction_id}' non trovata")
+
+    close_transaction(db=db, transaction_id=transaction_id, reason="MANUAL", now=current_dt)
+    db.expire_all()
+    tx_after = db.query(Transaction).filter(Transaction.id == transaction_id).first()
+    if not tx_after:
+        raise TransactionNotFoundError(
+            f"La transazione '{transaction_id}' era in attesa di conferma ed è stata annullata"
+        )
+    return serialize_transaction(db, tx_after, now=current_dt)
 
 
 # ---------------------------------------------------------------------------
@@ -1152,11 +1776,11 @@ def get_customer_detail(
     today: Optional[date] = None,
 ) -> CustomerDetailOut:
     """
-    Returns full customer profile including dynamic points_balance, KPIs
-    (total_spent, transactions_count, avg_ticket), transaction history with sale lines
-    and PIM metadata, and immutable loyalty_point_ledger history.
+    Returns full customer profile including dynamic `points_balance`, KPIs,
+    `customer_discounts` records, transaction history, and immutable `loyalty_point_ledger`.
     """
-    current_date = today or _utc_now_naive().date()
+    current_dt = _utc_now_naive()
+    current_date = today or current_dt.date()
     customer = crm_customer_repo.get(db, customer_id)
     if not customer:
         raise CustomerNotFoundError(f"Cliente '{customer_id}' non trovato")
@@ -1168,7 +1792,7 @@ def get_customer_detail(
     )
 
     tx_records = crm_customer_repo.get_customer_transactions(db, customer.id)
-    transactions_out = [serialize_transaction(db, tx) for tx in tx_records]
+    transactions_out = [serialize_transaction(db, tx, now=current_dt) for tx in tx_records]
 
     tx_count = len(transactions_out)
     total_spent = sum((t.net_payable for t in transactions_out), Decimal("0.00"))
@@ -1177,6 +1801,9 @@ def get_customer_detail(
         if tx_count > 0
         else Decimal("0.00")
     )
+
+    discount_records = crm_customer_repo.get_customer_discounts(db, customer.id)
+    discounts_out = [CustomerDiscountOut.model_validate(d) for d in discount_records]
 
     ledger_records = crm_customer_repo.get_customer_ledger(db, customer.id)
     ledger_out = [LoyaltyLedgerEntryOut.model_validate(e) for e in ledger_records]
@@ -1190,6 +1817,7 @@ def get_customer_detail(
         transactions_count=tx_count,
         avg_ticket=avg_ticket,
     )
+    detail.discounts = discounts_out
     detail.transactions = transactions_out
     detail.loyalty_ledger = ledger_out
     return detail
@@ -1203,8 +1831,7 @@ def update_customer(
     today: Optional[date] = None,
 ) -> CustomerDetailOut:
     """
-    Updates customer demographic data (normalized in Title Case / sterilized phone)
-    and GDPR marketing/profiling consent flags.
+    Updates customer demographic data and GDPR marketing/profiling consent flags.
     """
     current_dt = now or _utc_now_naive()
     current_date = today or current_dt.date()
@@ -1280,7 +1907,8 @@ def adjust_customer_points(
     now: Optional[datetime] = None,
 ) -> CustomerDetailOut:
     """
-    Admin operation: appends an immutable ADMIN_ADJUSTMENT movement to loyalty_point_ledger.
+    Admin/Cassa operation: appends an immutable `ADMIN_ADJUSTMENT` movement to `loyalty_point_ledger`
+    and re-evaluates open `customer_discounts`.
     """
     current_dt = now or _utc_now_naive()
     if points_delta == 0:
@@ -1301,6 +1929,8 @@ def adjust_customer_points(
         created_at=current_dt,
     )
     db.add(entry)
+    db.flush()
+    reevaluate_customer_discounts(db, customer.id)
     db.commit()
 
     logger.log_execution(
@@ -1319,12 +1949,9 @@ def anonymize_customer(
     now: Optional[datetime] = None,
 ) -> CustomerDetailOut:
     """
-    Admin GDPR Right-to-be-Forgotten operation:
-    - Anonymizes personal fields (first_name="ANONIMO", last_name="ANONIMO",
-      phone_number=None, birth_date=None, address=None, status=ANONYMIZED).
-    - Revokes marketing/profiling consents and clears whatsapp_flow_token.
-    - Zeroes out any positive points balance via a closing ADMIN_ADJUSTMENT movement.
-    - Preserves all associated Transactions and ExcelSales intact.
+    GDPR Right-to-be-Forgotten operation:
+    - Anonymizes personal fields, revokes consents, zeroes out positive points balance,
+      and deletes any unredeemed open `customer_discounts` records.
     """
     current_dt = now or _utc_now_naive()
     customer = crm_customer_repo.get(db, customer_id)
@@ -1343,6 +1970,11 @@ def anonymize_customer(
             )
         )
 
+    db.query(CustomerDiscount).filter(
+        CustomerDiscount.customer_id == customer.id,
+        CustomerDiscount.status != CustomerDiscountStatus.REDEEMED,
+    ).delete(synchronize_session=False)
+
     customer.first_name = "ANONIMO"
     customer.last_name = "ANONIMO"
     customer.phone_number = None
@@ -1353,8 +1985,6 @@ def anonymize_customer(
     customer.consent_profiling = False
     customer.consent_updated_at = current_dt
     customer.whatsapp_flow_token = None
-    customer.redemption_otp_code = None
-    customer.redemption_rule_code = None
     customer.retention_expires_at = None
 
     db.add(customer)
@@ -1377,11 +2007,8 @@ def merge_customers(
     now: Optional[datetime] = None,
 ) -> CustomerDetailOut:
     """
-    Admin operation to merge two duplicate customer profiles (source -> target):
-    - Moves all Transactions from source_customer_id to target_customer_id.
-    - Moves all LoyaltyPointLedger entries from source_customer_id to target_customer_id.
-    - Updates target's last_purchase_date and retention_expires_at if source had a newer purchase.
-    - Deletes the source Customer profile.
+    Merges two duplicate customer profiles (`source -> target`), deduplicating any open
+    `CustomerDiscount` records on the same `discount_rule_code`.
     """
     current_dt = now or _utc_now_naive()
     source_id = payload.source_customer_id.strip()
@@ -1401,13 +2028,11 @@ def merge_customers(
     if target_customer.status == CustomerStatus.ANONYMIZED:
         raise ValueError("Impossibile unire un profilo verso un cliente destinazione anonimizzato")
 
-    # Reassign Transactions
+    # Reassign Transactions & Ledger entries
     db.query(Transaction).filter(Transaction.customer_id == source_customer.id).update(
         {Transaction.customer_id: target_customer.id},
         synchronize_session=False,
     )
-
-    # Reassign LoyaltyPointLedger entries
     db.query(LoyaltyPointLedger).filter(
         LoyaltyPointLedger.customer_id == source_customer.id
     ).update(
@@ -1415,7 +2040,34 @@ def merge_customers(
         synchronize_session=False,
     )
 
-    # Update target last_purchase_date if source had a more recent purchase
+    # Reassign or deduplicate CustomerDiscount records
+    target_open_codes = {
+        d.discount_rule_code
+        for d in db.query(CustomerDiscount)
+        .filter(
+            CustomerDiscount.customer_id == target_customer.id,
+            CustomerDiscount.status.in_(
+                [CustomerDiscountStatus.AVAILABLE, CustomerDiscountStatus.UNAVAILABLE]
+            ),
+        )
+        .all()
+    }
+    source_discounts = (
+        db.query(CustomerDiscount)
+        .filter(CustomerDiscount.customer_id == source_customer.id)
+        .all()
+    )
+    for sd in source_discounts:
+        if sd.status == CustomerDiscountStatus.REDEEMED:
+            sd.customer_id = target_customer.id
+            db.add(sd)
+        elif sd.discount_rule_code in target_open_codes:
+            db.delete(sd)
+        else:
+            sd.customer_id = target_customer.id
+            target_open_codes.add(sd.discount_rule_code)
+            db.add(sd)
+
     latest_dates = [
         d
         for d in (
@@ -1445,6 +2097,8 @@ def merge_customers(
     db.refresh(source_customer)
     db.delete(source_customer)
     db.add(target_customer)
+    db.flush()
+    reevaluate_customer_discounts(db, target_customer.id)
     db.commit()
     db.refresh(target_customer)
 

@@ -13,6 +13,7 @@ from src.core.auth import get_current_user, require_admin, bootstrap_auth, Login
 from src.core.access_log_middleware import AccessLogMiddleware
 from src.core.database import SessionLocal
 from src.services.customer_onboarding_service import run_customer_lifecycle_maintenance
+from src.services.transaction_window_service import cancel_all_window_timers
 
 from src.routers.auth_router import router as auth_router
 from src.routers.users_router import router as users_router
@@ -70,6 +71,7 @@ async def lifespan(app: FastAPI):
         lifecycle_task.cancel()
         with suppress(asyncio.CancelledError):
             await lifecycle_task
+        cancel_all_window_timers()
         # Shutdown
         logger.log_execution("main", "shutdown", "ok", message="Shutting down application services...")
 

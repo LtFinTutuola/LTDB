@@ -82,15 +82,34 @@ def magazzino_page(
 @router.get("/vendite", include_in_schema=False)
 def vendite_page(
     request: Request,
-    _user=Depends(get_current_user),
+    user=Depends(get_current_user),
 ):
     """
-    Serve the Sales Reconciliation tabular page.
+    Serve the Sales Reconciliation & Inline Entry tabular page.
+    Injects `window.__LTDB_SALES_CONFIG__` and `window.__LTDB_USER__` for role-aware inline sales/window actions.
     """
+    sales_config_json = json.dumps(
+        {
+            "whatsapp_provider": settings.WHATSAPP_PROVIDER,
+            "redemption_window_seconds": settings.LOYALTY_REDEMPTION_WINDOW_SECONDS,
+            "manual_window_max_minutes": settings.LOYALTY_MANUAL_WINDOW_MAX_MINUTES,
+        }
+    )
+    user_json = json.dumps(
+        {
+            "id": user.id,
+            "username": user.username,
+            "role": user.role,
+        }
+    )
     return templates.TemplateResponse(
         request=request,
         name="vendite.html",
-        context={"active_page": "vendite"},
+        context={
+            "active_page": "vendite",
+            "sales_config_json": sales_config_json,
+            "user_json": user_json,
+        },
     )
 
 
@@ -103,6 +122,11 @@ def clienti_page(
     Serve the CRM Customers management & loyalty page.
     Injects window.__LTDB_CRM_CONFIG__ and window.__LTDB_USER__ for role-aware UI.
     """
+    active_tiers = [
+        t
+        for t in (settings.LOYALTY_REDEMPTION_TIERS or [])
+        if isinstance(t, dict) and t.get("active", True) is not False
+    ]
     crm_config_json = json.dumps(
         {
             "whatsapp_provider": settings.WHATSAPP_PROVIDER,
@@ -110,7 +134,8 @@ def clienti_page(
             "earning_euro_per_point": settings.LOYALTY_EARNING_EURO_PER_POINT,
             "birthday_multiplier": settings.LOYALTY_BIRTHDAY_MULTIPLIER,
             "birthday_window_days": settings.LOYALTY_BIRTHDAY_WINDOW_DAYS,
-            "redemption_tiers": settings.LOYALTY_REDEMPTION_TIERS,
+            "redemption_window_seconds": settings.LOYALTY_REDEMPTION_WINDOW_SECONDS,
+            "redemption_tiers": active_tiers,
         }
     )
     user_json = json.dumps(

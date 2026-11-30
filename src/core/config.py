@@ -1,15 +1,21 @@
 import os
 import yaml
 from pathlib import Path
+from typing import Any, Dict, List
 from pydantic_settings import BaseSettings
+
+from src.core.whatsapp_templates import load_templates
 
 # Define base directory
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 # Read config.yaml
 config_path = BASE_DIR / "src" / "config.yaml"
-with open(config_path, "r") as f:
-    yaml_config = yaml.safe_load(f)
+with open(config_path, "r", encoding="utf-8") as f:
+    yaml_config = yaml.safe_load(f) or {}
+
+# Validate central WhatsApp templates catalog at startup
+load_templates()
 
 # Logging
 logging_config = yaml_config.get("logging", {})
@@ -20,7 +26,7 @@ auth_config = yaml_config.get("auth", {})
 # WhatsApp / CRM Onboarding (loaded from dedicated git-ignored src/whatsapp_config.yaml)
 whatsapp_config_path = BASE_DIR / "src" / "whatsapp_config.yaml"
 if whatsapp_config_path.exists():
-    with open(whatsapp_config_path, "r") as f:
+    with open(whatsapp_config_path, "r", encoding="utf-8") as f:
         _raw_wa = yaml.safe_load(f) or {}
     whatsapp_config = (
         _raw_wa.get("whatsapp", _raw_wa) if isinstance(_raw_wa, dict) else {}
@@ -30,43 +36,132 @@ else:
 
 # Loyalty / CRM Points & Discounts
 loyalty_config = yaml_config.get("loyalty", {})
-default_redemption_tiers = [
+default_redemption_tiers: List[Dict[str, Any]] = [
     {
-        "code": "TIER_500_5EUR",
+        "code": "TIER_500_5PCT",
         "points_required": 500,
-        "discount_type": "FIXED",
-        "discount_value": 5.00,
-        "label": "500 Punti → 5,00 € di sconto",
+        "discount_type": "PERCENTAGE",
+        "discount_value": 5.0,
+        "max_discount_amount": 25.00,
+        "button_label": "Sconto 5% max 25€",
+        "display_text": "Sconto 5% (fino a 25 €)",
+        "active": True,
     },
     {
         "code": "TIER_1000_10PCT",
         "points_required": 1000,
         "discount_type": "PERCENTAGE",
         "discount_value": 10.0,
-        "label": "1.000 Punti → 10% di sconto",
+        "max_discount_amount": 50.00,
+        "button_label": "Sconto 10% max 50€",
+        "display_text": "Sconto 10% (fino a 50 €)",
+        "active": True,
     },
 ]
 
+
+def validate_loyalty_tiers(tiers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Validates configured loyalty tiers:
+    - Active tiers support PERCENTAGE (0 < val <= 100, optional positive max_discount_amount cap)
+      or FIXED (val > 0), with positive points_required, unique code, and a WhatsApp Quick Reply
+      button_label <= 20 chars.
+    - Inactive legacy tiers (`active: False`) are preserved for reading historical transactions.
+    """
+    if not isinstance(tiers, list):
+        raise ValueError("loyalty.redemption_tiers deve essere una lista di soglie.")
+
+    seen_codes: set[str] = set()
+    normalized: List[Dict[str, Any]] = []
+
+    for raw_tier in tiers:
+        if not isinstance(raw_tier, dict):
+            raise ValueError("Ogni elemento di loyalty.redemption_tiers deve essere un dizionario.")
+        tier = dict(raw_tier)
+        code = str(tier.get("code") or "").strip()
+        if not code:
+            raise ValueError("Ogni soglia sconto deve avere un 'code' non vuoto.")
+        if code in seen_codes:
+            raise ValueError(f"Codice soglia sconto duplicato in configurazione: '{code}'.")
+        seen_codes.add(code)
+
+        is_active = bool(tier.get("active", True))
+        tier["active"] = is_active
+        pts = int(tier.get("points_required") or 0)
+        if pts <= 0:
+            raise ValueError(f"points_required deve essere > 0 per la soglia '{code}'.")
+        tier["points_required"] = pts
+
+        if is_active:
+            dtype = str(tier.get("discount_type") or "PERCENTAGE").strip().upper()
+            if dtype not in ("PERCENTAGE", "FIXED"):
+                raise ValueError(
+                    f"La soglia attiva '{code}' usa discount_type='{dtype}' non supportato (ammessi: PERCENTAGE, FIXED)."
+                )
+            dval = float(tier.get("discount_value") or 0.0)
+            if dtype == "PERCENTAGE":
+                if not (0.0 < dval <= 100.0):
+                    raise ValueError(
+                        f"discount_value per '{code}' deve essere compreso tra 0 e 100."
+                    )
+            else:
+                if dval <= 0.0:
+                    raise ValueError(
+                        f"discount_value per '{code}' deve essere > 0."
+                    )
+            max_cap = tier.get("max_discount_amount")
+            if max_cap is not None and str(max_cap).strip() != "":
+                cap_num = float(max_cap)
+                if cap_num <= 0.0:
+                    raise ValueError(
+                        f"max_discount_amount per '{code}' deve essere > 0 oppure vuoto (nessun limite)."
+                    )
+                tier["max_discount_amount"] = cap_num
+            else:
+                tier.pop("max_discount_amount", None)
+
+            btn_label = str(tier.get("button_label") or tier.get("label") or "").strip()
+            if not btn_label:
+                btn_label = (f"Sconto {dval:g}%" if dtype == "PERCENTAGE" else f"Sconto {dval:g}€")[:20]
+            if len(btn_label) > 20:
+                raise ValueError(
+                    f"button_label per la soglia '{code}' ('{btn_label}') deve avere tra 1 e 20 caratteri per WhatsApp Quick Reply."
+                )
+            disp_text = str(tier.get("display_text") or tier.get("label") or btn_label).strip()
+            tier["discount_type"] = dtype
+            tier["discount_value"] = dval
+            tier["button_label"] = btn_label
+            tier["display_text"] = disp_text
+        else:
+            disp_text = str(
+                tier.get("display_text") or tier.get("label") or code
+            ).strip()
+            tier["display_text"] = disp_text
+
+        normalized.append(tier)
+
+    return normalized
+
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = yaml_config.get("project_name", "")
-    
+
     # Server configuration
     API_HOST: str = yaml_config.get("api_host", "0.0.0.0")
     API_PORT: int = int(yaml_config.get("api_port", 8000))
-    
+
     # Database
     SQLITE_URL: str = yaml_config.get("db_connection_string", "").replace("{BASE_DIR}", str(BASE_DIR))
-    
-    # Staging Storage
+
+    # Staging & Excel Synchronization Storage
     EXCEL_FILE_PATH: str = yaml_config.get("excel_file_path", "").replace("{BASE_DIR}", str(BASE_DIR))
     EXCEL_POLLING_INTERVAL: int = int(yaml_config.get("excel_polling_interval", 60))
     EXCEL_CODE_COLUMN: str = str(yaml_config.get("excel_code_column", "N"))
     EXCEL_PHONE_COLUMN: str = str(yaml_config.get("excel_phone_column", "O"))
     EXCEL_STATUS_COLUMN: str = str(yaml_config.get("excel_status_column", "P"))
-    EXCEL_OTP_COLUMN: str = str(yaml_config.get("excel_otp_column", "Q"))
     EXCEL_START_ROW: int = int(yaml_config.get("excel_start_row", 2))
     EXCEL_RETENTION_DAYS: int = int(yaml_config.get("excel_retention_days", 30))
-    
+
     # Logging Config
     LOGS_DIR: str = logging_config.get("logs_dir", "data/logs/execution").replace("{BASE_DIR}", str(BASE_DIR))
     LOGGING_LEVEL: str = logging_config.get("logging_level", "STANDARD").upper()
@@ -91,6 +186,9 @@ class Settings(BaseSettings):
     WHATSAPP_PHONE_NUMBER_ID: str = str(whatsapp_config.get("phone_number_id", ""))
     WHATSAPP_BUSINESS_ACCOUNT_ID: str = str(whatsapp_config.get("business_account_id", ""))
     WHATSAPP_ACCESS_TOKEN: str = str(whatsapp_config.get("access_token", ""))
+    WHATSAPP_API_BASE_URL: str = str(
+        whatsapp_config.get("api_base_url", "https://graph.facebook.com")
+    )
     WHATSAPP_API_VERSION: str = str(whatsapp_config.get("api_version", "v21.0"))
     WHATSAPP_DEFAULT_COUNTRY_PREFIX: str = str(whatsapp_config.get("default_country_prefix", "39"))
     WHATSAPP_ONBOARDING_TEMPLATE_NAME: str = str(
@@ -108,14 +206,25 @@ class Settings(BaseSettings):
     )
     LOYALTY_BIRTHDAY_MULTIPLIER: int = int(loyalty_config.get("birthday_multiplier", 2))
     LOYALTY_BIRTHDAY_WINDOW_DAYS: int = int(loyalty_config.get("birthday_window_days", 3))
-    LOYALTY_REDEMPTION_TIERS: list = loyalty_config.get(
-        "redemption_tiers", default_redemption_tiers
+    LOYALTY_MAX_DISCOUNT_BUTTONS: int = int(loyalty_config.get("max_discount_buttons", 3))
+    LOYALTY_REDEMPTION_WINDOW_SECONDS: float = float(
+        loyalty_config.get(
+            "redemption_window_seconds",
+            loyalty_config.get("post_purchase_debounce_seconds", 120.0),
+        )
     )
-    LOYALTY_POST_PURCHASE_DEBOUNCE_SECONDS: float = float(
-        loyalty_config.get("post_purchase_debounce_seconds", 60.0)
+    LOYALTY_PENDING_CONFIRMATION_TIMEOUT_SECONDS: float = float(
+        loyalty_config.get("pending_confirmation_timeout_seconds", 120.0)
     )
-    
+    LOYALTY_MANUAL_WINDOW_MAX_MINUTES: int = int(
+        loyalty_config.get("manual_window_max_minutes", 30)
+    )
+    LOYALTY_REDEMPTION_TIERS: list = validate_loyalty_tiers(
+        loyalty_config.get("redemption_tiers", default_redemption_tiers)
+    )
+
     class Config:
         env_file = ".env"
+
 
 settings = Settings()

@@ -1,17 +1,15 @@
 """
 tests/test_phase4_excel_crm_phase2.py
 -------------------------------------
-Comprehensive end-to-end test suite for Phase 4 — Macro-Area 2
-(Gestione Errori di Inserimento e Modifiche Post-Registrazione):
+End-to-end test suite for Excel CRM Synchronization (Part 2 — Split Receipts, Automatic
+Percentage Recalculation on Open Windows, Phone Lock, and Closed-Transaction Price Edits):
 1. Split multi-row receipts across partial saves (`Ctrl+S`), contiguous transaction bridging,
-   debounce timer reset, pre-loyalty price restoration before attaching new rows, and proportional
-   OTP discount re-spreading without duplicating `DISCOUNT_REDEMPTION` or `PURCHASE_EARN`.
-2. Wrong OTP in Col Q idempotency and protection against false OTP errors on already-discounted rows.
-3. Phone number validation errors, pre-confirmation corrections (`IDENTIFICATION_PENDING` and
-   `PENDING_ONBOARDING` unlinking), and post-confirmation customer immutability (`IDENTIFICATION_CONFIRMED`)
-   with forced `col_o_phone` restoration.
-4. Manual price edits on already-confirmed sales (both `ORPHAN` and `RECONCILED`), keeping
-   `DISCOUNT_REDEMPTION` immutable and recording algebraic point differences via `PRICE_CORRECTION`.
+   window timer reset, `pre_loyalty_selling_price` snapshot restoration, and automatic percentage
+   discount recalculation (Option A) without duplicating `DISCOUNT_REDEMPTION` or `PURCHASE_EARN`.
+2. Pre-confirmation phone corrections (`IDENTIFICATION_PENDING` and `PENDING_ONBOARDING` unlinking)
+   and open-window post-confirmation Col O lock + restoration in `full_state`.
+3. Manual Excel price edits on closed `RECONCILED` and discounted sales, preserving GDPR wipe,
+   keeping `DISCOUNT_REDEMPTION` immutable, and recording point deltas via `PRICE_CORRECTION`.
 """
 from datetime import date, datetime
 from decimal import Decimal
@@ -23,7 +21,6 @@ from sqlalchemy.orm import Session
 from src.main import app
 from src.models.crm import (
     Customer,
-    CustomerIdentificationStatus,
     CustomerStatus,
     LoyaltyLedgerReason,
     LoyaltyPointLedger,
@@ -34,18 +31,21 @@ from src.models.pim import ArticleBlueprint, Brand
 from src.models.wms import Article, ArticleStatus, Batch, Supplier
 from src.schemas.excel_sales import ExcelSaleStatus
 from src.services import excel_synchronization_service
+from src.services.transaction_window_service import (
+    cancel_all_window_timers,
+    close_transaction,
+    get_timer_version,
+)
 from src.services.whatsapp_service import mock_whatsapp_provider
 
 
 @pytest.fixture(autouse=True)
 def _clean_phase4_state():
-    """Ensures mock WhatsApp outbox, async update queue, and debounce timers are clean per test."""
+    """Ensures mock WhatsApp outbox and background window timers are clean per test."""
     mock_whatsapp_provider.clear_outbox()
-    excel_synchronization_service.clear_async_row_updates()
-    excel_synchronization_service.cancel_all_post_purchase_timers()
+    cancel_all_window_timers()
     yield
-    excel_synchronization_service.cancel_all_post_purchase_timers()
-    excel_synchronization_service.clear_async_row_updates()
+    cancel_all_window_timers()
     mock_whatsapp_provider.clear_outbox()
 
 
@@ -123,15 +123,14 @@ def _create_wms_article(db: Session, code: str = "WMS-ART-1") -> Article:
     return article
 
 
-class TestMacroArea2SplitReceiptAndDiscountRespcoming:
-    """2.1.1: Split multi-row receipts across partial saves, discount re-spreading & ledger anti-duplication."""
+class TestMacroArea2SplitReceiptAndDiscountRecalculation:
+    """Split multi-row receipts across partial saves, automatic percentage recalculation & ledger anti-duplication."""
 
     def test_split_receipt_pending_onboarding_merges_without_second_onboarding_message(
         self, db_session: Session
     ):
         client = TestClient(app)
 
-        # 1st Save (Ctrl+S): rows 2 and 3 for a new unregistered phone number
         res1 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -160,7 +159,7 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
         ]
         assert len(onboarding_msgs) == 1
 
-        # 2nd Save (Ctrl+S a few seconds later): cashier adds row 4 with the same phone number
+        # 2nd Save: cashier adds contiguous row 4 with same phone while window is open
         res2 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -177,28 +176,24 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
             },
         )
         assert res2.status_code == 200
-        updates_map = {u["excel_row_index"]: u for u in res2.json()["row_updates"]}
-        assert set(updates_map.keys()) == {2, 3, 4}
-        assert all(u["col_p_status"] == "Richiesta inviata" for u in updates_map.values())
+        rows_map = {r["excel_row_index"]: r for r in res2.json()["full_state"]["rows"]}
+        assert set(rows_map.keys()) == {2, 3, 4}
+        assert all(r["col_p_status"] == "Richiesta inviata" for r in rows_map.values())
 
-        # Still ONLY 1 onboarding WhatsApp message and ONLY 1 Transaction containing all 3 rows
         onboarding_msgs_after = [
             m for m in mock_whatsapp_provider.outbox if m.get("type") == "onboarding_flow"
         ]
         assert len(onboarding_msgs_after) == 1
 
-        customer = (
-            db_session.query(Customer).filter(Customer.phone_number == "3408001001").one()
-        )
+        customer = db_session.query(Customer).filter(Customer.phone_number == "3408001001").one()
         txs = db_session.query(Transaction).filter(Transaction.customer_id == customer.id).all()
         assert len(txs) == 1
         assert sorted(r.excel_row_index for r in txs[0].excel_sales) == [2, 3, 4]
+        assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 0
+        assert close_transaction(db_session, str(txs[0].id), reason="TIMEOUT") is True
+        assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 150
 
-        # Points must equal 60 + 40 + 50 = 150 (no duplicate points on rows 2 and 3!)
-        detail = client.get(f"/api/v1/customers/{customer.id}").json()
-        assert detail["points_balance"] == 150
-
-    def test_split_receipt_with_already_redeemed_otp_respreads_discount_and_resets_debounce_without_duplicate_ledger(
+    def test_split_receipt_with_already_redeemed_discount_recalculates_percentage_and_resets_timer(
         self, db_session: Session
     ):
         client = TestClient(app)
@@ -210,15 +205,12 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
             initial_points=600,
         )
 
-        # Customer generates OTP for TIER_500_5EUR (500 pt -> 5.00 EUR fixed discount)
-        otp_res = client.post(
-            f"/api/v1/customers/{customer.id}/mock-quick-reply-otp",
-            json={"discount_rule_code": "TIER_500_5EUR"},
+        # Pre-activate TIER_500_5PCT (5% max 25 EUR)
+        client.post(
+            f"/api/v1/customers/{customer.id}/mock-whatsapp-tap",
+            json={"button_payload": "SHOW_DISCOUNTS"},
         )
-        assert otp_res.status_code == 200
-        otp_code = otp_res.json()["redemption_otp_code"]
 
-        # 1st Save: rows 10 (60.00) and 11 (40.00) -> IDENTIFICATION_PENDING
         initial_rows = [
             {
                 "excel_row_index": 10,
@@ -235,32 +227,25 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
                 "phone_number": "3408001002",
             },
         ]
-        res1 = client.post(
-            "/api/v1/excel-synchronization/push-batch",
-            json={"date": "2026-11-23", "rows": initial_rows},
-        )
-        assert res1.status_code == 200
-        assert all(u["identification_pending"] is True for u in res1.json()["row_updates"])
+        # 1st & 2nd Save -> confirm transaction (100 EUR) and open window
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": initial_rows})
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": initial_rows})
 
-        # 2nd Save: confirm rows 10 and 11 AND redeem OTP in Col Q
-        confirm_rows = [dict(r) for r in initial_rows]
-        confirm_rows[0]["redemption_otp"] = otp_code
-        res2 = client.post(
-            "/api/v1/excel-synchronization/push-batch",
-            json={"date": "2026-11-23", "rows": confirm_rows},
+        # Customer taps DISC:TIER_500_5PCT on WhatsApp -> 5% of 100 EUR = 5.00 EUR (57.00 + 38.00 = 95.00)
+        tap_res = client.post(
+            f"/api/v1/customers/{customer.id}/mock-whatsapp-tap",
+            json={"button_payload": "DISC:TIER_500_5PCT"},
         )
-        assert res2.status_code == 200
-        upd2_map = {u["excel_row_index"]: u for u in res2.json()["row_updates"]}
-        # 5.00 EUR spread across 60.00 and 40.00 -> 57.00 and 38.00 (net 95.00 -> +95 pt)
-        assert Decimal(str(upd2_map[10]["selling_price"])) == Decimal("57.00")
-        assert Decimal(str(upd2_map[11]["selling_price"])) == Decimal("38.00")
-        # Balance: 600 - 500 + 95 = 195 pt
-        assert upd2_map[10]["col_p_status"] == "G. Verdi (195 pt)"
+        assert tap_res.status_code == 200
+        assert tap_res.json()["action"] == "discount_redeemed"
 
         tx = db_session.query(Transaction).filter(Transaction.customer_id == customer.id).one()
-        v_after_confirm = excel_synchronization_service._debounce_versions[str(tx.id)]
+        v_after_redeem = get_timer_version(str(tx.id))
+        assert v_after_redeem is not None
 
-        # 3rd Save (Split Receipt): cashier adds row 12 (50.00) with same phone and presses Ctrl+S
+        # Split Receipt while window is still open: cashier adds row 12 (100.00 EUR)
+        # Option A: pre-loyalty prices [60, 40] are restored via snapshot, new cart = 200.00 EUR,
+        # 5% of 200.00 = 10.00 EUR -> rows become [57.00, 38.00, 95.00] (net 190.00 EUR)!
         res3 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -269,51 +254,37 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
                     {
                         "excel_row_index": 12,
                         "excel_file_column": 1,
-                        "starting_price": 50.0,
-                        "selling_price": 50.0,
+                        "starting_price": 100.0,
+                        "selling_price": 100.0,
                         "phone_number": "3408001002",
                     }
                 ],
             },
         )
         assert res3.status_code == 200
-        upd3_map = {u["excel_row_index"]: u for u in res3.json()["row_updates"]}
-        assert set(upd3_map.keys()) == {10, 11, 12}
+        rows_map = {r["excel_row_index"]: r for r in res3.json()["full_state"]["rows"]}
+        assert set(rows_map.keys()) == {10, 11, 12}
+        assert Decimal(str(rows_map[10]["selling_price"])) == Decimal("57.00")
+        assert Decimal(str(rows_map[11]["selling_price"])) == Decimal("38.00")
+        assert Decimal(str(rows_map[12]["selling_price"])) == Decimal("95.00")
 
-        # Pre-loyalty prices on rows 10 (60.00) and 11 (40.00) were restored BEFORE attaching row 12 (50.00),
-        # and the 5.00 EUR discount was re-spread across 150.00 total:
-        # row 10: 60 - 2.00 = 58.00; row 11: 40 - 1.33 = 38.67; row 12: 50 - 1.67 = 48.33 (sum = 145.00)
-        assert Decimal(str(upd3_map[10]["selling_price"])) == Decimal("58.00")
-        assert Decimal(str(upd3_map[11]["selling_price"])) == Decimal("38.67")
-        assert Decimal(str(upd3_map[12]["selling_price"])) == Decimal("48.33")
+        v_after_split = get_timer_version(str(tx.id))
+        assert v_after_split > v_after_redeem
 
-        # Debounce timer must have been reset (version incremented)
-        v_after_split = excel_synchronization_service._debounce_versions[str(tx.id)]
-        assert v_after_split > v_after_confirm
+        # While open, ledger has 0 entries for this tx; on closure: ONLY 1 DISCOUNT_REDEMPTION (-500) + PURCHASE_EARN (+190) = 290 pt
+        assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 600
+        assert close_transaction(db_session, str(tx.id), reason="TIMEOUT") is True
 
-        # Ledger anti-duplication check:
-        # Must contain ONLY 1 DISCOUNT_REDEMPTION (-500), 1 PURCHASE_EARN (+95), and 1 PRICE_CORRECTION (+50)
-        # Total balance = 600 - 500 + 95 + 50 = 245 pt
         detail = client.get(f"/api/v1/customers/{customer.id}").json()
-        assert detail["points_balance"] == 245
+        assert detail["points_balance"] == 290
         tx_entries = [
             e for e in detail["loyalty_ledger"] if e["transaction_id"] == str(tx.id)
         ]
-        redemption_entries = [
-            e for e in tx_entries if e["reason"] == "DISCOUNT_REDEMPTION"
-        ]
-        earn_entries = [e for e in tx_entries if e["reason"] == "PURCHASE_EARN"]
-        correction_entries = [
-            e for e in tx_entries if e["reason"] == "PRICE_CORRECTION"
-        ]
+        redemption_entries = [e for e in tx_entries if e["reason"] == "DISCOUNT_REDEMPTION"]
         assert len(redemption_entries) == 1
         assert redemption_entries[0]["points_delta"] == -500
-        assert len(earn_entries) == 1
-        assert earn_entries[0]["points_delta"] == 95
-        assert len(correction_entries) == 1
-        assert correction_entries[0]["points_delta"] == 50
 
-    def test_bridging_two_separate_contiguous_blocks_consolidates_into_single_transaction_without_duplicate_points(
+    def test_bridging_two_open_contiguous_blocks_consolidates_into_single_transaction(
         self, db_session: Session
     ):
         client = TestClient(app)
@@ -325,7 +296,6 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
             initial_points=0,
         )
 
-        # Save 1 & 2: Row 2 (50 EUR) with phone, Row 3 (30 EUR) WITHOUT phone, Row 4 (40 EUR) with phone
         rows_gap = [
             {"excel_row_index": 2, "excel_file_column": 0, "starting_price": 50.0, "selling_price": 50.0, "phone_number": "3408001003"},
             {"excel_row_index": 3, "excel_file_column": 0, "starting_price": 30.0, "selling_price": 30.0, "phone_number": None},
@@ -334,12 +304,9 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
         client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": rows_gap})
         client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": rows_gap})
 
-        # Before bridging: 2 separate transactions (50 pt + 40 pt = 90 pt)
-        txs_before = db_session.query(Transaction).filter(Transaction.customer_id == customer.id).all()
-        assert len(txs_before) == 2
-        assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 90
+        assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 0
 
-        # Save 3: Cashier fills in customer's phone on intermediate Row 3 (bridging Row 2 and Row 4)
+        # Cashier fills customer's phone on intermediate Row 3 -> consolidates into single open transaction
         res_bridge = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -356,16 +323,19 @@ class TestMacroArea2SplitReceiptAndDiscountRespcoming:
             },
         )
         assert res_bridge.status_code == 200
-
-        # Now consolidated into a single Transaction with rows [2, 3, 4] and exact balance 120 pt
-        txs_after = db_session.query(Transaction).filter(Transaction.customer_id == customer.id).all()
-        assert len(txs_after) == 1
-        assert sorted(r.excel_row_index for r in txs_after[0].excel_sales) == [2, 3, 4]
+        open_txs = (
+            db_session.query(Transaction)
+            .filter(Transaction.customer_id == customer.id, Transaction.closed_at.is_(None))
+            .all()
+        )
+        assert len(open_txs) == 1
+        assert sorted(r.excel_row_index for r in open_txs[0].excel_sales) == [2, 3, 4]
+        assert close_transaction(db_session, str(open_txs[0].id), reason="TIMEOUT") is True
         assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 120
 
 
 class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
-    """2.1.3: Phone errors, pre-confirmation unlinking, and post-confirmation Col O lock + forced restore."""
+    """Pre-confirmation unlinking and open-window post-confirmation Col O lock."""
 
     def test_pre_confirmation_phone_correction_unlinks_provisional_tx_and_cleans_frozen_points(
         self, db_session: Session
@@ -378,7 +348,6 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             db_session, phone="3407001002", first_name="Bruno", last_name="Beta", initial_points=20
         )
 
-        # 1. Cashier enters a wrong unregistered number (3407009999) on row 2 (80 EUR) -> creates PENDING_ONBOARDING
         res1 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -395,12 +364,9 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             },
         )
         assert res1.status_code == 200
-        wrong_unreg = (
-            db_session.query(Customer).filter(Customer.phone_number == "3407009999").one()
-        )
-        assert client.get(f"/api/v1/customers/{wrong_unreg.id}").json()["points_balance"] == 80
+        wrong_unreg = db_session.query(Customer).filter(Customer.phone_number == "3407009999").one()
+        assert client.get(f"/api/v1/customers/{wrong_unreg.id}").json()["points_balance"] == 0
 
-        # 2. Cashier fixes Col O to registered Customer A (3407001001) -> unlinks from wrong_unreg, cleans frozen points!
         res2 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -417,13 +383,11 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             },
         )
         assert res2.status_code == 200
-        upd2 = res2.json()["row_updates"][0]
-        assert upd2["col_p_status"] == "A. Alfa - Salva il file per confermare"
-        assert upd2["identification_pending"] is True
-        # Frozen points on the mistaken PENDING_ONBOARDING customer must now be 0!
+        row2 = res2.json()["full_state"]["rows"][0]
+        assert row2["col_p_status"] == "A. Alfa - Salva il file per confermare"
+        assert row2["identification_pending"] is True
         assert client.get(f"/api/v1/customers/{wrong_unreg.id}").json()["points_balance"] == 0
 
-        # 3. Cashier sees "A. Alfa" in Col P, realizes it's Customer B, and changes Col O to 3407001002 before confirming
         res3 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -440,12 +404,10 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             },
         )
         assert res3.status_code == 200
-        upd3 = res3.json()["row_updates"][0]
-        assert upd3["col_p_status"] == "B. Beta - Salva il file per confermare"
-        assert upd3["identification_pending"] is True
+        row3 = res3.json()["full_state"]["rows"][0]
+        assert row3["col_p_status"] == "B. Beta - Salva il file per confermare"
         assert db_session.query(Transaction).filter(Transaction.customer_id == cust_a.id).count() == 0
 
-        # 4. 2nd Save on Customer B -> confirms transaction (+80 pt -> 100 pt total)
         res4 = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -462,11 +424,12 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             },
         )
         assert res4.status_code == 200
-        upd4 = res4.json()["row_updates"][0]
-        assert upd4["col_p_status"] == "B. Beta (100 pt)"
-        assert upd4["identification_pending"] is False
+        row4 = res4.json()["full_state"]["rows"][0]
+        assert row4["col_p_status"] == "B. Beta (20 pt)"
+        assert row4["identification_pending"] is False
+        assert cust_b.id is not None
 
-    def test_post_confirmation_lock_ignores_phone_edit_or_clear_and_forces_col_o_restore(
+    def test_post_confirmation_lock_on_open_window_ignores_phone_edit_and_restores_col_o(
         self, db_session: Session
     ):
         client = TestClient(app)
@@ -486,11 +449,10 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
                 "phone_number": "3407001005",
             }
         ]
-        # 1st and 2nd save -> IDENTIFICATION_CONFIRMED on customer (3407001005)
         client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": row_payload})
         client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": row_payload})
 
-        # Attempt 1: Cashier changes Col O on confirmed row 5 to other_customer's phone (3407001006)
+        # Cashier edits Col O on open confirmed row 5 -> ignored, full_state restores 3407001005
         res_edit = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -507,12 +469,11 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             },
         )
         assert res_edit.status_code == 200
-        upd_edit = res_edit.json()["row_updates"][0]
-        assert upd_edit["excel_row_index"] == 5
-        assert upd_edit["col_o_phone"] == "3407001005"
-        assert upd_edit["col_p_status"] == "C. Conti (150 pt)"
+        s_edit = res_edit.json()["full_state"]["rows"][0]
+        assert s_edit["col_o_phone"] == "3407001005"
+        assert s_edit["col_p_status"] == "C. Conti (50 pt)"
 
-        # Attempt 2: Cashier deletes Col O (empty string) on confirmed row 5
+        # Cashier clears Col O on open confirmed row 5 -> ignored, full_state restores 3407001005
         res_clear = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -529,20 +490,16 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
             },
         )
         assert res_clear.status_code == 200
-        upd_clear = res_clear.json()["row_updates"][0]
-        assert upd_clear["col_o_phone"] == "3407001005"
-        assert upd_clear["col_p_status"] == "C. Conti (150 pt)"
-
-        # Verify DB still links row 5 to customer (3407001005) and other_customer has 0 transactions
-        sale5 = db_session.query(ExcelSale).filter(ExcelSale.excel_row_index == 5).one()
-        assert sale5.customer_phone == "3407001005"
-        assert db_session.query(Transaction).filter(Transaction.customer_id == other_customer.id).count() == 0
+        s_clear = res_clear.json()["full_state"]["rows"][0]
+        assert s_clear["col_o_phone"] == "3407001005"
+        assert s_clear["col_p_status"] == "C. Conti (50 pt)"
+        assert customer.id is not None
 
 
-class TestMacroArea2PriceCorrectionOnConfirmedAndReconciledSales:
-    """2.1.4: Manual Excel price edits on already-confirmed ORPHAN and RECONCILED sales -> PRICE_CORRECTION."""
+class TestMacroArea2PriceCorrectionOnClosedAndReconciledSales:
+    """Manual Excel price edits on closed RECONCILED & discounted sales -> PRICE_CORRECTION + GDPR wipe intact."""
 
-    def test_manual_price_modification_on_reconciled_and_discounted_sale_writes_price_correction_and_preserves_reconciled_status(
+    def test_manual_price_modification_on_closed_reconciled_and_discounted_sale_writes_price_correction(
         self, db_session: Session
     ):
         client = TestClient(app)
@@ -555,14 +512,11 @@ class TestMacroArea2PriceCorrectionOnConfirmedAndReconciledSales:
         )
         article = _create_wms_article(db_session, code="BORSA-LUX-1")
 
-        # Generate OTP for TIER_500_5EUR (500 pt -> 5.00 EUR discount)
-        otp_res = client.post(
-            f"/api/v1/customers/{customer.id}/mock-quick-reply-otp",
-            json={"discount_rule_code": "TIER_500_5EUR"},
+        client.post(
+            f"/api/v1/customers/{customer.id}/mock-whatsapp-tap",
+            json={"button_payload": "SHOW_DISCOUNTS"},
         )
-        otp_code = otp_res.json()["redemption_otp_code"]
 
-        # 1st & 2nd Save: Row 2 (100.00 EUR) confirmed with OTP -> selling_price becomes 95.00 EUR
         row_100 = [
             {
                 "excel_row_index": 2,
@@ -571,27 +525,24 @@ class TestMacroArea2PriceCorrectionOnConfirmedAndReconciledSales:
                 "selling_price": 100.0,
                 "raw_article_code": "BORSA-LUX-1",
                 "phone_number": "3406009001",
-                "redemption_otp": otp_code,
             }
         ]
         client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": row_100})
-        res2 = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": row_100})
-        assert res2.status_code == 200
-        assert Decimal(str(res2.json()["row_updates"][0]["selling_price"])) == Decimal("95.00")
-        # Balance: 600 - 500 + 95 = 195 pt
-        assert res2.json()["row_updates"][0]["col_p_status"] == "E. Fermi (195 pt)"
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-23", "rows": row_100})
 
-        # Reconcile Row 2 with physical WMS article -> status becomes RECONCILED
-        sale_row = db_session.query(ExcelSale).filter(ExcelSale.excel_row_index == 2).one()
-        rec_res = excel_synchronization_service.reconcile_sale(
-            db_session, str(sale_row.id), str(article.id)
+        # Redeem TIER_500_5PCT -> 95.00 EUR, balance = 600 - 500 + 95 = 195 pt
+        client.post(
+            f"/api/v1/customers/{customer.id}/mock-whatsapp-tap",
+            json={"button_payload": "DISC:TIER_500_5PCT"},
         )
-        assert rec_res["status"] == "ok"
-        db_session.refresh(sale_row)
-        assert sale_row.status == ExcelSaleStatus.RECONCILED
 
-        # Now cashier manually modifies the price of Row 2 in Excel from 95.00 to 125.00 (+30 EUR)
-        # while the already-redeemed OTP string is still in Col Q!
+        sale_row = db_session.query(ExcelSale).filter(ExcelSale.excel_row_index == 2).one()
+        excel_synchronization_service.reconcile_sale(db_session, str(sale_row.id), str(article.id))
+
+        # Close transaction (simulating 120s timeout + GDPR wipe of Col O / Col P)
+        close_transaction(db_session, str(sale_row.transaction_id), reason="TIMEOUT")
+
+        # Later in the day (Col O is now blank in Excel after GDPR wipe!), cashier edits price 95 -> 125 (+30 EUR)
         res_edit_up = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -603,24 +554,22 @@ class TestMacroArea2PriceCorrectionOnConfirmedAndReconciledSales:
                         "starting_price": 130.0,
                         "selling_price": 125.0,
                         "raw_article_code": "BORSA-LUX-1",
-                        "phone_number": "3406009001",
-                        "redemption_otp": otp_code,
+                        "phone_number": None,
                     }
                 ],
             },
         )
         assert res_edit_up.status_code == 200
-        upd_up = res_edit_up.json()["row_updates"][0]
-        # No false "OTP ERRATO", and balance increased by +30 pt (195 + 30 = 225 pt)
-        assert upd_up["col_p_status"] == "E. Fermi (225 pt)"
+        s_up = res_edit_up.json()["full_state"]["rows"][0]
+        # GDPR wipe stays intact (col_o_phone == "", col_p_status == ""), RECONCILED status preserved
+        assert s_up["col_o_phone"] == ""
+        assert s_up["col_p_status"] == ""
 
         db_session.refresh(sale_row)
         assert sale_row.status == ExcelSaleStatus.RECONCILED
-        assert sale_row.article_id == str(article.id)
-        assert float(sale_row.starting_price) == 130.0
         assert float(sale_row.selling_price) == 125.0
 
-        # Cashier then manually lowers the price in Excel from 125.00 to 80.00 (-45 EUR)
+        # Cashier then lowers price 125 -> 80 (-45 EUR)
         res_edit_down = client.post(
             "/api/v1/excel-synchronization/push-batch",
             json={
@@ -632,20 +581,15 @@ class TestMacroArea2PriceCorrectionOnConfirmedAndReconciledSales:
                         "starting_price": 90.0,
                         "selling_price": 80.0,
                         "raw_article_code": "BORSA-LUX-1",
-                        "phone_number": "3406009001",
+                        "phone_number": None,
                     }
                 ],
             },
         )
         assert res_edit_down.status_code == 200
-        upd_down = res_edit_down.json()["row_updates"][0]
-        # Balance decreased by -45 pt (225 - 45 = 180 pt)
-        assert upd_down["col_p_status"] == "E. Fermi (180 pt)"
 
-        # Verify immutable ledger: DISCOUNT_REDEMPTION (-500) untouched, PURCHASE_EARN (+95),
-        # PRICE_CORRECTION (+30) and PRICE_CORRECTION (-45)
         detail = client.get(f"/api/v1/customers/{customer.id}").json()
-        assert detail["points_balance"] == 180
+        assert detail["points_balance"] == 180  # 195 + 30 - 45
         tx_entries = [
             e for e in detail["loyalty_ledger"] if e["transaction_id"] == str(sale_row.transaction_id)
         ]

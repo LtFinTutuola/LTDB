@@ -1,16 +1,22 @@
 """
 src/schemas/crm.py
 ------------------
-Pydantic schemas for CRM customer onboarding, lifecycle, WhatsApp Flow webhooks,
-transactions, and loyalty point ledger operations.
+Pydantic schemas for CRM customer onboarding, lifecycle, WhatsApp webhooks,
+discount pre-activation, transactions, and loyalty point ledger operations.
 """
 from datetime import date as dt_date, datetime as dt_datetime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
-from src.models.crm import CustomerIdentificationStatus, CustomerStatus, LoyaltyLedgerReason
+from src.models.crm import (
+    CustomerDiscountStatus,
+    CustomerIdentificationStatus,
+    CustomerStatus,
+    LoyaltyLedgerReason,
+    TransactionWindowMode,
+)
 from src.schemas.base import BaseSchema, BaseSchemaWithAudit
 from src.schemas.excel_sales import ExcelSaleStatus
 
@@ -44,8 +50,6 @@ class CustomerUpdateInternal(BaseSchema):
     consent_profiling: Optional[bool] = None
     consent_updated_at: Optional[dt_datetime] = None
     whatsapp_flow_token: Optional[str] = None
-    redemption_otp_code: Optional[str] = None
-    redemption_rule_code: Optional[str] = None
     last_purchase_date: Optional[dt_date] = None
     retention_expires_at: Optional[dt_datetime] = None
 
@@ -64,8 +68,6 @@ class CustomerOut(BaseSchemaWithAudit):
     consent_profiling: bool = False
     consent_updated_at: Optional[dt_datetime] = None
     whatsapp_flow_token: Optional[str] = None
-    redemption_otp_code: Optional[str] = None
-    redemption_rule_code: Optional[str] = None
     last_purchase_date: Optional[dt_date] = None
     retention_expires_at: Optional[dt_datetime] = None
 
@@ -135,11 +137,24 @@ class LifecycleMaintenanceResult(BaseSchema):
 
     purged_pending_count: int = 0
     expired_active_count: int = 0
+    purged_messages_count: int = 0
 
 
 # ---------------------------------------------------------------------------
-# Phase 3: Loyalty Ledger, Transactions, and CRM Management Schemas
+# Loyalty Ledger, Customer Discounts, Transactions, and CRM Management Schemas
 # ---------------------------------------------------------------------------
+
+
+class CustomerDiscountOut(BaseSchemaWithAudit):
+    """Representation of a pre-activated discount record in `customer_discounts`."""
+
+    customer_id: str
+    discount_rule_code: str
+    display_text: str
+    points_required: int
+    status: CustomerDiscountStatus
+    transaction_id: Optional[str] = None
+    redeemed_at: Optional[dt_datetime] = None
 
 
 class LoyaltyLedgerEntryOut(BaseSchema):
@@ -148,6 +163,7 @@ class LoyaltyLedgerEntryOut(BaseSchema):
     id: str
     customer_id: str
     transaction_id: Optional[str] = None
+    customer_discount_id: Optional[str] = None
     points_delta: int
     reason: LoyaltyLedgerReason
     created_at: dt_datetime
@@ -169,12 +185,20 @@ class TransactionItemIn(BaseModel):
         None,
         description="ID di una riga ExcelSale esistente (opzionale in PATCH per aggiornare la riga)",
     )
-    starting_price: Decimal = Field(..., ge=0)
-    selling_price: Decimal = Field(..., ge=0)
+    starting_price: Decimal = Field(..., description="Prezzo di listino (negativo per resi)")
+    selling_price: Decimal = Field(..., description="Prezzo di vendita (negativo per resi)")
     excel_file_column: int = Field(..., ge=0, le=7, description="Indice colonna categoria 0..7 (Col B..I)")
     is_exchange: bool = False
     article_id: Optional[str] = None
     raw_article_code: Optional[str] = None
+
+    @model_validator(mode="after")
+    def infer_exchange_from_negative_price(self) -> "TransactionItemIn":
+        if self.selling_price < Decimal("0") or self.starting_price < Decimal("0"):
+            self.is_exchange = True
+            self.selling_price = -abs(self.selling_price)
+            self.starting_price = -abs(self.starting_price)
+        return self
 
 
 class TransactionSaleLineOut(BaseSchemaWithAudit):
@@ -186,6 +210,7 @@ class TransactionSaleLineOut(BaseSchemaWithAudit):
     status: ExcelSaleStatus
     starting_price: Optional[Decimal] = None
     selling_price: Optional[Decimal] = None
+    pre_loyalty_selling_price: Optional[Decimal] = None
     is_exchange: bool = False
     raw_article_code: Optional[str] = None
     article_id: Optional[str] = None
@@ -200,15 +225,24 @@ class TransactionSaleLineOut(BaseSchemaWithAudit):
 
 
 class TransactionOut(BaseSchemaWithAudit):
-    """Full representation of a Transaction with economic aggregates, sale lines, and ledger entries."""
+    """Full representation of a Transaction with economic aggregates, window status, sale lines, and ledger entries."""
 
     date: dt_date
     customer_id: Optional[str] = None
     loyalty_discount_amount: Decimal = Decimal("0.00")
     discount_rule_code: Optional[str] = None
+    discount_display_text: Optional[str] = None
     identification_status: CustomerIdentificationStatus = (
         CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED
     )
+
+    # Redemption window state
+    window_mode: TransactionWindowMode = TransactionWindowMode.AUTO_TIMER
+    window_open: bool = False
+    window_opened_at: Optional[dt_datetime] = None
+    window_expires_at: Optional[dt_datetime] = None
+    closed_at: Optional[dt_datetime] = None
+    close_reason: Optional[str] = None
 
     # Economic aggregates (Approach 1)
     net_list_total: Decimal = Decimal("0.00")
@@ -225,29 +259,40 @@ class TransactionOut(BaseSchemaWithAudit):
 
 
 class TransactionCreateRequest(BaseModel):
-    """Payload for POST /api/v1/transactions."""
+    """Payload for POST /api/v1/transactions. Operators cannot pass discount_rule_code."""
+
+    model_config = ConfigDict(extra="forbid")
 
     date: Optional[dt_date] = None
     customer_id: Optional[str] = None
-    discount_rule_code: Optional[str] = None
     items: List[TransactionItemIn] = Field(..., min_length=1)
 
 
 class TransactionUpdateRequest(BaseModel):
-    """Payload for PATCH /api/v1/transactions/{transaction_id}."""
+    """Payload for PATCH /api/v1/transactions/{transaction_id}. Operators cannot pass discount_rule_code."""
+
+    model_config = ConfigDict(extra="forbid")
 
     date: Optional[dt_date] = None
     customer_id: Optional[str] = None
-    discount_rule_code: Optional[str] = None
     items: Optional[List[TransactionItemIn]] = None
 
 
 class TransactionFromExcelSalesRequest(BaseModel):
-    """Payload for POST /api/v1/transactions/from-excel-sales."""
+    """Payload for POST /api/v1/transactions/from-excel-sales. Operators cannot pass discount_rule_code."""
+
+    model_config = ConfigDict(extra="forbid")
 
     excel_sale_ids: List[str] = Field(..., min_length=1)
     customer_id: Optional[str] = None
-    discount_rule_code: Optional[str] = None
+
+
+class TransactionUnlinkCustomerResponse(BaseSchema):
+    """Response returned when unlinking a customer from an open transaction and splitting its rows."""
+
+    status: str = "ok"
+    previous_customer_id: Optional[str] = None
+    detached_sale_ids: List[str] = Field(default_factory=list)
 
 
 class CustomerDetailOut(CustomerOut):
@@ -256,6 +301,7 @@ class CustomerDetailOut(CustomerOut):
     points_balance: int = 0
     is_birthday_window_active: bool = False
     kpi: CustomerKpiOut = Field(default_factory=CustomerKpiOut)
+    discounts: List[CustomerDiscountOut] = Field(default_factory=list)
     transactions: List[TransactionOut] = Field(default_factory=list)
     loyalty_ledger: List[LoyaltyLedgerEntryOut] = Field(default_factory=list)
 
@@ -285,18 +331,39 @@ class CustomerMergeRequest(BaseModel):
     target_customer_id: str = Field(..., min_length=1)
 
 
-class WhatsAppQuickReplyPayload(BaseModel):
-    """Payload emitted when a customer taps a loyalty discount Quick Reply button in WhatsApp."""
+class MockWhatsAppTapRequest(BaseModel):
+    """Payload for simulating a customer button tap in Mock WABA mode."""
 
-    phone_number: Optional[str] = None
-    discount_rule_code: str = Field(..., min_length=1, max_length=64)
+    button_payload: str = Field(
+        ...,
+        validation_alias=AliasChoices("button_payload", "payload"),
+        min_length=1,
+        max_length=256,
+        description="Payload del bottone WhatsApp (es. 'SHOW_DISCOUNTS' o 'DISC:TIER_500_5PCT')",
+    )
+
+    @property
+    def payload(self) -> str:
+        return self.button_payload
 
 
-class WhatsAppQuickReplyResponse(BaseSchema):
-    """Response returned when a Quick Reply generates a discount redemption OTP."""
+class MockWhatsAppTapResponse(BaseSchema):
+    """Response returned by POST /api/v1/customers/{customer_id}/mock-whatsapp-tap."""
 
-    customer_id: str
-    phone_number: str
-    redemption_otp_code: str
-    redemption_rule_code: str
-    whatsapp_delivery: Dict[str, Any]
+    status: str = "ok"
+    event_type: str
+    action: Optional[str] = None
+    template_sent: Optional[str] = None
+    customer_id: Optional[str] = None
+    transaction_id: Optional[str] = None
+    whatsapp_delivery: Optional[Dict[str, Any]] = None
+
+
+class WebhookAckResponse(BaseSchema):
+    """Standard 200 OK acknowledgement returned to Meta WhatsApp Webhook."""
+
+    status: str = "ok"
+    processed_events: int = 0
+    duplicate_events: int = 0
+    statuses_count: int = 0
+    detail: Optional[str] = None

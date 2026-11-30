@@ -172,7 +172,9 @@ const dom = {
     kpiTotalSpent: document.getElementById('kpi-total-spent'),
     kpiTxCount: document.getElementById('kpi-tx-count'),
     kpiAvgTicket: document.getElementById('kpi-avg-ticket'),
+    contextualPane: document.getElementById('detail-contextual-pane'),
     contextualActions: document.getElementById('detail-contextual-actions'),
+    discountsResizer: document.getElementById('customers-discounts-resizer'),
 
     detailTabs: document.getElementById('detail-tabs'),
     paneTransactions: document.getElementById('pane-transactions'),
@@ -263,6 +265,75 @@ function initResizer() {
             document.body.style.userSelect = '';
         }
     });
+}
+
+function initVerticalDiscountsResizer() {
+    if (!dom.discountsResizer || !dom.detailContent || !dom.contextualPane) return;
+    let isDragging = false;
+    let startY = 0;
+    let startHeight = 0;
+
+    const getBounds = () => {
+        const contentRect = dom.detailContent.getBoundingClientRect();
+        const headerEl = dom.detailContent.querySelector('.detail-profile-header');
+        const headerH = headerEl ? headerEl.getBoundingClientRect().height : 180;
+        // Reserve at least 160px for the lower tabs + tab body so it never collapses
+        const maxH = Math.max(120, Math.floor(contentRect.height - headerH - 160));
+        return { minH: 76, maxH };
+    };
+
+    const startDrag = (clientY) => {
+        isDragging = true;
+        startY = clientY;
+        startHeight = dom.contextualPane.getBoundingClientRect().height;
+        dom.discountsResizer.classList.add('is-dragging');
+        document.body.style.cursor = 'row-resize';
+        document.body.style.userSelect = 'none';
+    };
+
+    const onMove = (clientY) => {
+        if (!isDragging) return;
+        const { minH, maxH } = getBounds();
+        const delta = clientY - startY;
+        const nextH = Math.min(Math.max(Math.round(startHeight + delta), minH), maxH);
+        dom.detailContent.style.setProperty('--discounts-panel-height', `${nextH}px`);
+    };
+
+    const endDrag = () => {
+        if (!isDragging) return;
+        isDragging = false;
+        dom.discountsResizer.classList.remove('is-dragging');
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+    };
+
+    dom.discountsResizer.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        startDrag(e.clientY);
+    });
+    document.addEventListener('mousemove', (e) => onMove(e.clientY));
+    document.addEventListener('mouseup', endDrag);
+
+    dom.discountsResizer.addEventListener(
+        'touchstart',
+        (e) => {
+            if (e.touches && e.touches.length === 1) {
+                e.preventDefault();
+                startDrag(e.touches[0].clientY);
+            }
+        },
+        { passive: false }
+    );
+    document.addEventListener(
+        'touchmove',
+        (e) => {
+            if (isDragging && e.touches && e.touches.length === 1) {
+                onMove(e.touches[0].clientY);
+            }
+        },
+        { passive: true }
+    );
+    document.addEventListener('touchend', endDrag);
 }
 
 function syncUrlCustomerId(customerId) {
@@ -618,14 +689,19 @@ function renderCustomerDetail(detail) {
     syncPendingOnboardingPolling();
 }
 
+function setContextualPaneVisible(visible) {
+    if (dom.contextualPane) dom.contextualPane.style.display = visible ? 'block' : 'none';
+    if (dom.discountsResizer) dom.discountsResizer.style.display = visible ? 'flex' : 'none';
+    if (dom.contextualActions) dom.contextualActions.style.display = visible ? 'block' : 'none';
+}
+
 function renderContextualBanner(detail) {
     dom.contextualActions.innerHTML = '';
-    dom.contextualActions.style.display = 'none';
-
-    if (!canManageCustomers) return;
+    setContextualPaneVisible(false);
 
     if (detail.status === 'PENDING_ONBOARDING') {
-        dom.contextualActions.style.display = 'block';
+        if (!canManageCustomers) return;
+        setContextualPaneVisible(true);
         const countdownText = formatRemainingCountdown(detail.retention_expires_at);
         const simBtnHtml =
             crmConfig.whatsapp_provider === 'mock'
@@ -665,72 +741,110 @@ function renderContextualBanner(detail) {
     }
 
     if (detail.status === 'ACTIVE') {
-        const tiers = Array.isArray(crmConfig.redemption_tiers) ? crmConfig.redemption_tiers : [];
-        const hasActiveOtp = Boolean(detail.redemption_otp_code);
+        const rawDiscounts = Array.isArray(detail.discounts) ? detail.discounts : [];
         const isMock = crmConfig.whatsapp_provider === 'mock';
 
-        if (!hasActiveOtp && !isMock) return;
+        setContextualPaneVisible(true);
 
-        dom.contextualActions.style.display = 'block';
-        const pts = Number(detail.points_balance) || 0;
+        const statusLabels = {
+            AVAILABLE: { label: 'Disponibile', cls: 'discount-chip--available' },
+            UNAVAILABLE: { label: 'Sospeso (saldo insuff.)', cls: 'discount-chip--unavailable' },
+            REDEEMED: { label: 'Riscattato', cls: 'discount-chip--redeemed' },
+        };
 
-        const activeOtpHtml = hasActiveOtp
-            ? `
-                <div class="crm-action-banner__row">
-                    <div style="font-size: 12px; color: var(--text-secondary);">
-                        <div><strong style="color: var(--text-primary);">OTP Sconto Attivo</strong> (${_esc(detail.redemption_rule_code || '')})</div>
-                        <div style="font-size: 11px; color: var(--text-muted);">Inserire in Colonna Q di Excel per riscattare lo sconto</div>
-                    </div>
-                    <span class="otp-code-chip" id="active-otp-chip" title="Clicca per copiare negli appunti">${_esc(detail.redemption_otp_code)}</span>
+        // Always enforce max 3 available redeemable discounts (highest points_required first)
+        const availableDiscounts = rawDiscounts
+            .filter((d) => d.status === 'AVAILABLE')
+            .sort((a, b) => (Number(b.points_required) || 0) - (Number(a.points_required) || 0))
+            .slice(0, 3);
+        const unavailableDiscounts = rawDiscounts
+            .filter((d) => d.status === 'UNAVAILABLE')
+            .sort((a, b) => (Number(b.points_required) || 0) - (Number(a.points_required) || 0));
+        const redeemedDiscounts = rawDiscounts.filter((d) => d.status === 'REDEEMED');
+        const orderedDisplayDiscounts = [
+            ...availableDiscounts,
+            ...unavailableDiscounts,
+            ...redeemedDiscounts.slice(0, 2),
+        ];
+
+        const chipsHtml = `
+            <div style="display: flex; flex-direction: column; gap: 5px; width: 100%;">
+                <div style="font-size: 11.5px; font-weight: 600; color: var(--text-secondary);">
+                    🎁 Sconti pre-attivati (WhatsApp):
                 </div>
-            `
-            : '';
+                ${
+                    orderedDisplayDiscounts.length
+                        ? `<div class="discount-chip-list">
+                            ${orderedDisplayDiscounts
+                                .map((d) => {
+                                    const st = statusLabels[d.status] || statusLabels.UNAVAILABLE;
+                                    return `<span class="discount-chip ${st.cls}" title="${_esc(d.discount_rule_code)} • ${st.label}">
+                                        <span>${_esc(d.display_text)}</span>
+                                        <span style="opacity: 0.8; font-weight: 500;">· ${_esc(st.label)}</span>
+                                    </span>`;
+                                })
+                                .join('')}
+                          </div>`
+                        : `<div style="font-size: 11.5px; color: var(--text-muted);">Nessuno sconto ancora richiesto tramite il tasto WhatsApp "Mostra i miei sconti".</div>`
+                }
+            </div>
+        `;
 
-        let mockOtpSimulatorHtml = '';
-        if (isMock && tiers.length > 0) {
-            const optionsHtml = tiers
-                .map((t) => {
-                    const reqPts = Number(t.points_required) || 0;
-                    const unlocked = pts >= reqPts;
-                    return `<option value="${_esc(t.code)}" ${unlocked ? '' : 'disabled'}>${_esc(t.label || t.code)}${unlocked ? '' : ` (Richiesti ${reqPts} pt)`}</option>`;
-                })
+        let mockSimulatorHtml = '';
+        if (canManageCustomers && isMock) {
+            const redeemBtnsHtml = availableDiscounts
+                .map(
+                    (d) => `
+                        <button type="button" class="btn-crm-sim btn-mock-redeem-disc" data-rule-code="${_esc(d.discount_rule_code)}">
+                            ⚡ Usa ${_esc(d.display_text)}
+                        </button>
+                    `
+                )
                 .join('');
-            const anyUnlocked = tiers.some((t) => pts >= (Number(t.points_required) || 0));
 
-            mockOtpSimulatorHtml = `
-                <div class="crm-action-banner__row" style="${hasActiveOtp ? 'padding-top: 6px; border-top: 1px dashed var(--border-color);' : ''}">
-                    <select id="select-mock-otp-tier" class="crm-input" style="flex: 1; min-width: 170px; font-size: 12px; padding: 6px 8px;" ${anyUnlocked ? '' : 'disabled'}>
-                        ${optionsHtml}
-                    </select>
-                    <button type="button" id="btn-trigger-mock-otp" class="btn-crm-sim" ${anyUnlocked ? '' : 'disabled'} title="${anyUnlocked ? 'Simula tap cliente sul pulsante WhatsApp Quick Reply' : 'Saldo punti insufficiente per sbloccare soglie sconto'}">
-                        ⚡ Simula Quick Reply OTP
+            const reuseBtnsHtml = redeemedDiscounts
+                .slice(0, 2)
+                .map(
+                    (d) => `
+                        <button type="button" class="btn-crm-sim btn-mock-redeem-disc" data-rule-code="${_esc(d.discount_rule_code)}" style="opacity: 0.65; border-style: dashed;" title="Simula un secondo tap su uno sconto già riscattato (verifica blocco riuso)">
+                            ↺ Testa riuso ${_esc(d.display_text)}
+                        </button>
+                    `
+                )
+                .join('');
+
+            mockSimulatorHtml = `
+                <div class="crm-action-banner__row" style="padding-top: 6px; border-top: 1px dashed var(--border-color);">
+                    <button type="button" id="btn-mock-show-discounts" class="btn-crm-sim">
+                        ⚡ Simula tap "Mostra i miei sconti"
                     </button>
+                    ${redeemBtnsHtml}
+                    ${reuseBtnsHtml}
                 </div>
+                <div id="mock-whatsapp-outbox-box" class="mock-outbox-preview" style="display: none;"></div>
             `;
         }
 
         dom.contextualActions.innerHTML = `
-            <div class="crm-action-banner crm-action-banner--otp">
-                ${activeOtpHtml}
-                ${mockOtpSimulatorHtml}
+            <div class="crm-action-banner crm-action-banner--discounts">
+                ${chipsHtml}
+                ${mockSimulatorHtml}
             </div>
         `;
 
-        const otpChip = document.getElementById('active-otp-chip');
-        if (otpChip) {
-            otpChip.addEventListener('click', async () => {
-                try {
-                    await navigator.clipboard.writeText(detail.redemption_otp_code);
-                    showToast(`OTP ${detail.redemption_otp_code} copiato negli appunti!`);
-                } catch {
-                    showToast(`Codice OTP: ${detail.redemption_otp_code}`);
-                }
-            });
+        const btnShow = document.getElementById('btn-mock-show-discounts');
+        if (btnShow) {
+            btnShow.addEventListener('click', () => handleSimulateWhatsappTap('SHOW_DISCOUNTS'));
         }
+        dom.contextualActions.querySelectorAll('.btn-mock-redeem-disc').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const code = btn.dataset.ruleCode;
+                if (code) handleSimulateWhatsappTap(`DISC:${code}`);
+            });
+        });
 
-        const btnMockOtp = document.getElementById('btn-trigger-mock-otp');
-        if (btnMockOtp) {
-            btnMockOtp.addEventListener('click', handleSimulateQuickReplyOtp);
+        if (canManageCustomers && isMock) {
+            refreshMockOutboxPreview(detail.id);
         }
     }
 }
@@ -919,11 +1033,12 @@ function renderManageTab(detail) {
         dom.editPhone,
         dom.editBirthDate,
         dom.editAddress,
-        dom.editConsentMkt,
-        dom.editConsentProf,
     ].forEach((input) => {
         input.disabled = !isEditable;
     });
+    // Consensi GDPR sempre in sola lettura in UI: solo il cliente può modificarli via WhatsApp
+    dom.editConsentMkt.disabled = true;
+    dom.editConsentProf.disabled = true;
 
     if (!canManageCustomers) {
         dom.readonlyNotice.style.display = 'block';
@@ -1031,20 +1146,45 @@ async function handleMockFlowSubmit(e) {
     }
 }
 
-async function handleSimulateQuickReplyOtp() {
-    if (!state.selectedCustomerId) return;
-    const sel = document.getElementById('select-mock-otp-tier');
-    const btn = document.getElementById('btn-trigger-mock-otp');
-    if (!sel || !sel.value) return;
-
-    if (btn) btn.disabled = true;
+async function refreshMockOutboxPreview(customerId) {
+    const box = document.getElementById('mock-whatsapp-outbox-box');
+    if (!box || crmConfig.whatsapp_provider !== 'mock') return;
     try {
-        const res = await api.mockQuickReplyOtp(state.selectedCustomerId, sel.value);
-        showToast(`OTP generato: ${res.redemption_otp_code} (da inserire in Colonna Q di Excel)`);
+        const res = await api.getMockCustomerOutbox(customerId);
+        const msgs = (res && Array.isArray(res.messages)) ? res.messages : [];
+        if (!msgs.length) {
+            box.style.display = 'none';
+            return;
+        }
+        const last = msgs[msgs.length - 1];
+        const bodyText =
+            last.body_text ||
+            (last.payload && last.payload.text && last.payload.text.body) ||
+            (last.payload && last.payload.interactive && last.payload.interactive.body && last.payload.interactive.body.text) ||
+            last.template_key ||
+            'Messaggio WhatsApp inviato';
+        box.textContent = `💬 Ultimo messaggio WhatsApp (${last.template_key || last.message_type || 'mock'}):\n${bodyText}`;
+        box.style.display = 'block';
+    } catch {
+        box.style.display = 'none';
+    }
+}
+
+async function handleSimulateWhatsappTap(buttonPayload) {
+    if (!state.selectedCustomerId) return;
+    try {
+        const res = await api.mockWhatsappTap(state.selectedCustomerId, buttonPayload);
+        const label =
+            res.action === 'discount_redeemed'
+                ? 'Sconto attivato e applicato alla transazione aperta!'
+                : res.action === 'discount_menu_sent'
+                  ? 'Menu sconti inviato su WhatsApp (sconti pre-attivati)!'
+                  : `Evento WhatsApp processato (${res.action || res.template_sent || 'ok'})`;
+        showToast(label, res.action && res.action.startsWith('err_') ? 'error' : 'success');
+        await fetchCustomersList();
         await selectCustomer(state.selectedCustomerId, true);
     } catch (err) {
-        showToast(err.message || 'Errore generazione OTP sconto.', 'error');
-        if (btn) btn.disabled = false;
+        showToast(err.message || 'Errore simulazione tap WhatsApp.', 'error');
     }
 }
 
@@ -1052,10 +1192,7 @@ async function handleProfileUpdateSubmit(e) {
     e.preventDefault();
     if (!state.selectedCustomerId || !canManageCustomers) return;
 
-    const payload = {
-        consent_marketing: dom.editConsentMkt.checked,
-        consent_profiling: dom.editConsentProf.checked,
-    };
+    const payload = {};
 
     if (dom.editFirstName.value.trim()) payload.first_name = dom.editFirstName.value.trim();
     if (dom.editLastName.value.trim()) payload.last_name = dom.editLastName.value.trim();
@@ -1300,6 +1437,7 @@ function init() {
     });
 
     initResizer();
+    initVerticalDiscountsResizer();
 
     // Initial load + optional ?id=<uuid> deep link from /vendite
     const initialId = new URLSearchParams(window.location.search).get('id');

@@ -506,12 +506,73 @@ export async function mockCompleteCustomerOnboarding(customerId, payload) {
     return _handleResponse(res);
 }
 
-export async function mockQuickReplyOtp(customerId, discountRuleCode) {
-    const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}/mock-quick-reply-otp`, {
+export async function mockWhatsappTap(customerId, buttonPayload) {
+    const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}/mock-whatsapp-tap`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ discount_rule_code: discountRuleCode }),
+        body: JSON.stringify({ button_payload: buttonPayload }),
     });
+    return _handleResponse(res);
+}
+
+export async function getMockCustomerOutbox(customerId) {
+    const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}/mock-outbox`);
+    return _handleResponse(res);
+}
+
+export async function createTransaction(payload) {
+    const res = await fetch(`${API_BASE}/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    return _handleResponse(res);
+}
+
+export async function getTransaction(transactionId) {
+    const res = await fetch(`${API_BASE}/transactions/${encodeURIComponent(transactionId)}`);
+    return _handleResponse(res);
+}
+
+export async function createTransactionFromExcelSales(payload) {
+    const res = await fetch(`${API_BASE}/transactions/from-excel-sales`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    return _handleResponse(res);
+}
+
+export async function updateTransaction(transactionId, payload) {
+    const res = await fetch(`${API_BASE}/transactions/${encodeURIComponent(transactionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    return _handleResponse(res);
+}
+
+export async function closeTransaction(transactionId) {
+    const res = await fetch(`${API_BASE}/transactions/${encodeURIComponent(transactionId)}/close`, {
+        method: 'POST',
+    });
+    return _handleResponse(res);
+}
+
+export async function unlinkTransactionCustomer(transactionId) {
+    const res = await fetch(`${API_BASE}/transactions/${encodeURIComponent(transactionId)}/unlink-customer`, {
+        method: 'POST',
+    });
+    return _handleResponse(res);
+}
+
+export async function detachTransactionItem(transactionId, saleId) {
+    const res = await fetch(
+        `${API_BASE}/transactions/${encodeURIComponent(transactionId)}/items/${encodeURIComponent(saleId)}/detach`,
+        {
+            method: 'POST',
+        }
+    );
     return _handleResponse(res);
 }
 
@@ -548,6 +609,20 @@ export async function mergeCustomers(sourceCustomerId, targetCustomerId) {
             source_customer_id: sourceCustomerId,
             target_customer_id: targetCustomerId,
         }),
+    });
+    return _handleResponse(res);
+}
+
+export async function getLoyaltySettings() {
+    const res = await fetch(`${API_BASE}/settings/loyalty`);
+    return _handleResponse(res);
+}
+
+export async function updateLoyaltySettings(payload) {
+    const res = await fetch(`${API_BASE}/settings/loyalty`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
     });
     return _handleResponse(res);
 }

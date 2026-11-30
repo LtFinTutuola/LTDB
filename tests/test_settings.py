@@ -167,12 +167,12 @@ class TestCassaExcelSettingsEndpoints:
             "excel_code_column": "M",
             "excel_phone_column": "O",
             "excel_status_column": "P",
-            "excel_otp_column": "Q",
         }
         assert "api_key" not in get_data
         assert "db_connection_string" not in get_data
+        assert "excel_otp_column" not in get_data
 
-        # 2. PUT /api/v1/settings/excel updates path and all 4 columns (normalizing lowercase -> uppercase)
+        # 2. PUT /api/v1/settings/excel updates path and all 3 columns (normalizing lowercase -> uppercase)
         res_put = cassa_client.put(
             "/api/v1/settings/excel",
             json={
@@ -180,7 +180,6 @@ class TestCassaExcelSettingsEndpoints:
                 "excel_code_column": "n",
                 "excel_phone_column": "r",
                 "excel_status_column": "s",
-                "excel_otp_column": "t",
             },
         )
         assert res_put.status_code == 200
@@ -189,7 +188,6 @@ class TestCassaExcelSettingsEndpoints:
             "excel_code_column": "N",
             "excel_phone_column": "R",
             "excel_status_column": "S",
-            "excel_otp_column": "T",
         }
 
         # 3. Verify YAML updated ONLY Excel fields while preserving DB and Gemini secrets
@@ -200,7 +198,6 @@ class TestCassaExcelSettingsEndpoints:
         assert saved_cfg["excel_code_column"] == "N"
         assert saved_cfg["excel_phone_column"] == "R"
         assert saved_cfg["excel_status_column"] == "S"
-        assert saved_cfg["excel_otp_column"] == "T"
 
         with open(tmp_gemini, "r", encoding="utf-8") as f:
             saved_gem = yaml.safe_load(f)
@@ -216,7 +213,6 @@ class TestCassaExcelSettingsEndpoints:
                     "excel_code_column": "N",
                     "excel_phone_column": "R",
                     "excel_status_column": "S",
-                    "excel_otp_column": "T",
                 },
             },
         ]
@@ -232,7 +228,6 @@ class TestCassaExcelSettingsEndpoints:
                 "excel_code_column": "N",
                 "excel_phone_column": "O",
                 "excel_status_column": "O",
-                "excel_otp_column": "Q",
             },
         )
         assert res_dup.status_code == 422
@@ -245,7 +240,6 @@ class TestCassaExcelSettingsEndpoints:
                 "excel_code_column": "12",
                 "excel_phone_column": "O",
                 "excel_status_column": "P",
-                "excel_otp_column": "Q",
             },
         )
         assert res_bad.status_code == 422
