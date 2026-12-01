@@ -2,8 +2,9 @@ db_connection_string: sqlite:///{BASE_DIR}/data/ltdb_data.db
 project_name: LTDB
 api_host: 0.0.0.0
 api_port: 8000
-excel_file_path: K:\Stat € B.xlsx
+excel_file_path: C:\repo\AI_tracer\test\Stat € B.xlsx
 excel_polling_interval: 5
+excel_active_polling_interval: 1.0
 excel_code_column: N
 excel_phone_column: O
 excel_status_column: P

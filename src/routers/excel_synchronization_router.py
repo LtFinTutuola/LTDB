@@ -75,6 +75,7 @@ def push_batch(
             inserted_ids=result["inserted_ids"],
             full_state=result.get("full_state"),
             agent_commands=result.get("agent_commands", []),
+            has_active_transaction=bool(result.get("has_active_transaction", False)),
         )
     except HistoricalFileError as e:
         db.rollback()

@@ -6,6 +6,7 @@
   "http_timeout_seconds": 10,
   "fast_watcher_interval_seconds": 0.5,
   "control_polling_interval_seconds": 5,
+  "active_transaction_polling_interval_seconds": 1.0,
   "heartbeat_interval_seconds": 180,
   "fallback_config": {
     "excel_file_path": "/Users/lucasarti/LTDB/_working_files/Stat € B.xlsx",
@@ -14,6 +15,7 @@
     "excel_status_column": "P",
     "start_row": 10,
     "excel_polling_interval": 5,
+    "active_transaction_polling_interval": 1.0,
     "retention_days": 30
   }
 }

@@ -40,6 +40,7 @@ FALLBACK_EXCEL_PATHS = [
 
 DEFAULT_FAST_WATCHER_INTERVAL = 0.5
 DEFAULT_CONTROL_POLL_INTERVAL = 5.0
+DEFAULT_ACTIVE_CONTROL_POLL_INTERVAL = 1.0
 
 
 def get_file_mtime(file_path: Optional[Path]) -> Optional[float]:
@@ -57,7 +58,7 @@ def get_file_mtime(file_path: Optional[Path]) -> Optional[float]:
 def create_agent_state(initial_time: Optional[float] = None) -> Dict[str, Any]:
     """
     Creates the single-thread runtime state dictionary used across 0.5s ticks
-    to track file mtime, `applied_state_hash`, and Dual-Timer / remote command state.
+    to track file mtime, `applied_state_hash`, and Dual-Speed Timer / remote command state.
     """
     now = float(initial_time) if initial_time is not None else time.time()
     return {
@@ -67,6 +68,10 @@ def create_agent_state(initial_time: Optional[float] = None) -> Dict[str, Any]:
         "last_push_time": now,
         "last_sync_iso": None,
         "force_sync_requested": False,
+        "dirty_rescan": False,
+        "has_active_transaction": False,
+        "last_failed_push_time": None,
+        "last_failed_mtime": None,
         "applied_state_hash": None,
         "cached_rows_by_idx": {},
     }
@@ -472,6 +477,7 @@ def push_batch_to_ltdb(
     out_full_state: Optional[Dict[str, Any]] = None,
     agent_status: Optional[Dict[str, Any]] = None,
     out_agent_commands: Optional[List[Dict[str, Any]]] = None,
+    out_response_meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[List[int]]:
     """
     Sends rows (or control/status poll if empty) to LTDB cloud API.
@@ -479,6 +485,7 @@ def push_batch_to_ltdb(
     If `out_full_state` (a mutable dict) is provided and LTDB returned a non-null `full_state`,
     updates `out_full_state` with `resp_data["full_state"]`.
     If `out_agent_commands` is provided, appends `resp_data["agent_commands"]`.
+    If `out_response_meta` is provided, records response-level flags (`has_active_transaction`).
     Returns None if an HTTP/network error occurred.
     """
     url = f"{base_url.rstrip('/')}{push_endpoint}"
@@ -510,6 +517,10 @@ def push_batch_to_ltdb(
                     out_full_state.update(resp_data["full_state"])
                 if out_agent_commands is not None:
                     out_agent_commands.extend(resp_data.get("agent_commands", []) or [])
+                if out_response_meta is not None and "has_active_transaction" in resp_data:
+                    out_response_meta["has_active_transaction"] = bool(
+                        resp_data.get("has_active_transaction", False)
+                    )
                 logger.info(
                     f"Successfully pushed batch to LTDB ({len(rows)} sent, {len(confirmed)} confirmed by cloud)"
                 )
@@ -525,6 +536,16 @@ def push_batch_to_ltdb(
         logger.error(f"Connection error pushing batch to LTDB ({url}): {exc}")
 
     return None
+
+
+def _invoke_push_batch(response_meta: Dict[str, Any], **kwargs: Any) -> Optional[List[int]]:
+    """Calls `push_batch_to_ltdb`, falling back cleanly if a custom test stub omits `out_response_meta`."""
+    try:
+        return push_batch_to_ltdb(**kwargs, out_response_meta=response_meta)
+    except TypeError as exc:
+        if "out_response_meta" not in str(exc):
+            raise
+        return push_batch_to_ltdb(**kwargs)
 
 
 def _numbers_equal(a: Any, b: Any) -> bool:
@@ -909,7 +930,7 @@ def reconcile_hashes_from_full_state(
         }
         current_rows_by_idx[r_idx] = row_dict
         saved_hashes[str(r_idx)] = compute_row_hash(row_dict)
-        if bool(s_row.get("identification_pending")):
+        if bool(s_row.get("identification_pending")) or bool(s_row.get("close_on_save")):
             pending_rows.add(r_idx)
 
 
@@ -980,12 +1001,15 @@ def execute_agent_commands(
                     "excel_status_column",
                     "start_row",
                     "excel_polling_interval",
+                    "active_transaction_polling_interval",
                     "retention_days",
                     "control_polling_interval_seconds",
+                    "active_transaction_polling_interval_seconds",
                     "fast_watcher_interval_seconds",
                 }
                 local_top_keys = {
                     "control_polling_interval_seconds",
+                    "active_transaction_polling_interval_seconds",
                     "fast_watcher_interval_seconds",
                     "heartbeat_interval_seconds",
                     "http_timeout_seconds",
@@ -1034,10 +1058,12 @@ def _apply_full_state_and_sync_cache(
     status_col: str,
     logger: logging.Logger,
     agent_state: Optional[Dict[str, Any]] = None,
+    pre_read_mtime: Optional[float] = None,
 ) -> bool:
     """
     Applies `full_state` to `excel_path` (if non-empty), updates `saved_hashes`, `pending_rows`,
-    and `applied_state_hash` ONLY if the write succeeded, and refreshes `last_seen_mtime`.
+    and `applied_state_hash` ONLY if the write succeeded, and refreshes `last_seen_mtime`
+    (preserving `dirty_rescan = True` if the cashier saved Excel while the HTTP call was in flight).
     """
     if not current_rows_by_idx:
         if agent_state is not None and agent_state.get("cached_rows_by_idx"):
@@ -1059,6 +1085,13 @@ def _apply_full_state_and_sync_cache(
             except Exception:
                 pass
 
+    pre_apply_mtime = get_file_mtime(excel_path)
+    concurrent_disk_save = bool(
+        pre_read_mtime is not None
+        and pre_apply_mtime is not None
+        and pre_apply_mtime != pre_read_mtime
+    )
+
     known_indices = set(current_rows_by_idx.keys())
     applied_ok = apply_full_state_to_excel(
         excel_path=excel_path,
@@ -1072,6 +1105,8 @@ def _apply_full_state_and_sync_cache(
     )
     if not applied_ok:
         save_daily_state(state_dir, target_date, saved_hashes, pending_rows=pending_rows)
+        if agent_state is not None and concurrent_disk_save:
+            agent_state["dirty_rescan"] = True
         return False
 
     reconcile_hashes_from_full_state(
@@ -1098,12 +1133,14 @@ def _apply_full_state_and_sync_cache(
         if post_save_mtime is not None:
             agent_state["last_seen_mtime"] = post_save_mtime
         agent_state["active_excel_path"] = str(excel_path)
+        if concurrent_disk_save:
+            agent_state["dirty_rescan"] = True
 
     return True
 
 
 def _get_control_poll_interval(config: Dict[str, Any], local_config: Dict[str, Any]) -> float:
-    """Determines the Timer 2 (Control & Status Polling) interval in seconds."""
+    """Determines the Timer 2 IDLE (Control & Status Polling) interval in seconds."""
     if "control_polling_interval_seconds" in config:
         return float(config["control_polling_interval_seconds"])
     if "control_polling_interval_seconds" in local_config:
@@ -1113,6 +1150,54 @@ def _get_control_poll_interval(config: Dict[str, Any], local_config: Dict[str, A
     if "excel_polling_interval" in config:
         return float(config["excel_polling_interval"])
     return DEFAULT_CONTROL_POLL_INTERVAL
+
+
+def _get_active_control_poll_interval(config: Dict[str, Any], local_config: Dict[str, Any]) -> float:
+    """Determines the Timer 2 FAST (active transaction) polling interval in seconds."""
+    for src, key in (
+        (config, "active_transaction_polling_interval_seconds"),
+        (config, "active_transaction_polling_interval"),
+        (local_config, "active_transaction_polling_interval_seconds"),
+        (local_config, "active_transaction_polling_interval"),
+    ):
+        if key in src and src[key] is not None:
+            return max(0.2, float(src[key]))
+    return DEFAULT_ACTIVE_CONTROL_POLL_INTERVAL
+
+
+def _update_polling_mode(
+    agent_state: Optional[Dict[str, Any]],
+    response_meta: Dict[str, Any],
+    received_full_state: Optional[Dict[str, Any]],
+    active_interval: float,
+    idle_interval: float,
+    logger: logging.Logger,
+) -> None:
+    """Updates `has_active_transaction` in `agent_state` and logs Dual-Speed mode transitions."""
+    if agent_state is None:
+        return
+
+    prev_active = bool(agent_state.get("has_active_transaction", False))
+    if "has_active_transaction" in response_meta:
+        new_active = bool(response_meta["has_active_transaction"])
+    elif received_full_state:
+        new_active = any(
+            bool(r.get("col_o_phone") or r.get("col_p_status"))
+            for r in (received_full_state.get("rows") or [])
+        )
+    else:
+        new_active = prev_active
+
+    agent_state["has_active_transaction"] = new_active
+    if new_active != prev_active:
+        if new_active:
+            logger.info(
+                f"Control polling mode switched: IDLE ({idle_interval}s) -> ACTIVE ({active_interval}s)"
+            )
+        else:
+            logger.info(
+                f"Control polling mode switched: ACTIVE ({active_interval}s) -> IDLE ({idle_interval}s)"
+            )
 
 
 def _build_agent_status(
@@ -1169,7 +1254,8 @@ def run_cycle(
     base_url = local_config.get("ltdb_base_url", "http://127.0.0.1:8000")
     push_endpoint = local_config.get("push_endpoint", "/api/v1/excel-synchronization/push-batch")
     timeout = local_config.get("http_timeout_seconds", 10)
-    control_interval = _get_control_poll_interval(config, local_config)
+    idle_control_interval = _get_control_poll_interval(config, local_config)
+    active_control_interval = _get_active_control_poll_interval(config, local_config)
     target_os = str(
         local_config.get("target_os")
         or ("windows" if sys.platform == "win32" else "mac")
@@ -1191,8 +1277,9 @@ def run_cycle(
     file_readable = excel_path is not None and current_mtime is not None
 
     force_sync = bool(agent_state.get("force_sync_requested")) if agent_state is not None else False
+    dirty_rescan = bool(agent_state.get("dirty_rescan")) if agent_state is not None else False
     mtime_changed = True
-    if agent_state is not None and not force_sync:
+    if agent_state is not None and not force_sync and not dirty_rescan:
         last_mtime = agent_state.get("last_seen_mtime")
         last_path = agent_state.get("active_excel_path")
         if (
@@ -1202,6 +1289,16 @@ def run_cycle(
             and current_mtime == last_mtime
         ):
             mtime_changed = False
+        else:
+            last_fail_t = agent_state.get("last_failed_push_time")
+            last_fail_m = agent_state.get("last_failed_mtime")
+            if (
+                last_fail_t is not None
+                and last_fail_m is not None
+                and current_mtime == last_fail_m
+                and (now - float(last_fail_t)) < idle_control_interval
+            ):
+                mtime_changed = False
 
     pushed_in_timer1 = False
     current_rows_by_idx: Dict[int, Dict[str, Any]] = {}
@@ -1210,6 +1307,7 @@ def run_cycle(
     # TIMER 1: Fast Data Watcher
     # -----------------------------------------------------------------------
     if excel_path is not None and mtime_changed:
+        pre_read_mtime = current_mtime
         current_rows = None
         try:
             current_rows = read_excel_rows(
@@ -1227,6 +1325,7 @@ def run_cycle(
                 if candidate == excel_path or not is_file_eligible_for_today(candidate, logger):
                     continue
                 try:
+                    pre_read_mtime = get_file_mtime(candidate)
                     current_rows = read_excel_rows(
                         candidate,
                         start_row=start_row,
@@ -1236,7 +1335,7 @@ def run_cycle(
                         logger=logger,
                     )
                     excel_path = candidate
-                    current_mtime = get_file_mtime(excel_path)
+                    current_mtime = pre_read_mtime
                     file_readable = True
                     break
                 except Exception as fallback_exc:
@@ -1277,10 +1376,12 @@ def run_cycle(
                 )
                 received_full_state: Dict[str, Any] = {}
                 received_commands: List[Dict[str, Any]] = []
+                received_meta: Dict[str, Any] = {}
                 agent_status = _build_agent_status(
                     configured_str, excel_path, file_readable, agent_state, state_dir, today
                 )
-                confirmed_indexes = push_batch_to_ltdb(
+                confirmed_indexes = _invoke_push_batch(
+                    received_meta,
                     base_url=base_url,
                     push_endpoint=push_endpoint,
                     target_date=today,
@@ -1300,6 +1401,18 @@ def run_cycle(
                         agent_state["last_push_time"] = now
                         agent_state["last_control_poll_time"] = now
                         agent_state["last_sync_iso"] = datetime.now().isoformat()
+                        agent_state["dirty_rescan"] = False
+                        agent_state["last_failed_push_time"] = None
+                        agent_state["last_failed_mtime"] = None
+
+                    _update_polling_mode(
+                        agent_state=agent_state,
+                        response_meta=received_meta,
+                        received_full_state=received_full_state,
+                        active_interval=active_control_interval,
+                        idle_interval=idle_control_interval,
+                        logger=logger,
+                    )
 
                     for idx in confirmed_indexes:
                         idx_str = str(idx)
@@ -1322,13 +1435,20 @@ def run_cycle(
                             status_col=status_col,
                             logger=logger,
                             agent_state=agent_state,
+                            pre_read_mtime=pre_read_mtime,
                         )
                     else:
                         save_daily_state(state_dir, today, saved_hashes, pending_rows=pending_rows)
                         if agent_state is not None:
+                            if pre_read_mtime is not None:
+                                agent_state["last_seen_mtime"] = pre_read_mtime
                             post_mtime = get_file_mtime(excel_path)
-                            if post_mtime is not None:
-                                agent_state["last_seen_mtime"] = post_mtime
+                            if (
+                                pre_read_mtime is not None
+                                and post_mtime is not None
+                                and post_mtime != pre_read_mtime
+                            ):
+                                agent_state["dirty_rescan"] = True
                             agent_state["active_excel_path"] = str(excel_path)
 
                     if received_commands:
@@ -1342,31 +1462,51 @@ def run_cycle(
                             logger=logger,
                         )
                     return last_push_time
+                else:
+                    if agent_state is not None:
+                        fail_now = time.time()
+                        agent_state["last_failed_push_time"] = fail_now
+                        agent_state["last_failed_mtime"] = pre_read_mtime
+                        agent_state["last_control_poll_time"] = fail_now
             else:
-                if agent_state is not None and current_mtime is not None:
-                    agent_state["last_seen_mtime"] = current_mtime
-                    agent_state["active_excel_path"] = str(excel_path)
+                if agent_state is not None:
+                    agent_state["dirty_rescan"] = False
+                    if pre_read_mtime is not None:
+                        agent_state["last_seen_mtime"] = pre_read_mtime
+                        agent_state["active_excel_path"] = str(excel_path)
 
     # -----------------------------------------------------------------------
-    # TIMER 2: Control & Status Polling
+    # TIMER 2: Dual-Speed Control & Status Polling (1.0s Active / 5.0s Idle)
     # -----------------------------------------------------------------------
+    is_tx_active = (
+        bool(agent_state.get("has_active_transaction", False))
+        if agent_state is not None
+        else False
+    )
+    effective_control_interval = (
+        active_control_interval if is_tx_active else idle_control_interval
+    )
+
     last_control_time = (
         float(agent_state["last_control_poll_time"])
         if agent_state is not None and "last_control_poll_time" in agent_state
         else last_push_time
     )
 
-    if not pushed_in_timer1 and (now - last_control_time) >= control_interval:
+    if not pushed_in_timer1 and (now - last_control_time) >= effective_control_interval:
         if agent_state is None and excel_path is None:
             return last_push_time
 
         logger.debug("Control & Status Polling threshold reached. Polling LTDB...")
         hb_full_state: Dict[str, Any] = {}
         hb_commands: List[Dict[str, Any]] = []
+        hb_meta: Dict[str, Any] = {}
+        pre_hb_mtime = get_file_mtime(excel_path) if excel_path is not None else None
         agent_status = _build_agent_status(
             configured_str, excel_path, file_readable, agent_state, state_dir, today
         )
-        poll_ack = push_batch_to_ltdb(
+        poll_ack = _invoke_push_batch(
+            hb_meta,
             base_url=base_url,
             push_endpoint=push_endpoint,
             target_date=today,
@@ -1385,6 +1525,14 @@ def run_cycle(
             agent_state["last_push_time"] = now
             if poll_ack is not None:
                 agent_state["last_sync_iso"] = datetime.now().isoformat()
+                _update_polling_mode(
+                    agent_state=agent_state,
+                    response_meta=hb_meta,
+                    received_full_state=hb_full_state,
+                    active_interval=active_control_interval,
+                    idle_interval=idle_control_interval,
+                    logger=logger,
+                )
 
         if hb_commands:
             execute_agent_commands(
@@ -1415,6 +1563,7 @@ def run_cycle(
                 status_col=status_col,
                 logger=logger,
                 agent_state=agent_state,
+                pre_read_mtime=pre_hb_mtime,
             )
 
         return last_push_time

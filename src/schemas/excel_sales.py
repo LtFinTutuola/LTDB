@@ -109,6 +109,7 @@ class ExcelAgentConfigData(BaseModel):
     excel_status_column: str = "P"
     start_row: int
     excel_polling_interval: int
+    active_transaction_polling_interval: float = 1.0
     retention_days: int
 
 
@@ -138,6 +139,7 @@ class FullStateRow(BaseModel):
     col_o_phone: str = ""
     col_p_status: str = ""
     identification_pending: bool = False
+    close_on_save: bool = False
 
 
 class FullState(BaseModel):
@@ -167,3 +169,4 @@ class ExcelPushBatchResponse(BaseModel):
     inserted_ids: list[str] = []
     full_state: Optional[FullState] = None
     agent_commands: list[dict[str, Any]] = []
+    has_active_transaction: bool = False

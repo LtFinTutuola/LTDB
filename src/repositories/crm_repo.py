@@ -222,6 +222,67 @@ class CustomerRepository(BaseRepository[Customer, CustomerCreateInternal, Custom
             result[str(cid)] = int(total or 0)
         return result
 
+    def get_effective_available_points_map(
+        self,
+        db: Session,
+        customer_ids: List[str],
+    ) -> Dict[str, int]:
+        """
+        Batch version of `get_effective_available_points`:
+        Returns `{customer_id: max(0, ledger_balance - pending_redemption_points)}`
+        across all requested customers using set-based queries (no N+1).
+        """
+        if not customer_ids:
+            return {}
+        balances = self.get_points_balances_map(db, customer_ids)
+
+        pending_rows = (
+            db.query(
+                CustomerDiscount.customer_id,
+                CustomerDiscount.points_required,
+                CustomerDiscount.transaction_id,
+            )
+            .join(Transaction, CustomerDiscount.transaction_id == Transaction.id)
+            .filter(
+                CustomerDiscount.customer_id.in_(customer_ids),
+                CustomerDiscount.status == CustomerDiscountStatus.REDEEMED,
+                Transaction.closed_at.is_(None),
+            )
+            .all()
+        )
+        if not pending_rows:
+            return {cid: max(0, int(bal)) for cid, bal in balances.items()}
+
+        open_tx_ids = list({str(r[2]) for r in pending_rows if r[2]})
+        already_debited_pairs = set()
+        if open_tx_ids:
+            debited = (
+                db.query(
+                    LoyaltyPointLedger.customer_id,
+                    LoyaltyPointLedger.transaction_id,
+                )
+                .filter(
+                    LoyaltyPointLedger.customer_id.in_(customer_ids),
+                    LoyaltyPointLedger.transaction_id.in_(open_tx_ids),
+                    LoyaltyPointLedger.reason == LoyaltyLedgerReason.DISCOUNT_REDEMPTION,
+                )
+                .all()
+            )
+            already_debited_pairs = {(str(c), str(t)) for c, t in debited if c and t}
+
+        pending_by_cust: Dict[str, int] = {}
+        for cid, pts_req, tx_id in pending_rows:
+            cid_str = str(cid)
+            tx_str = str(tx_id) if tx_id else ""
+            if tx_str and (cid_str, tx_str) in already_debited_pairs:
+                continue
+            pending_by_cust[cid_str] = pending_by_cust.get(cid_str, 0) + int(pts_req or 0)
+
+        return {
+            cid: max(0, int(balances.get(cid, 0)) - int(pending_by_cust.get(cid, 0)))
+            for cid in customer_ids
+        }
+
     def search_customers(
         self,
         db: Session,

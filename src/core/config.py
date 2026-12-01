@@ -155,7 +155,10 @@ class Settings(BaseSettings):
 
     # Staging & Excel Synchronization Storage
     EXCEL_FILE_PATH: str = yaml_config.get("excel_file_path", "").replace("{BASE_DIR}", str(BASE_DIR))
-    EXCEL_POLLING_INTERVAL: int = int(yaml_config.get("excel_polling_interval", 60))
+    EXCEL_POLLING_INTERVAL: int = int(yaml_config.get("excel_polling_interval", 5))
+    EXCEL_ACTIVE_POLLING_INTERVAL: float = float(
+        yaml_config.get("excel_active_polling_interval", 1.0)
+    )
     EXCEL_CODE_COLUMN: str = str(yaml_config.get("excel_code_column", "N"))
     EXCEL_PHONE_COLUMN: str = str(yaml_config.get("excel_phone_column", "O"))
     EXCEL_STATUS_COLUMN: str = str(yaml_config.get("excel_status_column", "P"))

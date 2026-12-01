@@ -137,9 +137,10 @@ class TestPhase4FlowAOnboardingAndDeduplication:
         assert fs is not None
         assert len(fs["rows"]) == 3
         for s_row in fs["rows"]:
-            assert s_row["col_p_status"] == "Richiesta inviata"
+            assert s_row["col_p_status"] == "📱 In attesa registrazione WhatsApp..."
             assert s_row["col_o_phone"] == "3408880001"
             assert s_row["identification_pending"] is False
+            assert s_row["close_on_save"] is False
 
         hash_before_activation = fs["state_hash"]
 
@@ -191,10 +192,11 @@ class TestPhase4FlowAOnboardingAndDeduplication:
         assert new_fs is not None
         assert new_fs["state_hash"] != hash_before_activation
         assert [(r["excel_row_index"], r["col_p_status"]) for r in new_fs["rows"]] == [
-            (2, "L. Bianchi (0 pt)"),
-            (3, "L. Bianchi (0 pt)"),
-            (4, "L. Bianchi (0 pt)"),
+            (2, "✅ L. Bianchi - 0 pt - Ctrl+S per chiudere"),
+            (3, "✅ L. Bianchi - 0 pt - Ctrl+S per chiudere"),
+            (4, "✅ L. Bianchi - 0 pt - Ctrl+S per chiudere"),
         ]
+        assert all(r["close_on_save"] is True for r in new_fs["rows"])
 
         # Once forwarder reports the new applied_state_hash, LTDB returns full_state = None
         hb_ack = client.post(
@@ -230,7 +232,7 @@ class TestPhase4FlowAOnboardingAndDeduplication:
         assert res.status_code == 200
         fs_rows = res.json()["full_state"]["rows"]
         assert len(fs_rows) == 1
-        assert fs_rows[0]["col_p_status"] == "⚠️ Telefono non valido"
+        assert fs_rows[0]["col_p_status"] == "❌ Numero non valido - Correggi tel. e premi Ctrl+S"
         assert db_session.query(Customer).count() == 0
         sale = db_session.query(ExcelSale).filter(ExcelSale.excel_row_index == 2).first()
         assert sale is not None
@@ -269,8 +271,9 @@ class TestPhase4FlowBTwoStepAndWindowClosure:
         res1 = client.post("/api/v1/excel-synchronization/push-batch", json=payload)
         assert res1.status_code == 200
         row1 = res1.json()["full_state"]["rows"][0]
-        assert row1["col_p_status"] == "M. Rossi - Salva il file per confermare"
+        assert row1["col_p_status"] == "❓ M. Rossi - Ctrl+S per confermare"
         assert row1["identification_pending"] is True
+        assert row1["close_on_save"] is False
 
         tx = db_session.query(Transaction).filter(Transaction.customer_id == customer.id).first()
         assert tx is not None
@@ -281,9 +284,10 @@ class TestPhase4FlowBTwoStepAndWindowClosure:
         res2 = client.post("/api/v1/excel-synchronization/push-batch", json=payload)
         assert res2.status_code == 200
         row2 = res2.json()["full_state"]["rows"][0]
-        assert row2["col_p_status"] == "M. Rossi (30 pt)"
+        assert row2["col_p_status"] == "✅ M. Rossi - 30 pt - Ctrl+S per chiudere"
         assert row2["col_o_phone"] == "3407770001"
         assert row2["identification_pending"] is False
+        assert row2["close_on_save"] is True
 
         db_session.refresh(tx)
         assert tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED

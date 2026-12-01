@@ -178,7 +178,10 @@ class TestMacroArea2SplitReceiptAndDiscountRecalculation:
         assert res2.status_code == 200
         rows_map = {r["excel_row_index"]: r for r in res2.json()["full_state"]["rows"]}
         assert set(rows_map.keys()) == {2, 3, 4}
-        assert all(r["col_p_status"] == "Richiesta inviata" for r in rows_map.values())
+        assert all(
+            r["col_p_status"] == "📱 In attesa registrazione WhatsApp..."
+            for r in rows_map.values()
+        )
 
         onboarding_msgs_after = [
             m for m in mock_whatsapp_provider.outbox if m.get("type") == "onboarding_flow"
@@ -384,7 +387,7 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
         )
         assert res2.status_code == 200
         row2 = res2.json()["full_state"]["rows"][0]
-        assert row2["col_p_status"] == "A. Alfa - Salva il file per confermare"
+        assert row2["col_p_status"] == "❓ A. Alfa - Ctrl+S per confermare"
         assert row2["identification_pending"] is True
         assert client.get(f"/api/v1/customers/{wrong_unreg.id}").json()["points_balance"] == 0
 
@@ -405,7 +408,7 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
         )
         assert res3.status_code == 200
         row3 = res3.json()["full_state"]["rows"][0]
-        assert row3["col_p_status"] == "B. Beta - Salva il file per confermare"
+        assert row3["col_p_status"] == "❓ B. Beta - Ctrl+S per confermare"
         assert db_session.query(Transaction).filter(Transaction.customer_id == cust_a.id).count() == 0
 
         res4 = client.post(
@@ -425,8 +428,9 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
         )
         assert res4.status_code == 200
         row4 = res4.json()["full_state"]["rows"][0]
-        assert row4["col_p_status"] == "B. Beta (20 pt)"
+        assert row4["col_p_status"] == "✅ B. Beta - 20 pt - Ctrl+S per chiudere"
         assert row4["identification_pending"] is False
+        assert row4["close_on_save"] is True
         assert cust_b.id is not None
 
     def test_post_confirmation_lock_on_open_window_ignores_phone_edit_and_restores_col_o(
@@ -471,7 +475,7 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
         assert res_edit.status_code == 200
         s_edit = res_edit.json()["full_state"]["rows"][0]
         assert s_edit["col_o_phone"] == "3407001005"
-        assert s_edit["col_p_status"] == "C. Conti (50 pt)"
+        assert s_edit["col_p_status"] == "✅ C. Conti - 50 pt - Ctrl+S per chiudere"
 
         # Cashier clears Col O on open confirmed row 5 -> ignored, full_state restores 3407001005
         res_clear = client.post(
@@ -492,7 +496,7 @@ class TestMacroArea2PhoneErrorsAndPostConfirmationLock:
         assert res_clear.status_code == 200
         s_clear = res_clear.json()["full_state"]["rows"][0]
         assert s_clear["col_o_phone"] == "3407001005"
-        assert s_clear["col_p_status"] == "C. Conti (50 pt)"
+        assert s_clear["col_p_status"] == "✅ C. Conti - 50 pt - Ctrl+S per chiudere"
         assert customer.id is not None
 
 
