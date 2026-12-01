@@ -276,6 +276,12 @@
               <input type="text" id="setting-excel-status-col" class="form-control excel-col-input" placeholder="P" maxlength="2" required>
               <span class="settings-hint">Esito / saldo punti LTDB (es. P)</span>
             </div>
+
+            <div class="form-group" style="display: flex; flex-direction: column; gap: 4px;">
+              <label for="setting-excel-start-row" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Riga inizio lettura *</label>
+              <input type="number" id="setting-excel-start-row" class="form-control excel-col-input" placeholder="2" min="1" max="698" step="1" style="text-transform: none;" required>
+              <span class="settings-hint">Prima riga vendite da leggere (es. 2)</span>
+            </div>
           </div>
 
           <div class="settings-actions">

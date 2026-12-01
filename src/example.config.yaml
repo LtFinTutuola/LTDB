@@ -26,8 +26,8 @@ loyalty:
   birthday_multiplier: 2
   birthday_window_days: 3
   max_discount_buttons: 3
-  redemption_window_seconds: 120
-  pending_confirmation_timeout_seconds: 120
+  redemption_window_seconds: 90
+  pending_confirmation_timeout_seconds: 90
   manual_window_max_minutes: 30
   redemption_tiers:
   - code: TIER_500_5PCT

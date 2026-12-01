@@ -213,11 +213,11 @@ class Settings(BaseSettings):
     LOYALTY_REDEMPTION_WINDOW_SECONDS: float = float(
         loyalty_config.get(
             "redemption_window_seconds",
-            loyalty_config.get("post_purchase_debounce_seconds", 120.0),
+            loyalty_config.get("post_purchase_debounce_seconds", 90.0),
         )
     )
     LOYALTY_PENDING_CONFIRMATION_TIMEOUT_SECONDS: float = float(
-        loyalty_config.get("pending_confirmation_timeout_seconds", 120.0)
+        loyalty_config.get("pending_confirmation_timeout_seconds", 90.0)
     )
     LOYALTY_MANUAL_WINDOW_MAX_MINUTES: int = int(
         loyalty_config.get("manual_window_max_minutes", 30)

@@ -287,11 +287,97 @@ def find_open_window_transaction(
     return None
 
 
+def _dispatch_post_purchase_summary(
+    db: Session,
+    tx_id: str,
+    customer_id: str,
+    phone_number: str,
+    customer_name: str,
+    points_balance: int,
+    close_reason: str,
+    notified_dt: datetime,
+) -> None:
+    """Sends the WhatsApp post-purchase summary and marks `post_purchase_notified_at`."""
+    try:
+        provider = get_whatsapp_provider()
+        provider.send_post_purchase_summary(
+            phone_number=phone_number,
+            customer_name=customer_name,
+            points_balance=points_balance,
+            transaction_id=tx_id,
+        )
+        db.query(Transaction).filter(Transaction.id == tx_id).update(
+            {Transaction.post_purchase_notified_at: notified_dt},
+            synchronize_session=False,
+        )
+        db.commit()
+        logger.log_execution(
+            "transaction_window_service",
+            "post_purchase_summary_sent",
+            "ok",
+            transaction_id=tx_id,
+            customer_id=customer_id,
+            points_balance=points_balance,
+            close_reason=close_reason,
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.log_execution(
+            "transaction_window_service",
+            "post_purchase_summary_error",
+            "err",
+            transaction_id=tx_id,
+            customer_id=customer_id,
+            exc=exc,
+        )
+
+
+def _dispatch_post_purchase_summary_bg(
+    tx_id: str,
+    customer_id: str,
+    phone_number: str,
+    customer_name: str,
+    points_balance: int,
+    close_reason: str,
+    notified_dt: datetime,
+) -> None:
+    """Background worker wrapper opening a dedicated DB session via `_window_session_factory`."""
+    bg_db = _window_session_factory()
+    try:
+        _dispatch_post_purchase_summary(
+            db=bg_db,
+            tx_id=tx_id,
+            customer_id=customer_id,
+            phone_number=phone_number,
+            customer_name=customer_name,
+            points_balance=points_balance,
+            close_reason=close_reason,
+            notified_dt=notified_dt,
+        )
+    finally:
+        bg_db.close()
+
+
+def _can_use_background_session(db: Session) -> bool:
+    """
+    Returns True if `_window_session_factory` can safely reach the same database in a background thread
+    (either file-backed DB in production or an explicitly patched session factory in tests).
+    """
+    if _window_session_factory is not SessionLocal:
+        return True
+    try:
+        bind = db.get_bind()
+        return getattr(bind.url, "database", None) != ":memory:"
+    except Exception:
+        return False
+
+
 def close_transaction(
     db: Session,
     transaction_id: str,
     reason: str = "TIMEOUT",
     now: Optional[datetime] = None,
+    async_notification: bool = False,
 ) -> bool:
     """
     Idempotently closes a Transaction's redemption window:
@@ -369,37 +455,36 @@ def close_transaction(
             and customer.phone_number
             and customer.status in (CustomerStatus.ACTIVE, CustomerStatus.INACTIVE_EXPIRED)
         ):
-            try:
-                points_balance = crm_customer_repo.get_points_balance(db, customer.id)
-                customer_name = (customer.first_name or "").strip() or "Cliente"
-                provider = get_whatsapp_provider()
-                provider.send_post_purchase_summary(
-                    phone_number=customer.phone_number,
+            points_balance = crm_customer_repo.get_points_balance(db, customer.id)
+            customer_name = (customer.first_name or "").strip() or "Cliente"
+            tx_id_str = str(tx.id)
+            cust_id_str = str(customer.id)
+            phone_str = str(customer.phone_number)
+            if async_notification and _can_use_background_session(db):
+                t = threading.Thread(
+                    target=_dispatch_post_purchase_summary_bg,
+                    kwargs={
+                        "tx_id": tx_id_str,
+                        "customer_id": cust_id_str,
+                        "phone_number": phone_str,
+                        "customer_name": customer_name,
+                        "points_balance": points_balance,
+                        "close_reason": reason,
+                        "notified_dt": current_dt,
+                    },
+                    daemon=True,
+                )
+                t.start()
+            else:
+                _dispatch_post_purchase_summary(
+                    db=db,
+                    tx_id=tx_id_str,
+                    customer_id=cust_id_str,
+                    phone_number=phone_str,
                     customer_name=customer_name,
                     points_balance=points_balance,
-                    transaction_id=str(tx.id),
-                )
-                tx.post_purchase_notified_at = current_dt
-                db.add(tx)
-                db.commit()
-                logger.log_execution(
-                    "transaction_window_service",
-                    "post_purchase_summary_sent",
-                    "ok",
-                    transaction_id=str(tx.id),
-                    customer_id=str(customer.id),
-                    points_balance=points_balance,
                     close_reason=reason,
-                )
-            except Exception as exc:
-                db.rollback()
-                logger.log_execution(
-                    "transaction_window_service",
-                    "post_purchase_summary_error",
-                    "err",
-                    transaction_id=str(tx.id),
-                    customer_id=str(customer.id),
-                    exc=exc,
+                    notified_dt=current_dt,
                 )
 
     return True
@@ -410,6 +495,7 @@ def close_other_open_auto_transactions(
     keep_tx_ids: Set[str],
     target_date: date,
     now: Optional[datetime] = None,
+    async_notification: bool = False,
 ) -> int:
     """
     Immediately closes any open `AUTO_TIMER` (or unconfirmed `IDENTIFICATION_PENDING`)
@@ -435,6 +521,7 @@ def close_other_open_auto_transactions(
                 transaction_id=str(other_tx.id),
                 reason="NEW_TRANSACTION",
                 now=current_dt,
+                async_notification=async_notification,
             ):
                 closed_count += 1
     return closed_count

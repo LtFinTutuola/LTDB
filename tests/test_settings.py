@@ -167,6 +167,7 @@ class TestCassaExcelSettingsEndpoints:
             "excel_code_column": "M",
             "excel_phone_column": "O",
             "excel_status_column": "P",
+            "excel_start_row": 2,
         }
         assert "api_key" not in get_data
         assert "db_connection_string" not in get_data
@@ -188,6 +189,7 @@ class TestCassaExcelSettingsEndpoints:
             "excel_code_column": "N",
             "excel_phone_column": "R",
             "excel_status_column": "S",
+            "excel_start_row": 2,
         }
 
         # 3. Verify YAML updated ONLY Excel fields while preserving DB and Gemini secrets
@@ -243,3 +245,55 @@ class TestCassaExcelSettingsEndpoints:
             },
         )
         assert res_bad.status_code == 422
+
+    def test_excel_start_row_update_enqueues_remote_command_and_validates_bounds(
+        self, client, mock_yaml_files
+    ):
+        tmp_config, _ = mock_yaml_files
+        excel_synchronization_service.clear_agent_commands()
+
+        # Verify UI template renders the start-row input field
+        page_res = client.get("/settings")
+        assert page_res.status_code == 200
+        assert 'id="setting-excel-start-row"' in page_res.text
+
+        # Out-of-range start_row (< 1 or > 698) -> 422
+        for invalid_row in (0, -3, 699):
+            bad_res = client.put(
+                "/api/v1/settings/excel",
+                json={
+                    "excel_file_path": "/tmp/mock_sales.xlsx",
+                    "excel_code_column": "M",
+                    "excel_phone_column": "O",
+                    "excel_status_column": "P",
+                    "excel_start_row": invalid_row,
+                },
+            )
+            assert bad_res.status_code == 422
+
+        # Update excel_start_row to 5 -> persists to YAML, updates agent-config, and enqueues update_config
+        ok_res = client.put(
+            "/api/v1/settings/excel",
+            json={
+                "excel_file_path": "/tmp/mock_sales.xlsx",
+                "excel_code_column": "M",
+                "excel_phone_column": "O",
+                "excel_status_column": "P",
+                "excel_start_row": 5,
+            },
+        )
+        assert ok_res.status_code == 200
+        assert ok_res.json()["excel_start_row"] == 5
+        assert settings.EXCEL_START_ROW == 5
+
+        with open(tmp_config, "r", encoding="utf-8") as f:
+            saved_cfg = yaml.safe_load(f)
+        assert saved_cfg["excel_start_row"] == 5
+
+        cmds = excel_synchronization_service.drain_agent_commands()
+        assert cmds == [
+            {
+                "command": "update_config",
+                "data": {"start_row": 5},
+            }
+        ]

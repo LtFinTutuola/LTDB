@@ -53,6 +53,7 @@ def _apply_excel_settings_and_enqueue_commands(
     new_code_col: str,
     new_phone_col: str,
     new_status_col: str,
+    new_start_row: int,
 ) -> None:
     """
     Mutates `cfg` with updated Excel settings, syncs in-memory `settings`, and enqueues
@@ -62,16 +63,19 @@ def _apply_excel_settings_and_enqueue_commands(
     old_code_col = str(cfg.get("excel_code_column", "N") or "N").strip().upper()
     old_phone_col = str(cfg.get("excel_phone_column", "O") or "O").strip().upper()
     old_status_col = str(cfg.get("excel_status_column", "P") or "P").strip().upper()
+    old_start_row = int(cfg.get("excel_start_row", 2) or 2)
 
     cfg["excel_file_path"] = new_excel_path
     cfg["excel_code_column"] = new_code_col
     cfg["excel_phone_column"] = new_phone_col
     cfg["excel_status_column"] = new_status_col
+    cfg["excel_start_row"] = int(new_start_row)
 
     settings.EXCEL_FILE_PATH = new_excel_path.replace("{BASE_DIR}", str(BASE_DIR))
     settings.EXCEL_CODE_COLUMN = new_code_col
     settings.EXCEL_PHONE_COLUMN = new_phone_col
     settings.EXCEL_STATUS_COLUMN = new_status_col
+    settings.EXCEL_START_ROW = int(new_start_row)
 
     if new_excel_path and new_excel_path != old_excel_path:
         excel_synchronization_service.enqueue_agent_command({
@@ -86,6 +90,8 @@ def _apply_excel_settings_and_enqueue_commands(
         changed_cols["excel_phone_column"] = new_phone_col
     if new_status_col and new_status_col != old_status_col:
         changed_cols["excel_status_column"] = new_status_col
+    if int(new_start_row) != old_start_row:
+        changed_cols["start_row"] = int(new_start_row)
 
     if changed_cols:
         excel_synchronization_service.enqueue_agent_command({
@@ -110,6 +116,7 @@ def get_settings(
             excel_code_column=str(cfg.get("excel_code_column", "N") or "N"),
             excel_phone_column=str(cfg.get("excel_phone_column", "O") or "O"),
             excel_status_column=str(cfg.get("excel_status_column", "P") or "P"),
+            excel_start_row=int(cfg.get("excel_start_row", 2) or 2),
             api_key=str(gem.get("api_key", "")),
             codes_deduction_agent_model=str(gem.get("codes_deduction_agent_model", "")),
         )
@@ -157,6 +164,12 @@ def update_settings(
             else str(cfg.get("excel_status_column", "P") or "P").strip().upper()
         )
 
+        new_start_row = (
+            int(request.excel_start_row)
+            if request.excel_start_row is not None
+            else int(cfg.get("excel_start_row", 2) or 2)
+        )
+
         # Ensure the 3 Excel columns remain distinct
         seen_cols: Dict[str, str] = {}
         for label, val in [
@@ -176,6 +189,7 @@ def update_settings(
             new_code_col=new_code_col,
             new_phone_col=new_phone_col,
             new_status_col=new_status_col,
+            new_start_row=new_start_row,
         )
         _write_yaml(CONFIG_YAML_PATH, cfg)
 
@@ -193,6 +207,7 @@ def update_settings(
             excel_code_column=cfg["excel_code_column"],
             excel_phone_column=cfg["excel_phone_column"],
             excel_status_column=cfg["excel_status_column"],
+            excel_start_row=int(cfg["excel_start_row"]),
             api_key=gem["api_key"],
             codes_deduction_agent_model=gem["codes_deduction_agent_model"],
         )
@@ -225,6 +240,7 @@ def get_excel_settings(
             excel_code_column=str(cfg.get("excel_code_column", "N") or "N").strip().upper(),
             excel_phone_column=str(cfg.get("excel_phone_column", "O") or "O").strip().upper(),
             excel_status_column=str(cfg.get("excel_status_column", "P") or "P").strip().upper(),
+            excel_start_row=int(cfg.get("excel_start_row", 2) or 2),
         )
     except Exception as exc:
         logger.log_execution("settings_router", "get_excel_settings_error", "err", exc=exc)
@@ -246,12 +262,18 @@ def update_excel_settings(
     logger.log_execution("settings_router", "update_excel_settings_request", "ok")
     try:
         cfg = _read_yaml(CONFIG_YAML_PATH)
+        resolved_start_row = (
+            int(request.excel_start_row)
+            if request.excel_start_row is not None
+            else int(cfg.get("excel_start_row", 2) or 2)
+        )
         _apply_excel_settings_and_enqueue_commands(
             cfg=cfg,
             new_excel_path=request.excel_file_path,
             new_code_col=request.excel_code_column,
             new_phone_col=request.excel_phone_column,
             new_status_col=request.excel_status_column,
+            new_start_row=resolved_start_row,
         )
         _write_yaml(CONFIG_YAML_PATH, cfg)
 
@@ -261,6 +283,7 @@ def update_excel_settings(
             excel_code_column=cfg["excel_code_column"],
             excel_phone_column=cfg["excel_phone_column"],
             excel_status_column=cfg["excel_status_column"],
+            excel_start_row=int(cfg["excel_start_row"]),
         )
     except HTTPException:
         raise

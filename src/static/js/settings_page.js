@@ -84,6 +84,7 @@ const dom = {
     inputExcelCol: document.getElementById('setting-excel-col'),
     inputExcelPhoneCol: document.getElementById('setting-excel-phone-col'),
     inputExcelStatusCol: document.getElementById('setting-excel-status-col'),
+    inputExcelStartRow: document.getElementById('setting-excel-start-row'),
     btnSaveExcel: document.getElementById('btn-save-excel-settings'),
     btnResetExcel: document.getElementById('btn-reset-excel-settings'),
     btnForceSync: document.getElementById('btn-force-sync'),
@@ -293,6 +294,9 @@ function populateExcelForm(data) {
     dom.inputExcelCol.value = (data.excel_code_column || 'N').toUpperCase();
     dom.inputExcelPhoneCol.value = (data.excel_phone_column || 'O').toUpperCase();
     dom.inputExcelStatusCol.value = (data.excel_status_column || 'P').toUpperCase();
+    if (dom.inputExcelStartRow) {
+        dom.inputExcelStartRow.value = data.excel_start_row != null ? data.excel_start_row : 2;
+    }
 }
 
 function isValidExcelCol(val) {
@@ -302,16 +306,25 @@ function isValidExcelCol(val) {
 async function handleSaveExcelSettings(e) {
     e.preventDefault();
 
+    const parsedStartRow = dom.inputExcelStartRow ? parseInt(dom.inputExcelStartRow.value, 10) : 2;
+
     const payload = {
         excel_file_path: dom.inputExcelPath.value.trim(),
         excel_code_column: dom.inputExcelCol.value.trim().toUpperCase(),
         excel_phone_column: dom.inputExcelPhoneCol.value.trim().toUpperCase(),
         excel_status_column: dom.inputExcelStatusCol.value.trim().toUpperCase(),
+        excel_start_row: parsedStartRow,
     };
 
     if (!payload.excel_file_path) {
         showToast('Il campo Percorso file Excel vendite non può essere vuoto.', 'error');
         dom.inputExcelPath.focus();
+        return;
+    }
+
+    if (!Number.isInteger(parsedStartRow) || parsedStartRow < 1 || parsedStartRow > 698) {
+        showToast('Riga inizio lettura: inserisci un numero intero tra 1 e 698.', 'error');
+        if (dom.inputExcelStartRow) dom.inputExcelStartRow.focus();
         return;
     }
 

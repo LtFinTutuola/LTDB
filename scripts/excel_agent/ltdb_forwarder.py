@@ -42,6 +42,75 @@ DEFAULT_FAST_WATCHER_INTERVAL = 0.5
 DEFAULT_CONTROL_POLL_INTERVAL = 5.0
 DEFAULT_ACTIVE_CONTROL_POLL_INTERVAL = 1.0
 
+XL_COLOR_INDEX_NONE = -4142
+XL_COLOR_INDEX_AUTOMATIC = -4105
+
+TRANSIENT_CLEARED_TEXT = "🧹 Dati rimossi (chiusura transazione)"
+TRANSIENT_MIN_DISPLAY_SECONDS = 4.0
+COM_BUSY_LOG_COOLDOWN_SECONDS = 5.0
+MISSING_DEP_LOG_COOLDOWN_SECONDS = 60.0
+
+DISCOUNT_PRICE_STYLE: Dict[str, Any] = {
+    "bg_hex": "DCFCE7",
+    "bg_rgb": (220, 252, 231),
+    "fg_hex": "166534",
+    "fg_rgb": (22, 101, 52),
+    "bold": True,
+}
+
+STATUS_STYLE_PALETTE: Dict[str, Dict[str, Any]] = {
+    "onboarding": {
+        "bg_hex": "FFEDD5",
+        "bg_rgb": (255, 237, 213),
+        "fg_hex": "9A3412",
+        "fg_rgb": (154, 52, 18),
+        "hint_hex": "C2410C",
+        "hint_rgb": (194, 65, 12),
+    },
+    "pending": {
+        "bg_hex": "FEF9C3",
+        "bg_rgb": (254, 249, 195),
+        "fg_hex": "854D0E",
+        "fg_rgb": (133, 77, 14),
+        "hint_hex": "A16207",
+        "hint_rgb": (161, 98, 7),
+    },
+    "confirmed": {
+        "bg_hex": "E0F2FE",
+        "bg_rgb": (224, 242, 254),
+        "fg_hex": "075985",
+        "fg_rgb": (7, 89, 133),
+        "hint_hex": "0369A1",
+        "hint_rgb": (3, 105, 161),
+    },
+    "discounted": {
+        "bg_hex": "DCFCE7",
+        "bg_rgb": (220, 252, 231),
+        "fg_hex": "166534",
+        "fg_rgb": (22, 101, 52),
+        "hint_hex": "15803D",
+        "hint_rgb": (21, 128, 61),
+    },
+    "error": {
+        "bg_hex": "FEE2E2",
+        "bg_rgb": (254, 226, 226),
+        "fg_hex": "991B1B",
+        "fg_rgb": (153, 27, 27),
+        "hint_hex": "B91C1C",
+        "hint_rgb": (185, 28, 28),
+    },
+    "cleared": {
+        "bg_hex": "F3F4F6",
+        "bg_rgb": (243, 244, 246),
+        "fg_hex": "6B7280",
+        "fg_rgb": (107, 114, 128),
+        "hint_hex": "6B7280",
+        "hint_rgb": (107, 114, 128),
+    },
+}
+
+_last_missing_openpyxl_log_ts: float = 0.0
+
 
 def get_file_mtime(file_path: Optional[Path]) -> Optional[float]:
     """Safely returns the filesystem mtime of file_path, or None if inaccessible."""
@@ -74,6 +143,9 @@ def create_agent_state(initial_time: Optional[float] = None) -> Dict[str, Any]:
         "last_failed_mtime": None,
         "applied_state_hash": None,
         "cached_rows_by_idx": {},
+        "transient_cleared_rows": {},
+        "deferred_full_state": None,
+        "last_com_busy_log_time": 0.0,
     }
 
 
@@ -379,8 +451,11 @@ def read_excel_rows(
     Streams from `start_row` up to 698, breaking when A-I cells are all None.
     """
     if not openpyxl:
-        if logger:
-            logger.error("openpyxl is not installed.")
+        global _last_missing_openpyxl_log_ts
+        now_ts = time.time()
+        if logger and (now_ts - _last_missing_openpyxl_log_ts) >= MISSING_DEP_LOG_COOLDOWN_SECONDS:
+            logger.error("openpyxl is not installed. Run: pip install openpyxl")
+            _last_missing_openpyxl_log_ts = now_ts
         raise ImportError("openpyxl is required to read Excel files on edge.")
 
     code_col_idx = _col_letter_to_zero_idx(code_column, "N") if code_column else None
@@ -581,6 +656,283 @@ def _row_matches_sheet_cells(
     return True
 
 
+def _rgb_to_com_bgr(rgb: Any) -> int:
+    """Converts an `(R, G, B)` tuple into Microsoft Excel's little-endian OLE_COLOR (`BGR`) int."""
+    r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+    return r + (g << 8) + (b << 16)
+
+
+def _utf16_len(text: str) -> int:
+    """Returns string length in UTF-16 code units (exact indexing for Excel COM `Characters`)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _infer_status_style(s_row: Dict[str, Any], col_p_val: Optional[str]) -> Optional[str]:
+    """Determines the semantic status palette key for `Col P`."""
+    explicit = s_row.get("status_style")
+    if isinstance(explicit, str) and explicit in STATUS_STYLE_PALETTE:
+        return explicit
+    if not col_p_val:
+        return None
+    if col_p_val == TRANSIENT_CLEARED_TEXT:
+        return "cleared"
+    if col_p_val.startswith("📱"):
+        return "onboarding"
+    if col_p_val.startswith("❓"):
+        return "pending"
+    if col_p_val.startswith("🎁"):
+        return "discounted"
+    if col_p_val.startswith("✅"):
+        return "confirmed"
+    if col_p_val.startswith("❌"):
+        return "error"
+    return None
+
+
+def _should_show_transient_cleared(
+    cur_o: Any,
+    cur_p: Any,
+    col_o_val: Optional[str],
+    col_p_val: Optional[str],
+    transient_cleared_rows: Optional[Dict[int, float]],
+) -> bool:
+    """
+    Returns True when a row transitions from an active customer transaction (`cur_o` populated on
+    Excel and `cur_p` not an invalid-phone error) to GDPR-wiped (`col_o_val` and `col_p_val` empty).
+    """
+    if transient_cleared_rows is None:
+        return False
+    if col_o_val is not None or col_p_val is not None:
+        return False
+    cleaned_o = _clean_excel_cell_str(cur_o)
+    cleaned_p = _clean_excel_cell_str(cur_p)
+    if not cleaned_o:
+        return False
+    if cleaned_p and cleaned_p.startswith("❌"):
+        return False
+    return True
+
+
+def _apply_openpyxl_price_style(cell: Any, is_discounted: bool) -> bool:
+    """Applies or resets static green highlight on an `openpyxl` price cell (`Col B..I`)."""
+    try:
+        from openpyxl.styles import Font, PatternFill
+    except ImportError:
+        return False
+
+    bg_hex = DISCOUNT_PRICE_STYLE["bg_hex"].upper()
+    fg_hex = DISCOUNT_PRICE_STYLE["fg_hex"].upper()
+    cur_fill_rgb = str(getattr(getattr(cell, "fill", None), "start_color", None) and getattr(cell.fill.start_color, "rgb", "") or "").upper()
+    cur_fill_type = getattr(getattr(cell, "fill", None), "fill_type", None)
+    has_discount_fill = bool(cur_fill_type == "solid" and cur_fill_rgb.endswith(bg_hex))
+
+    if is_discounted:
+        cur_bold = bool(getattr(cell, "font", None) and cell.font.bold)
+        if not has_discount_fill or not cur_bold:
+            cell.fill = PatternFill(fill_type="solid", start_color=f"FF{bg_hex}", end_color=f"FF{bg_hex}")
+            cell.font = Font(color=f"FF{fg_hex}", bold=True)
+            return True
+        return False
+
+    if has_discount_fill:
+        cell.fill = PatternFill(fill_type=None)
+        cell.font = Font(color=None, bold=False)
+        return True
+    return False
+
+
+def _apply_openpyxl_status_cell(
+    cell: Any,
+    col_p_val: Optional[str],
+    action_hint: str,
+    style_key: Optional[str],
+) -> bool:
+    """Applies value, rich-text typography, and semantic fill/font to `Col P` via `openpyxl`."""
+    from openpyxl.styles import Font, PatternFill
+
+    modified = False
+    cur_val_str = _clean_excel_cell_str(cell.value)
+    cur_fill_type = getattr(getattr(cell, "fill", None), "fill_type", None)
+
+    if not col_p_val:
+        if cur_val_str is not None:
+            cell.value = None
+            modified = True
+        if cur_fill_type is not None:
+            cell.fill = PatternFill(fill_type=None)
+            cell.font = Font(color=None, bold=False)
+            modified = True
+        return modified
+
+    palette = STATUS_STYLE_PALETTE.get(style_key or "")
+    bg_hex = palette["bg_hex"].upper() if palette else None
+    fg_hex = palette["fg_hex"].upper() if palette else "000000"
+    hint_hex = palette["hint_hex"].upper() if palette else "6B7280"
+
+    rich_assigned = False
+    hint_clean = (action_hint or "").strip()
+    if (
+        hint_clean
+        and col_p_val.endswith(hint_clean)
+        and len(col_p_val) > len(hint_clean)
+        and style_key != "cleared"
+    ):
+        try:
+            from openpyxl.cell.rich_text import CellRichText, TextBlock
+            from openpyxl.cell.text import InlineFont
+
+            prefix = col_p_val[: len(col_p_val) - len(hint_clean)]
+            rich_obj = CellRichText(
+                TextBlock(InlineFont(b=True, sz=10, color=f"FF{fg_hex}"), prefix),
+                TextBlock(InlineFont(b=False, sz=8, color=f"FF{hint_hex}"), hint_clean),
+            )
+            if not _strings_equal(cur_val_str, col_p_val) or not isinstance(cell.value, CellRichText):
+                cell.value = rich_obj
+                modified = True
+            rich_assigned = True
+        except Exception:
+            rich_assigned = False
+
+    if not rich_assigned:
+        if not _strings_equal(cur_val_str, col_p_val):
+            cell.value = col_p_val
+            modified = True
+        desired_size = 8.5 if style_key == "cleared" else 10
+        desired_bold = style_key != "cleared"
+        cur_font_rgb = str(getattr(getattr(cell, "font", None), "color", None) and getattr(cell.font.color, "rgb", "") or "").upper()
+        if (
+            not cur_font_rgb.endswith(fg_hex)
+            or bool(getattr(cell.font, "bold", False)) != desired_bold
+        ):
+            cell.font = Font(color=f"FF{fg_hex}", bold=desired_bold, size=desired_size)
+            modified = True
+
+    if bg_hex:
+        cur_fill_rgb = str(getattr(getattr(cell, "fill", None), "start_color", None) and getattr(cell.fill.start_color, "rgb", "") or "").upper()
+        if cur_fill_type != "solid" or not cur_fill_rgb.endswith(bg_hex):
+            cell.fill = PatternFill(fill_type="solid", start_color=f"FF{bg_hex}", end_color=f"FF{bg_hex}")
+            modified = True
+    elif cur_fill_type is not None:
+        cell.fill = PatternFill(fill_type=None)
+        modified = True
+
+    return modified
+
+
+def _apply_com_price_style(cell: Any, is_discounted: bool) -> bool:
+    """Applies or resets static green highlight on a Windows COM price cell (`Col B..I`)."""
+    interior = getattr(cell, "Interior", None)
+    font = getattr(cell, "Font", None)
+    if interior is None or font is None:
+        return False
+
+    target_bg = _rgb_to_com_bgr(DISCOUNT_PRICE_STYLE["bg_rgb"])
+    target_fg = _rgb_to_com_bgr(DISCOUNT_PRICE_STYLE["fg_rgb"])
+    cur_cidx = getattr(interior, "ColorIndex", XL_COLOR_INDEX_NONE)
+    cur_bg = int(getattr(interior, "Color", 0) or 0) if cur_cidx != XL_COLOR_INDEX_NONE else None
+    cur_fg = int(getattr(font, "Color", 0) or 0)
+    cur_bold = bool(getattr(font, "Bold", False))
+
+    if is_discounted:
+        if cur_bg != target_bg or not cur_bold or cur_fg != target_fg:
+            interior.Color = target_bg
+            font.Color = target_fg
+            font.Bold = True
+            return True
+        return False
+
+    if (cur_cidx != XL_COLOR_INDEX_NONE and cur_bg == target_bg) or (
+        cur_bold and cur_fg == target_fg
+    ):
+        interior.ColorIndex = XL_COLOR_INDEX_NONE
+        font.ColorIndex = XL_COLOR_INDEX_AUTOMATIC
+        font.Bold = False
+        return True
+    return False
+
+
+def _apply_com_status_cell(
+    cell: Any,
+    col_p_val: Optional[str],
+    action_hint: str,
+    style_key: Optional[str],
+) -> bool:
+    """Applies value, BGR color fill, and UTF-16 `Characters` rich-text sizing on Windows COM."""
+    modified = False
+    cur_val_str = _clean_excel_cell_str(cell.Value)
+    interior = getattr(cell, "Interior", None)
+    font = getattr(cell, "Font", None)
+
+    if not col_p_val:
+        if cur_val_str is not None:
+            cell.Value = None
+            modified = True
+        if interior is not None and getattr(interior, "ColorIndex", XL_COLOR_INDEX_NONE) != XL_COLOR_INDEX_NONE:
+            interior.ColorIndex = XL_COLOR_INDEX_NONE
+            modified = True
+        if font is not None and (
+            getattr(font, "ColorIndex", XL_COLOR_INDEX_AUTOMATIC) != XL_COLOR_INDEX_AUTOMATIC
+            or bool(getattr(font, "Bold", False))
+        ):
+            font.ColorIndex = XL_COLOR_INDEX_AUTOMATIC
+            font.Bold = False
+            font.Size = 10
+            modified = True
+        return modified
+
+    value_changed = not _strings_equal(cur_val_str, col_p_val)
+    if value_changed:
+        cell.Value = col_p_val
+        modified = True
+
+    palette = STATUS_STYLE_PALETTE.get(style_key or "")
+    if interior is not None:
+        if palette:
+            target_bg = _rgb_to_com_bgr(palette["bg_rgb"])
+            cur_cidx = getattr(interior, "ColorIndex", XL_COLOR_INDEX_NONE)
+            cur_bg = int(getattr(interior, "Color", 0) or 0) if cur_cidx != XL_COLOR_INDEX_NONE else None
+            if cur_bg != target_bg:
+                interior.Color = target_bg
+                modified = True
+        elif getattr(interior, "ColorIndex", XL_COLOR_INDEX_NONE) != XL_COLOR_INDEX_NONE:
+            interior.ColorIndex = XL_COLOR_INDEX_NONE
+            modified = True
+
+    if font is not None and palette:
+        target_fg = _rgb_to_com_bgr(palette["fg_rgb"])
+        base_size = 8.5 if style_key == "cleared" else 10
+        base_bold = style_key != "cleared"
+        if value_changed or int(getattr(font, "Color", -1) or -1) != target_fg:
+            font.Color = target_fg
+            font.Bold = base_bold
+            font.Size = base_size
+            modified = True
+
+            hint_clean = (action_hint or "").strip()
+            chars_getter = getattr(cell, "Characters", None)
+            if (
+                callable(chars_getter)
+                and hint_clean
+                and col_p_val.endswith(hint_clean)
+                and len(col_p_val) > len(hint_clean)
+                and style_key != "cleared"
+            ):
+                prefix = col_p_val[: len(col_p_val) - len(hint_clean)]
+                start_1b = _utf16_len(prefix) + 1
+                len_16 = _utf16_len(hint_clean)
+                try:
+                    sub_chars = chars_getter(start_1b, len_16)
+                    sub_font = getattr(sub_chars, "Font", None)
+                    if sub_font is not None:
+                        sub_font.Size = 8
+                        sub_font.Bold = False
+                        sub_font.Color = _rgb_to_com_bgr(palette["hint_rgb"])
+                except Exception:
+                    pass
+
+    return modified
+
+
 def _apply_full_state_via_openpyxl(
     excel_path: Path,
     full_state: Dict[str, Any],
@@ -589,6 +941,7 @@ def _apply_full_state_via_openpyxl(
     phone_column: str = "O",
     status_column: str = "P",
     logger: Optional[logging.Logger] = None,
+    transient_cleared_rows: Optional[Dict[int, float]] = None,
 ) -> bool:
     """
     Writes LTDB's declarative `full_state` strictly to managed columns (`Col A`, `Col B..I`,
@@ -608,7 +961,10 @@ def _apply_full_state_via_openpyxl(
     status_col_1b = _col_letter_to_zero_idx(status_column, "P") + 1
 
     try:
-        wb = openpyxl.load_workbook(str(excel_path))
+        try:
+            wb = openpyxl.load_workbook(str(excel_path), rich_text=True)
+        except TypeError:
+            wb = openpyxl.load_workbook(str(excel_path))
     except Exception as exc:
         if logger:
             logger.error(f"Failed to open {excel_path} for full_state via openpyxl: {exc}")
@@ -634,6 +990,7 @@ def _apply_full_state_via_openpyxl(
                     return False
 
         modified = False
+        now_ts = time.time()
         for s_row in rows:
             r_idx = int(s_row["excel_row_index"])
             start_val = (
@@ -648,9 +1005,11 @@ def _apply_full_state_via_openpyxl(
             )
             cat_col = s_row.get("excel_file_column")
             is_exch = bool(s_row.get("is_exchange"))
+            is_disc = bool(s_row.get("is_discounted", False)) and not is_exch
             raw_code = (s_row.get("raw_article_code") or "").strip() or None
             col_o_val = (s_row.get("col_o_phone") or "").strip() or None
             col_p_val = (s_row.get("col_p_status") or "").strip() or None
+            action_hint = str(s_row.get("col_p_action_hint") or "")
 
             # Col A (1): starting_price
             cur_a = sheet.cell(row=r_idx, column=1).value
@@ -658,19 +1017,24 @@ def _apply_full_state_via_openpyxl(
                 sheet.cell(row=r_idx, column=1).value = start_val
                 modified = True
 
-            # Col B..I (2..9): selling_price in target category column, None in other B..I cells
+            # Col B..I (2..9): selling_price in target category column (+ green highlight while open & discounted)
             if cat_col is not None:
                 target_col_1b = int(cat_col) + 2
                 for col_1b in range(2, 10):
+                    p_cell = sheet.cell(row=r_idx, column=col_1b)
                     desired = sell_val if col_1b == target_col_1b else None
-                    cur_v = sheet.cell(row=r_idx, column=col_1b).value
-                    if not _numbers_equal(cur_v, desired):
-                        sheet.cell(row=r_idx, column=col_1b).value = desired
+                    if not _numbers_equal(p_cell.value, desired):
+                        p_cell.value = desired
+                        modified = True
+                    if _apply_openpyxl_price_style(p_cell, is_disc and col_1b == target_col_1b):
                         modified = True
             elif sell_val is None:
                 for col_1b in range(2, 10):
-                    if sheet.cell(row=r_idx, column=col_1b).value is not None:
-                        sheet.cell(row=r_idx, column=col_1b).value = None
+                    p_cell = sheet.cell(row=r_idx, column=col_1b)
+                    if p_cell.value is not None:
+                        p_cell.value = None
+                        modified = True
+                    if _apply_openpyxl_price_style(p_cell, False):
                         modified = True
 
             # Col L (12): exchange marker ('X' when positive-price return or already marked; None when not exchange)
@@ -694,16 +1058,44 @@ def _apply_full_state_via_openpyxl(
                     sheet.cell(row=r_idx, column=code_col_1b).value = raw_code
                     modified = True
 
-            # Configured phone_column (default Col O — None wipes GDPR PII)
-            cur_o = sheet.cell(row=r_idx, column=phone_col_1b).value
+            # Configured phone_column (default Col O — None wipes GDPR PII immediately)
+            o_cell = sheet.cell(row=r_idx, column=phone_col_1b)
+            p_cell_status = sheet.cell(row=r_idx, column=status_col_1b)
+            cur_o = o_cell.value
+            cur_p = p_cell_status.value
+
+            show_transient = _should_show_transient_cleared(
+                cur_o, cur_p, col_o_val, col_p_val, transient_cleared_rows
+            )
+
             if not _strings_equal(cur_o, col_o_val):
-                sheet.cell(row=r_idx, column=phone_col_1b).value = col_o_val
+                o_cell.value = col_o_val
                 modified = True
 
-            # Configured status_column (default Col P — None wipes GDPR PII)
-            cur_p = sheet.cell(row=r_idx, column=status_col_1b).value
-            if not _strings_equal(cur_p, col_p_val):
-                sheet.cell(row=r_idx, column=status_col_1b).value = col_p_val
+            # Configured status_column (default Col P — color-coded, rich-text, or transient GDPR notice)
+            if show_transient and transient_cleared_rows is not None:
+                transient_cleared_rows[r_idx] = now_ts
+                effective_p_val: Optional[str] = TRANSIENT_CLEARED_TEXT
+                effective_hint = ""
+                effective_style: Optional[str] = "cleared"
+            elif (
+                col_p_val is None
+                and transient_cleared_rows is not None
+                and r_idx in transient_cleared_rows
+            ):
+                effective_p_val = TRANSIENT_CLEARED_TEXT
+                effective_hint = ""
+                effective_style = "cleared"
+            else:
+                if transient_cleared_rows is not None and col_p_val is not None:
+                    transient_cleared_rows.pop(r_idx, None)
+                effective_p_val = col_p_val
+                effective_hint = action_hint
+                effective_style = _infer_status_style(s_row, col_p_val)
+
+            if _apply_openpyxl_status_cell(
+                p_cell_status, effective_p_val, effective_hint, effective_style
+            ):
                 modified = True
 
         if modified:
@@ -728,15 +1120,14 @@ def _apply_full_state_via_windows_com(
     phone_column: str = "O",
     status_column: str = "P",
     logger: Optional[logging.Logger] = None,
-    max_retries: int = 10,
+    max_retries: int = 2,
+    transient_cleared_rows: Optional[Dict[int, float]] = None,
+    agent_state: Optional[Dict[str, Any]] = None,
 ) -> Optional[bool]:
     """
     Writes LTDB's declarative `full_state` live into an open Excel workbook via `pywin32` COM,
     touching ONLY managed columns and ONLY valued rows in `full_state["rows"]`.
-    Returns:
-    - `True` if applied via COM,
-    - `False` if aborted due to concurrent cashier write-guard or Edit Mode timeout,
-    - `None` if `win32com` is unavailable or workbook is not open in Excel (caller may fallback to openpyxl).
+    Uses fast non-blocking retries (`max_retries=2`) so Excel Edit Mode never freezes the watcher loop.
     """
     rows = full_state.get("rows") or []
     if not rows:
@@ -756,6 +1147,7 @@ def _apply_full_state_via_windows_com(
         str(excel_path.resolve()).lower() if excel_path.exists() else str(excel_path).lower()
     )
 
+    last_exc: Optional[Exception] = None
     for attempt in range(1, max_retries + 1):
         try:
             excel_app = win32com.client.GetActiveObject("Excel.Application")
@@ -787,6 +1179,7 @@ def _apply_full_state_via_windows_com(
                         return False
 
             modified = False
+            now_ts = time.time()
             for s_row in rows:
                 r_idx = int(s_row["excel_row_index"])
                 start_val = (
@@ -801,9 +1194,11 @@ def _apply_full_state_via_windows_com(
                 )
                 cat_col = s_row.get("excel_file_column")
                 is_exch = bool(s_row.get("is_exchange"))
+                is_disc = bool(s_row.get("is_discounted", False)) and not is_exch
                 raw_code = (s_row.get("raw_article_code") or "").strip() or None
                 col_o_val = (s_row.get("col_o_phone") or "").strip() or None
                 col_p_val = (s_row.get("col_p_status") or "").strip() or None
+                action_hint = str(s_row.get("col_p_action_hint") or "")
 
                 if not _numbers_equal(sheet.Cells(r_idx, 1).Value, start_val):
                     sheet.Cells(r_idx, 1).Value = start_val
@@ -812,14 +1207,20 @@ def _apply_full_state_via_windows_com(
                 if cat_col is not None:
                     target_col_1b = int(cat_col) + 2
                     for col_1b in range(2, 10):
+                        p_cell = sheet.Cells(r_idx, col_1b)
                         desired = sell_val if col_1b == target_col_1b else None
-                        if not _numbers_equal(sheet.Cells(r_idx, col_1b).Value, desired):
-                            sheet.Cells(r_idx, col_1b).Value = desired
+                        if not _numbers_equal(p_cell.Value, desired):
+                            p_cell.Value = desired
+                            modified = True
+                        if _apply_com_price_style(p_cell, is_disc and col_1b == target_col_1b):
                             modified = True
                 elif sell_val is None:
                     for col_1b in range(2, 10):
-                        if sheet.Cells(r_idx, col_1b).Value is not None:
-                            sheet.Cells(r_idx, col_1b).Value = None
+                        p_cell = sheet.Cells(r_idx, col_1b)
+                        if p_cell.Value is not None:
+                            p_cell.Value = None
+                            modified = True
+                        if _apply_com_price_style(p_cell, False):
                             modified = True
 
                 cur_l = _clean_excel_cell_str(sheet.Cells(r_idx, 12).Value)
@@ -840,25 +1241,154 @@ def _apply_full_state_via_windows_com(
                         sheet.Cells(r_idx, code_col_1b).Value = raw_code
                         modified = True
 
-                if not _strings_equal(sheet.Cells(r_idx, phone_col_1b).Value, col_o_val):
-                    sheet.Cells(r_idx, phone_col_1b).Value = col_o_val
+                o_cell = sheet.Cells(r_idx, phone_col_1b)
+                p_cell_status = sheet.Cells(r_idx, status_col_1b)
+                cur_o = o_cell.Value
+                cur_p = p_cell_status.Value
+
+                show_transient = _should_show_transient_cleared(
+                    cur_o, cur_p, col_o_val, col_p_val, transient_cleared_rows
+                )
+
+                if not _strings_equal(cur_o, col_o_val):
+                    o_cell.Value = col_o_val
                     modified = True
 
-                if not _strings_equal(sheet.Cells(r_idx, status_col_1b).Value, col_p_val):
-                    sheet.Cells(r_idx, status_col_1b).Value = col_p_val
+                if show_transient and transient_cleared_rows is not None:
+                    transient_cleared_rows[r_idx] = now_ts
+                    effective_p_val: Optional[str] = TRANSIENT_CLEARED_TEXT
+                    effective_hint = ""
+                    effective_style: Optional[str] = "cleared"
+                elif (
+                    col_p_val is None
+                    and transient_cleared_rows is not None
+                    and r_idx in transient_cleared_rows
+                ):
+                    effective_p_val = TRANSIENT_CLEARED_TEXT
+                    effective_hint = ""
+                    effective_style = "cleared"
+                else:
+                    if transient_cleared_rows is not None and col_p_val is not None:
+                        transient_cleared_rows.pop(r_idx, None)
+                    effective_p_val = col_p_val
+                    effective_hint = action_hint
+                    effective_style = _infer_status_style(s_row, col_p_val)
+
+                if _apply_com_status_cell(
+                    p_cell_status, effective_p_val, effective_hint, effective_style
+                ):
                     modified = True
 
             if modified:
                 target_wb.Save()
             return True
         except Exception as exc:
-            if logger:
-                logger.warning(
-                    f"COM full_state write attempt {attempt}/{max_retries} deferred (Excel Edit Mode / busy): {exc}"
-                )
-            time.sleep(min(0.5 * attempt, 2.0))
+            last_exc = exc
+            if attempt < max_retries:
+                time.sleep(0.25)
+
+    if logger and last_exc is not None:
+        now_log = time.time()
+        last_log = float(agent_state.get("last_com_busy_log_time", 0.0)) if agent_state else 0.0
+        if (now_log - last_log) >= COM_BUSY_LOG_COOLDOWN_SECONDS:
+            logger.warning(
+                f"COM full_state write deferred (Excel Edit Mode / busy, will retry on next tick): {last_exc}"
+            )
+            if agent_state is not None:
+                agent_state["last_com_busy_log_time"] = now_log
 
     return False
+
+
+def cleanup_expired_transient_status_cells(
+    excel_path: Path,
+    transient_cleared_rows: Dict[int, float],
+    target_os: str = "mac",
+    status_column: str = "P",
+    min_display_seconds: float = TRANSIENT_MIN_DISPLAY_SECONDS,
+    now: Optional[float] = None,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """
+    Autonomously clears expired `TRANSIENT_CLEARED_TEXT` cells in `status_column` (`Col P`)
+    on the next polling cycle without making any call to LTDB.
+    Returns True if Excel was modified and saved.
+    """
+    if not transient_cleared_rows or not excel_path.exists():
+        return False
+
+    now_ts = float(now) if now is not None else time.time()
+    due_rows = [
+        int(r_idx)
+        for r_idx, cleared_ts in list(transient_cleared_rows.items())
+        if (now_ts - float(cleared_ts)) >= min_display_seconds
+    ]
+    if not due_rows:
+        return False
+
+    status_col_1b = _col_letter_to_zero_idx(status_column, "P") + 1
+    norm_os = (target_os or "mac").strip().lower()
+
+    if norm_os in ("windows", "win", "win32"):
+        try:
+            import win32com.client  # type: ignore
+
+            target_name = excel_path.name.lower()
+            target_resolved = str(excel_path.resolve()).lower()
+            excel_app = win32com.client.GetActiveObject("Excel.Application")
+            target_wb = None
+            for wb in excel_app.Workbooks:
+                wb_full = str(getattr(wb, "FullName", "")).lower()
+                wb_name = str(getattr(wb, "Name", "")).lower()
+                if wb_full == target_resolved or wb_name == target_name:
+                    target_wb = wb
+                    break
+
+            if target_wb is not None:
+                sheet = target_wb.ActiveSheet
+                modified = False
+                for r_idx in due_rows:
+                    p_cell = sheet.Cells(r_idx, status_col_1b)
+                    cur_p = _clean_excel_cell_str(p_cell.Value)
+                    if cur_p == TRANSIENT_CLEARED_TEXT:
+                        if _apply_com_status_cell(p_cell, None, "", None):
+                            modified = True
+                    transient_cleared_rows.pop(r_idx, None)
+                if modified:
+                    target_wb.Save()
+                return modified
+        except ImportError:
+            pass
+        except Exception as exc:
+            if logger:
+                logger.debug(f"Deferred transient Col P cleanup (Excel busy): {exc}")
+            return False
+
+    if not openpyxl:
+        return False
+
+    try:
+        try:
+            wb = openpyxl.load_workbook(str(excel_path), rich_text=True)
+        except TypeError:
+            wb = openpyxl.load_workbook(str(excel_path))
+        sheet = wb.active
+        modified = False
+        for r_idx in due_rows:
+            p_cell = sheet.cell(row=r_idx, column=status_col_1b)
+            cur_p = _clean_excel_cell_str(p_cell.value)
+            if cur_p == TRANSIENT_CLEARED_TEXT:
+                if _apply_openpyxl_status_cell(p_cell, None, "", None):
+                    modified = True
+            transient_cleared_rows.pop(r_idx, None)
+        if modified:
+            wb.save(str(excel_path))
+        wb.close()
+        return modified
+    except Exception as exc:
+        if logger:
+            logger.error(f"Failed autonomous transient Col P cleanup on {excel_path}: {exc}")
+        return False
 
 
 def apply_full_state_to_excel(
@@ -870,6 +1400,8 @@ def apply_full_state_to_excel(
     code_column: str = "N",
     phone_column: str = "O",
     status_column: str = "P",
+    transient_cleared_rows: Optional[Dict[int, float]] = None,
+    agent_state: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
     Applies LTDB's declarative `full_state` strictly to managed columns and valued rows.
@@ -889,6 +1421,8 @@ def apply_full_state_to_excel(
             phone_column=phone_column,
             status_column=status_column,
             logger=logger,
+            transient_cleared_rows=transient_cleared_rows,
+            agent_state=agent_state,
         )
         if com_result is not None:
             return com_result
@@ -901,6 +1435,7 @@ def apply_full_state_to_excel(
         phone_column=phone_column,
         status_column=status_column,
         logger=logger,
+        transient_cleared_rows=transient_cleared_rows,
     )
 
 
@@ -1093,6 +1628,11 @@ def _apply_full_state_and_sync_cache(
     )
 
     known_indices = set(current_rows_by_idx.keys())
+    transient_map = (
+        agent_state.setdefault("transient_cleared_rows", {})
+        if agent_state is not None
+        else None
+    )
     applied_ok = apply_full_state_to_excel(
         excel_path=excel_path,
         full_state=full_state,
@@ -1102,11 +1642,15 @@ def _apply_full_state_and_sync_cache(
         code_column=code_col,
         phone_column=phone_col,
         status_column=status_col,
+        transient_cleared_rows=transient_map,
+        agent_state=agent_state,
     )
     if not applied_ok:
         save_daily_state(state_dir, target_date, saved_hashes, pending_rows=pending_rows)
-        if agent_state is not None and concurrent_disk_save:
-            agent_state["dirty_rescan"] = True
+        if agent_state is not None:
+            agent_state["deferred_full_state"] = full_state
+            if concurrent_disk_save:
+                agent_state["dirty_rescan"] = True
         return False
 
     reconcile_hashes_from_full_state(
@@ -1125,6 +1669,7 @@ def _apply_full_state_and_sync_cache(
     )
 
     if agent_state is not None:
+        agent_state["deferred_full_state"] = None
         agent_state["applied_state_hash"] = new_state_hash
         agent_state["cached_rows_by_idx"] = {
             k: dict(v) for k, v in current_rows_by_idx.items()
@@ -1566,7 +2111,70 @@ def run_cycle(
                 pre_read_mtime=pre_hb_mtime,
             )
 
+        if (
+            agent_state is not None
+            and excel_path is not None
+            and agent_state.get("transient_cleared_rows")
+        ):
+            if cleanup_expired_transient_status_cells(
+                excel_path=excel_path,
+                transient_cleared_rows=agent_state["transient_cleared_rows"],
+                target_os=target_os,
+                status_column=status_col,
+                now=time.time(),
+                logger=logger,
+            ):
+                post_clean_mtime = get_file_mtime(excel_path)
+                if post_clean_mtime is not None:
+                    agent_state["last_seen_mtime"] = post_clean_mtime
+
         return last_push_time
+
+    # Retry any deferred full_state from an earlier COM Edit Mode collision on fast tick
+    if (
+        not pushed_in_timer1
+        and agent_state is not None
+        and excel_path is not None
+        and not mtime_changed
+        and agent_state.get("deferred_full_state")
+    ):
+        saved_hashes = load_daily_state(state_dir, today)
+        pending_rows = load_pending_rows(state_dir, today)
+        _apply_full_state_and_sync_cache(
+            excel_path=excel_path,
+            full_state=agent_state["deferred_full_state"],
+            current_rows_by_idx=current_rows_by_idx,
+            saved_hashes=saved_hashes,
+            pending_rows=pending_rows,
+            state_dir=state_dir,
+            target_date=today,
+            target_os=target_os,
+            start_row=start_row,
+            code_col=code_col,
+            phone_col=phone_col,
+            status_col=status_col,
+            logger=logger,
+            agent_state=agent_state,
+            pre_read_mtime=current_mtime,
+        )
+
+    # Autonomous transient Col P cleanup even between / without LTDB polls once display window expires
+    if (
+        agent_state is not None
+        and excel_path is not None
+        and agent_state.get("transient_cleared_rows")
+    ):
+        if cleanup_expired_transient_status_cells(
+            excel_path=excel_path,
+            transient_cleared_rows=agent_state["transient_cleared_rows"],
+            target_os=target_os,
+            status_column=status_col,
+            now=time.time(),
+            logger=logger,
+        ):
+            post_clean_mtime = get_file_mtime(excel_path)
+            if post_clean_mtime is not None:
+                agent_state["last_seen_mtime"] = post_clean_mtime
 
     return last_push_time
 
@@ -1575,6 +2183,12 @@ def main():
     base_dir = Path(__file__).resolve().parent
     logger = setup_logging(base_dir)
     logger.info("Starting LTDB Edge Forwarder daemon (x86 Python 3.12)...")
+    if not openpyxl:
+        logger.critical(
+            "Required dependency 'openpyxl' is NOT installed! "
+            "Activate your virtual environment and run: pip install openpyxl pywin32"
+        )
+        sys.exit(1)
 
     local_config = load_local_config(base_dir)
     runtime_config = fetch_remote_config(base_dir, local_config, logger)

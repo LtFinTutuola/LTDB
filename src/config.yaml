@@ -8,7 +8,7 @@ excel_active_polling_interval: 1.0
 excel_code_column: N
 excel_phone_column: O
 excel_status_column: P
-excel_start_row: 10
+excel_start_row: 2
 excel_retention_days: 30
 logging:
   logs_dir: data/logs
@@ -26,8 +26,8 @@ loyalty:
   birthday_multiplier: 2
   birthday_window_days: 3
   max_discount_buttons: 3
-  redemption_window_seconds: 120
-  pending_confirmation_timeout_seconds: 120
+  redemption_window_seconds: 90
+  pending_confirmation_timeout_seconds: 90
   manual_window_max_minutes: 30
   redemption_tiers:
   - code: TIER_500_5PCTS

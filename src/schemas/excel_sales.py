@@ -138,6 +138,9 @@ class FullStateRow(BaseModel):
     raw_article_code: Optional[str] = None
     col_o_phone: str = ""
     col_p_status: str = ""
+    col_p_action_hint: str = ""
+    status_style: Optional[str] = None
+    is_discounted: bool = False
     identification_pending: bool = False
     close_on_save: bool = False
 

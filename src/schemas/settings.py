@@ -27,6 +27,7 @@ class SettingsResponse(BaseModel):
     excel_code_column: str
     excel_phone_column: str = "O"
     excel_status_column: str = "P"
+    excel_start_row: int = 2
     api_key: str
     codes_deduction_agent_model: str
 
@@ -37,6 +38,7 @@ class SettingsUpdateRequest(BaseModel):
     excel_code_column: Optional[str] = Field(None, min_length=1, description="Barcode column letter in Excel")
     excel_phone_column: Optional[str] = Field(None, min_length=1, description="Customer phone column letter in Excel")
     excel_status_column: Optional[str] = Field(None, min_length=1, description="Customer info/status column letter in Excel")
+    excel_start_row: Optional[int] = Field(None, ge=1, le=698, description="First Excel data row index (1-based)")
     api_key: str = Field(..., min_length=1, description="Gemini API Key / Password")
     codes_deduction_agent_model: str = Field(..., min_length=1, description="Gemini model name")
 
@@ -46,6 +48,7 @@ class ExcelSettingsResponse(BaseModel):
     excel_code_column: str
     excel_phone_column: str
     excel_status_column: str
+    excel_start_row: int = 2
 
 
 class ExcelSettingsUpdateRequest(BaseModel):
@@ -53,6 +56,7 @@ class ExcelSettingsUpdateRequest(BaseModel):
     excel_code_column: str = Field(..., min_length=1, description="Article/barcode column letter in Excel")
     excel_phone_column: str = Field(..., min_length=1, description="Customer phone column letter in Excel")
     excel_status_column: str = Field(..., min_length=1, description="Customer info/status column letter in Excel")
+    excel_start_row: Optional[int] = Field(None, ge=1, le=698, description="First Excel data row index (1-based)")
 
     @model_validator(mode="after")
     def validate_columns(self) -> "ExcelSettingsUpdateRequest":
@@ -124,8 +128,8 @@ class LoyaltySettingsResponse(BaseModel):
     birthday_multiplier: int = 2
     birthday_window_days: int = 3
     max_discount_buttons: int = 3
-    redemption_window_seconds: int = 120
-    pending_confirmation_timeout_seconds: int = 120
+    redemption_window_seconds: int = 90
+    pending_confirmation_timeout_seconds: int = 90
     manual_window_max_minutes: int = 30
     redemption_tiers: List[LoyaltyRedemptionTierSchema] = Field(default_factory=list)
 

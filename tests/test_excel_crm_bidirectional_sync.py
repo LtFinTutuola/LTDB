@@ -15,6 +15,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import sys
 import time
 from unittest.mock import patch
 
@@ -34,6 +35,8 @@ from src.core.config import settings
 from src.main import app
 from src.models.crm import (
     Customer,
+    CustomerDiscount,
+    CustomerDiscountStatus,
     CustomerIdentificationStatus,
     CustomerStatus,
     LoyaltyLedgerReason,
@@ -131,7 +134,7 @@ class TestEffectivePointsAndOpenWindowSubStates:
 
         # Sub-state 1 (pre-discount): full 620 pt shown
         fs_sub1 = res_open.json()["full_state"]["rows"][0]
-        assert fs_sub1["col_p_status"] == "✅ G. Verdi - 620 pt - Ctrl+S per chiudere"
+        assert fs_sub1["col_p_status"] == "✅ G. Verdi - 620 pt - Salva per chiudere"
         assert fs_sub1["close_on_save"] is True
 
         # Redeem TIER_500_5PCT (500 pt, 5% max 25 EUR -> -€ 25.00, remaining balance = 620 - 500 = 120 pt)
@@ -151,14 +154,14 @@ class TestEffectivePointsAndOpenWindowSubStates:
 
         hb_sub2 = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-30", "rows": []})
         fs_sub2 = hb_sub2.json()["full_state"]["rows"][0]
-        assert fs_sub2["col_p_status"] == "🎁 G. Verdi - 5% sconto (-€ 25.00) - 120 pt - Ctrl+S per chiudere"
+        assert fs_sub2["col_p_status"] == "🎁 G. Verdi - 5% sconto (-€ 25.00) - 120 pt - Salva per chiudere"
         assert Decimal(str(fs_sub2["selling_price"])) == Decimal("975.00")
 
         # If negative return makes cart <= 0, discount releases and balance in Col P reverts to 620 pt!
         row_ret = [{"excel_row_index": 3, "excel_file_column": 0, "starting_price": -1100.0, "selling_price": -1100.0, "phone_number": "3401000001"}]
         res_rel = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-30", "rows": row_ret})
         rel_rows = {r["excel_row_index"]: r for r in res_rel.json()["full_state"]["rows"]}
-        assert rel_rows[2]["col_p_status"] == "✅ G. Verdi - 620 pt - Ctrl+S per chiudere"
+        assert rel_rows[2]["col_p_status"] == "✅ G. Verdi - 620 pt - Salva per chiudere"
 
         # 2. Test FIXED tier formatting on Mario (`TIER_750_5EUR`: 750 pt -> -€ 5.00, remaining = 800 - 750 = 50 pt)
         row_fix = [{"excel_row_index": 5, "excel_file_column": 0, "starting_price": 80.0, "selling_price": 80.0, "phone_number": "3401000002"}]
@@ -172,7 +175,7 @@ class TestEffectivePointsAndOpenWindowSubStates:
 
         hb_fix = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-30", "rows": []})
         fix_map = {r["excel_row_index"]: r for r in hb_fix.json()["full_state"]["rows"]}
-        assert fix_map[5]["col_p_status"] == "🎁 M. Rossi - Sconto -€ 5.00 - 50 pt - Ctrl+S per chiudere"
+        assert fix_map[5]["col_p_status"] == "🎁 M. Rossi - Sconto -€ 5.00 - 50 pt - Salva per chiudere"
         assert Decimal(str(fix_map[5]["selling_price"])) == Decimal("75.00")
 
 
@@ -285,7 +288,7 @@ class TestManualExcelClosureAndActiveFlag:
 
         hb = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-11-30", "rows": []})
         hb_row = hb.json()["full_state"]["rows"][0]
-        assert hb_row["col_p_status"] == "✅ L. Neri - 0 pt - Ctrl+S per chiudere"
+        assert hb_row["col_p_status"] == "✅ L. Neri - 0 pt - Salva per chiudere"
         assert hb_row["close_on_save"] is True
 
         # Cashier presses Ctrl+S to close manually!
@@ -386,10 +389,11 @@ class TestForwarderDualSpeedInFlightAndOfflineResilience:
             assert len(calls[-1]["rows"]) == 1
 
             wb_conf = openpyxl.load_workbook(str(excel_file))
-            assert wb_conf.active.cell(row=2, column=16).value == "✅ M. Polo - 90 pt - Ctrl+S per chiudere"
+            assert wb_conf.active.cell(row=2, column=16).value == "✅ M. Polo - 90 pt - Salva per chiudere"
             wb_conf.close()
 
-            # 3rd Ctrl+S (touch mtime without editing cells) -> MANUAL_EXCEL close + GDPR wipe + switch to IDLE (5.0s)!
+            # 3rd Ctrl+S (touch mtime without editing cells) -> MANUAL_EXCEL close + immediate Col O wipe
+            # + transient GDPR notice in Col P + switch to IDLE (5.0s)!
             m3 = (get_file_mtime(excel_file) or time.time()) + 2.0
             os.utime(str(excel_file), (m3, m3))
             run_cycle(tmp_path, runtime_cfg, local_cfg, logger, agent_state=agent_state)
@@ -398,13 +402,24 @@ class TestForwarderDualSpeedInFlightAndOfflineResilience:
 
             wb_closed = openpyxl.load_workbook(str(excel_file))
             assert wb_closed.active.cell(row=2, column=15).value is None
-            assert wb_closed.active.cell(row=2, column=16).value is None
+            assert wb_closed.active.cell(row=2, column=16).value == "🧹 Dati rimossi (chiusura transazione)"
             wb_closed.close()
 
-            # Simulate 1.5s elapsed in IDLE mode -> Timer 2 must NOT poll yet (< 5.0s)!
+            # Simulate 1.5s elapsed in IDLE mode -> Timer 2 must NOT poll yet (< 5.0s) and transient banner stays visible!
             agent_state["last_control_poll_time"] = time.time() - 1.5
             run_cycle(tmp_path, runtime_cfg, local_cfg, logger, agent_state=agent_state)
             assert len(calls) == 4
+            wb_still_transient = openpyxl.load_workbook(str(excel_file))
+            assert wb_still_transient.active.cell(row=2, column=16).value == "🧹 Dati rimossi (chiusura transazione)"
+            wb_still_transient.close()
+
+            # Once >= 4s elapsed, forwarder autonomously clears Col P to None without extra pushes!
+            agent_state["transient_cleared_rows"][2] = time.time() - 4.5
+            run_cycle(tmp_path, runtime_cfg, local_cfg, logger, agent_state=agent_state)
+            assert len(calls) == 4
+            wb_fully_wiped = openpyxl.load_workbook(str(excel_file))
+            assert wb_fully_wiped.active.cell(row=2, column=16).value is None
+            wb_fully_wiped.close()
 
             # 4th Ctrl+S (touch mtime on already closed & wiped sheet) -> 0 pushes!
             m4 = (get_file_mtime(excel_file) or time.time()) + 2.0
@@ -602,3 +617,649 @@ class TestForwarderDualSpeedInFlightAndOfflineResilience:
             assert recovered_batches == [[2, 3]]
             saved = load_daily_state(tmp_path / "state", date.today())
             assert set(saved.keys()) == {"2", "3"}
+
+
+class TestIteration2VisualFormattingAndRichText:
+    """Verifies TM-04 static green price highlight, semantic Col P colors, 'Salva' wording, and rich-text."""
+
+    def test_openpyxl_price_highlight_col_p_colors_and_rich_text_lifecycle(
+        self, db_session: Session, tmp_path
+    ):
+        from openpyxl.cell.rich_text import CellRichText
+        from openpyxl.styles import PatternFill
+        from scripts.excel_agent.ltdb_forwarder import apply_full_state_to_excel
+
+        excel_file = tmp_path / "visual_styles.xlsx"
+        wb = openpyxl.Workbook()
+        sh = wb.active
+        # Pre-existing unrelated custom fill on row 10 must NEVER be wiped
+        sh.cell(row=10, column=2, value=50.0)
+        sh.cell(row=10, column=2).fill = PatternFill(
+            fill_type="solid", start_color="FFFFF000", end_color="FFFFF000"
+        )
+        wb.save(str(excel_file))
+        wb.close()
+
+        # 1. Apply full_state with all 5 active status styles + discounted purchase row + exchange row
+        fs_open = {
+            "date": "2026-12-01",
+            "state_hash": "h_styles_1",
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 40.0,
+                    "selling_price": 40.0,
+                    "is_exchange": False,
+                    "col_o_phone": "3400000001",
+                    "col_p_status": "📱 In attesa registrazione WhatsApp...",
+                    "col_p_action_hint": "",
+                    "status_style": "onboarding",
+                    "is_discounted": False,
+                },
+                {
+                    "excel_row_index": 3,
+                    "excel_file_column": 0,
+                    "starting_price": 60.0,
+                    "selling_price": 60.0,
+                    "is_exchange": False,
+                    "col_o_phone": "3400000002",
+                    "col_p_status": "❓ G. Verdi - Salva per confermare",
+                    "col_p_action_hint": "- Salva per confermare",
+                    "status_style": "pending",
+                    "is_discounted": False,
+                },
+                {
+                    "excel_row_index": 4,
+                    "excel_file_column": 0,
+                    "starting_price": 80.0,
+                    "selling_price": 80.0,
+                    "is_exchange": False,
+                    "col_o_phone": "3400000003",
+                    "col_p_status": "✅ A. Bianchi - 120 pt - Salva per chiudere",
+                    "col_p_action_hint": "- Salva per chiudere",
+                    "status_style": "confirmed",
+                    "is_discounted": False,
+                },
+                {
+                    "excel_row_index": 5,
+                    "excel_file_column": 0,
+                    "starting_price": 100.0,
+                    "selling_price": 90.0,
+                    "is_exchange": False,
+                    "col_o_phone": "3400000004",
+                    "col_p_status": "🎁 M. Rossi - 10% sconto (-€ 10.00) - 20 pt - Salva per chiudere",
+                    "col_p_action_hint": "- Salva per chiudere",
+                    "status_style": "discounted",
+                    "is_discounted": True,
+                },
+                {
+                    "excel_row_index": 6,
+                    "excel_file_column": 0,
+                    "starting_price": 25.0,
+                    "selling_price": 25.0,
+                    "is_exchange": False,
+                    "col_o_phone": "123",
+                    "col_p_status": "❌ Numero non valido - Correggi tel. e salva",
+                    "col_p_action_hint": "- Correggi tel. e salva",
+                    "status_style": "error",
+                    "is_discounted": False,
+                },
+            ],
+        }
+        assert apply_full_state_to_excel(excel_file, fs_open, known_row_indices={2, 3, 4, 5, 6}) is True
+
+        wb_check = openpyxl.load_workbook(str(excel_file), rich_text=True)
+        ws = wb_check.active
+        # Verify Col P background colors: orange, yellow, light-blue, green, red
+        assert ws.cell(row=2, column=16).fill.start_color.rgb.endswith("FFEDD5")
+        assert ws.cell(row=3, column=16).fill.start_color.rgb.endswith("FEF9C3")
+        assert ws.cell(row=4, column=16).fill.start_color.rgb.endswith("E0F2FE")
+        assert ws.cell(row=5, column=16).fill.start_color.rgb.endswith("DCFCE7")
+        assert ws.cell(row=6, column=16).fill.start_color.rgb.endswith("FEE2E2")
+
+        # Verify discounted price cell (row 5, Col B) is light-green fill + dark-green bold font
+        price_r5 = ws.cell(row=5, column=2)
+        assert price_r5.fill.start_color.rgb.endswith("DCFCE7")
+        assert price_r5.font.color.rgb.endswith("166534")
+        assert price_r5.font.bold is True
+
+        # Non-discounted price cell (row 4, Col B) has no green fill
+        assert ws.cell(row=4, column=2).fill.fill_type is None
+
+        # Verify RichText on row 5 Col P: primary block 10pt bold, action hint 8pt non-bold
+        rt_val = ws.cell(row=5, column=16).value
+        assert isinstance(rt_val, CellRichText)
+        assert len(rt_val) == 2
+        assert rt_val[0].font.b is True
+        assert rt_val[0].font.sz == 10.0
+        assert rt_val[1].text == "- Salva per chiudere"
+        assert rt_val[1].font.b is False
+        assert rt_val[1].font.sz == 8.0
+        assert "Ctrl+S" not in str(rt_val)
+
+        # Unrelated row 10 custom fill is untouched
+        assert ws.cell(row=10, column=2).fill.start_color.rgb.endswith("FFF000")
+        wb_check.close()
+
+        # 2. Close row 5 transaction (`is_discounted=False`, `col_o_phone=""`, `col_p_status=""`) -> resets fill & font!
+        fs_closed = {
+            "date": "2026-12-01",
+            "state_hash": "h_styles_2",
+            "rows": [
+                {
+                    "excel_row_index": 5,
+                    "excel_file_column": 0,
+                    "starting_price": 100.0,
+                    "selling_price": 90.0,
+                    "is_exchange": False,
+                    "col_o_phone": "",
+                    "col_p_status": "",
+                    "col_p_action_hint": "",
+                    "status_style": None,
+                    "is_discounted": False,
+                }
+            ],
+        }
+        assert apply_full_state_to_excel(excel_file, fs_closed, known_row_indices={5}) is True
+
+        wb_after = openpyxl.load_workbook(str(excel_file))
+        ws_after = wb_after.active
+        assert ws_after.cell(row=5, column=2).value == 90.0
+        assert ws_after.cell(row=5, column=2).fill.fill_type is None
+        assert bool(ws_after.cell(row=5, column=2).font.bold) is False
+        assert ws_after.cell(row=5, column=15).value is None
+        assert ws_after.cell(row=5, column=16).value is None
+        assert ws_after.cell(row=5, column=16).fill.fill_type is None
+        wb_after.close()
+
+    def test_windows_com_bgr_colors_and_utf16_surrogate_emoji_rich_text(
+        self, tmp_path, monkeypatch
+    ):
+        import types
+        from scripts.excel_agent.ltdb_forwarder import (
+            XL_COLOR_INDEX_AUTOMATIC,
+            XL_COLOR_INDEX_NONE,
+            _rgb_to_com_bgr,
+            _utf16_len,
+            apply_full_state_to_excel,
+        )
+
+        # Surrogate pair emoji 🎁 (U+1F381) is 2 UTF-16 code units in Windows COM BSTR!
+        assert _utf16_len("🎁 A") == 4
+        assert _rgb_to_com_bgr((220, 252, 231)) == 220 + (252 << 8) + (231 << 16)
+
+        excel_file = tmp_path / "com_styles.xlsx"
+        openpyxl.Workbook().save(str(excel_file))
+
+        class FakeFont:
+            def __init__(self):
+                self.Color = 0
+                self.ColorIndex = XL_COLOR_INDEX_AUTOMATIC
+                self.Bold = False
+                self.Size = 11
+
+        class FakeInterior:
+            def __init__(self):
+                self._color = 0
+                self.ColorIndex = XL_COLOR_INDEX_NONE
+
+            @property
+            def Color(self):
+                return self._color
+
+            @Color.setter
+            def Color(self, val):
+                self._color = val
+                self.ColorIndex = 0
+
+        class FakeCharacters:
+            def __init__(self, start, length):
+                self.start = start
+                self.length = length
+                self.Font = FakeFont()
+
+        cells_store = {}
+
+        class StyledComCell:
+            def __init__(self):
+                self.Value = None
+                self.Interior = FakeInterior()
+                self.Font = FakeFont()
+                self.sub_chars = []
+
+            def Characters(self, start, length):
+                ch = FakeCharacters(start, length)
+                self.sub_chars.append(ch)
+                return ch
+
+        class FakeSheet:
+            def Cells(self, r, c):
+                return cells_store.setdefault((r, c), StyledComCell())
+
+        class FakeWb:
+            FullName = str(excel_file.resolve())
+            Name = excel_file.name
+            ActiveSheet = FakeSheet()
+            saved = 0
+
+            def Save(self):
+                self.saved += 1
+
+        wb_inst = FakeWb()
+
+        class FakeApp:
+            Workbooks = [wb_inst]
+
+        win32_mod = types.ModuleType("win32com")
+        win32_client = types.ModuleType("win32com.client")
+        win32_client.GetActiveObject = lambda _: FakeApp()
+        win32_mod.client = win32_client
+        monkeypatch.setitem(sys.modules, "win32com", win32_mod)
+        monkeypatch.setitem(sys.modules, "win32com.client", win32_client)
+
+        prefix_str = "🎁 G. Verdi - 10% sconto (-€ 10.00) - 20 pt "
+        hint_str = "- Salva per chiudere"
+        full_p = prefix_str + hint_str
+
+        fs_disc = {
+            "date": "2026-12-01",
+            "state_hash": "com_1",
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 100.0,
+                    "selling_price": 90.0,
+                    "is_exchange": False,
+                    "col_o_phone": "3401234567",
+                    "col_p_status": full_p,
+                    "col_p_action_hint": hint_str,
+                    "status_style": "discounted",
+                    "is_discounted": True,
+                }
+            ],
+        }
+        assert apply_full_state_to_excel(
+            excel_file, fs_disc, known_row_indices={2}, target_os="windows"
+        ) is True
+
+        price_cell = cells_store[(2, 2)]
+        assert price_cell.Interior.Color == _rgb_to_com_bgr((220, 252, 231))
+        assert price_cell.Font.Color == _rgb_to_com_bgr((22, 101, 52))
+        assert price_cell.Font.Bold is True
+
+        status_cell = cells_store[(2, 16)]
+        assert status_cell.Interior.Color == _rgb_to_com_bgr((220, 252, 231))
+        assert len(status_cell.sub_chars) == 1
+        sub = status_cell.sub_chars[0]
+        # Verify exact UTF-16 offset accounting for 🎁 surrogate pair!
+        assert sub.start == _utf16_len(prefix_str) + 1
+        assert sub.length == _utf16_len(hint_str)
+        assert sub.Font.Size == 8
+        assert sub.Font.Bold is False
+
+        # Close transaction via COM -> resets price cell & status cell ColorIndex to xlNone (-4142)
+        fs_close = {
+            "date": "2026-12-01",
+            "state_hash": "com_2",
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 100.0,
+                    "selling_price": 90.0,
+                    "is_exchange": False,
+                    "col_o_phone": "",
+                    "col_p_status": "",
+                    "status_style": None,
+                    "is_discounted": False,
+                }
+            ],
+        }
+        assert apply_full_state_to_excel(
+            excel_file, fs_close, known_row_indices={2}, target_os="windows"
+        ) is True
+        assert price_cell.Interior.ColorIndex == XL_COLOR_INDEX_NONE
+        assert price_cell.Font.ColorIndex == XL_COLOR_INDEX_AUTOMATIC
+        assert price_cell.Font.Bold is False
+        assert status_cell.Value is None
+        assert status_cell.Interior.ColorIndex == XL_COLOR_INDEX_NONE
+
+
+class TestIteration2CustomerUnlinkAndAntiDesync:
+    """Verifies TM-09 open-tx customer unlink (with discount rollback) and closed-tx anti-desync."""
+
+    def test_unlink_confirmed_discounted_open_tx_restores_prices_and_voucher(
+        self, db_session: Session
+    ):
+        client = TestClient(app)
+        cust = _create_customer(db_session, "3405550001", "Giulia", "Verdi", initial_points=600)
+        client.post(f"/api/v1/customers/{cust.id}/mock-whatsapp-tap", json={"button_payload": "SHOW_DISCOUNTS"})
+
+        # 1st & 2nd Save -> confirm open transaction
+        row_in = [{"excel_row_index": 2, "excel_file_column": 0, "starting_price": 100.0, "selling_price": 100.0, "phone_number": "3405550001"}]
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": row_in})
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": row_in})
+
+        # Redeem 5% discount -> selling_price becomes 95.00, voucher linked
+        tap = client.post(
+            f"/api/v1/customers/{cust.id}/mock-whatsapp-tap",
+            json={"button_payload": "DISC:TIER_500_5PCT"},
+        )
+        assert tap.json()["action"] == "discount_redeemed"
+        hb_disc = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": []})
+        disc_hash = hb_disc.json()["full_state"]["state_hash"]
+        assert hb_disc.json()["full_state"]["rows"][0]["is_discounted"] is True
+        assert Decimal(str(hb_disc.json()["full_state"]["rows"][0]["selling_price"])) == Decimal("95.00")
+
+        # Cashier clears Col O on Excel (sending discounted 95.00 + phone_number=None + applied_state_hash=disc_hash)
+        res_unlink = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-12-01",
+                "rows": [
+                    {
+                        "excel_row_index": 2,
+                        "excel_file_column": 0,
+                        "starting_price": 100.0,
+                        "selling_price": 95.0,
+                        "phone_number": None,
+                    }
+                ],
+                "agent_status": {"applied_state_hash": disc_hash},
+            },
+        )
+        assert res_unlink.status_code == 200
+        body = res_unlink.json()
+        assert body["has_active_transaction"] is False
+        assert body["full_state"] is not None
+        unlinked_row = body["full_state"]["rows"][0]
+        assert Decimal(str(unlinked_row["selling_price"])) == Decimal("100.00")
+        assert unlinked_row["col_o_phone"] == ""
+        assert unlinked_row["col_p_status"] == ""
+        assert unlinked_row["is_discounted"] is False
+
+        # Open transaction is deleted and customer's voucher is back to AVAILABLE!
+        assert db_session.query(Transaction).filter(Transaction.customer_id == cust.id).count() == 0
+        voucher = (
+            db_session.query(CustomerDiscount)
+            .filter(
+                CustomerDiscount.customer_id == cust.id,
+                CustomerDiscount.discount_rule_code == "TIER_500_5PCT",
+            )
+            .one()
+        )
+        assert voucher.status == CustomerDiscountStatus.AVAILABLE
+        assert voucher.transaction_id is None
+
+    def test_partial_unlink_on_multirow_discounted_open_tx_keeps_remaining_row_open_and_recalculates(
+        self, db_session: Session
+    ):
+        client = TestClient(app)
+        cust = _create_customer(db_session, "3405550002", "Marco", "Neri", initial_points=600)
+        client.post(f"/api/v1/customers/{cust.id}/mock-whatsapp-tap", json={"button_payload": "SHOW_DISCOUNTS"})
+
+        rows_in = [
+            {"excel_row_index": 2, "excel_file_column": 0, "starting_price": 100.0, "selling_price": 100.0, "phone_number": "3405550002"},
+            {"excel_row_index": 3, "excel_file_column": 0, "starting_price": 100.0, "selling_price": 100.0, "phone_number": "3405550002"},
+        ]
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": rows_in})
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": rows_in})
+        client.post(
+            f"/api/v1/customers/{cust.id}/mock-whatsapp-tap",
+            json={"button_payload": "DISC:TIER_500_5PCT"},
+        )
+
+        # Forwarder sends both rows (since row 3 was in pending_rows), with Col O cleared ONLY on row 2
+        res_partial = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-12-01",
+                "rows": [
+                    {"excel_row_index": 2, "excel_file_column": 0, "starting_price": 100.0, "selling_price": 95.0, "phone_number": None},
+                    {"excel_row_index": 3, "excel_file_column": 0, "starting_price": 100.0, "selling_price": 95.0, "phone_number": "3405550002"},
+                ],
+            },
+        )
+        assert res_partial.status_code == 200
+        data = res_partial.json()
+        assert data["has_active_transaction"] is True
+        rmap = {r["excel_row_index"]: r for r in data["full_state"]["rows"]}
+
+        # Row 2 is detached at full price 100.00
+        assert Decimal(str(rmap[2]["selling_price"])) == Decimal("100.00")
+        assert rmap[2]["col_o_phone"] == ""
+        assert rmap[2]["is_discounted"] is False
+
+        # Row 3 stays OPEN (not accidentally closed!) with 5% discount (-€ 5.00 -> 95.00)
+        assert Decimal(str(rmap[3]["selling_price"])) == Decimal("95.00")
+        assert rmap[3]["col_o_phone"] == "3405550002"
+        assert rmap[3]["is_discounted"] is True
+        assert "(-€ 5.00)" in rmap[3]["col_p_status"]
+
+        tx = db_session.query(Transaction).filter(Transaction.customer_id == cust.id).one()
+        assert tx.closed_at is None
+
+    def test_anti_desync_force_emits_full_state_on_closed_tx_and_locked_overwrite_even_when_hash_matches(
+        self, db_session: Session
+    ):
+        client = TestClient(app)
+        cust = _create_customer(db_session, "3405550003", "Paolo", "Verdi", initial_points=100)
+
+        row_in = [{"excel_row_index": 2, "excel_file_column": 0, "starting_price": 50.0, "selling_price": 50.0, "phone_number": "3405550003"}]
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": row_in})
+        r_conf = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": row_in})
+        conf_hash = r_conf.json()["full_state"]["state_hash"]
+
+        # 1. Direct overwrite with invalid/other phone while applied_state_hash == conf_hash -> MUST emit full_state!
+        r_mismatch = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-12-01",
+                "rows": [{"excel_row_index": 2, "excel_file_column": 0, "starting_price": 50.0, "selling_price": 50.0, "phone_number": "3409999999"}],
+                "agent_status": {"applied_state_hash": conf_hash},
+            },
+        )
+        assert r_mismatch.json()["full_state"] is not None
+        assert r_mismatch.json()["full_state"]["rows"][0]["col_o_phone"] == "3405550003"
+
+        # 2. Close the transaction manually (3rd Save) -> get closed state_hash
+        r_close = client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": row_in})
+        closed_hash = r_close.json()["full_state"]["state_hash"]
+        tx = db_session.query(Transaction).filter(Transaction.customer_id == cust.id).one()
+        assert tx.closed_at is not None
+
+        # 3. Cashier types a phone number on the ALREADY CLOSED row -> closed tx stays intact AND full_state wipes Col O!
+        r_closed_edit = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-12-01",
+                "rows": [{"excel_row_index": 2, "excel_file_column": 0, "starting_price": 50.0, "selling_price": 50.0, "phone_number": "3405550003"}],
+                "agent_status": {"applied_state_hash": closed_hash},
+            },
+        )
+        assert r_closed_edit.json()["full_state"] is not None
+        assert r_closed_edit.json()["full_state"]["rows"][0]["col_o_phone"] == ""
+        db_session.refresh(tx)
+        assert tx.customer_id == cust.id
+        assert tx.closed_at is not None
+
+
+class TestIteration2LogAuditOptimizations:
+    """Verifies fast COM Edit Mode retry + deferred recovery, async post-purchase WhatsApp, empty poll suppression, and NEW_TRANSACTION close_reason."""
+
+    def test_com_edit_mode_fast_retry_rate_limited_logging_and_deferred_recovery(
+        self, tmp_path, monkeypatch
+    ):
+        import types
+
+        excel_file = tmp_path / "com_busy.xlsx"
+        wb = openpyxl.Workbook()
+        wb.active.cell(row=2, column=1, value=50.0)
+        wb.active.cell(row=2, column=2, value=50.0)
+        wb.save(str(excel_file))
+        wb.close()
+
+        local_cfg = {
+            "target_os": "windows",
+            "control_polling_interval_seconds": 5.0,
+            "fallback_config": {
+                "excel_file_path": str(excel_file),
+                "excel_code_column": "N",
+                "excel_phone_column": "O",
+                "excel_status_column": "P",
+                "start_row": 2,
+                "excel_polling_interval": 5,
+                "retention_days": 30,
+            },
+        }
+        (tmp_path / "config.json").write_text(json.dumps(local_cfg), encoding="utf-8")
+        runtime_cfg = dict(local_cfg["fallback_config"])
+        logger = setup_logging(tmp_path)
+        agent_state = create_agent_state()
+
+        state = {"in_edit_mode": True, "com_calls": 0, "cells": {}}
+
+        class BusyOrOkCell:
+            def __init__(self, r, c):
+                self.r = r
+                self.c = c
+
+            @property
+            def Value(self):
+                return state["cells"].get((self.r, self.c))
+
+            @Value.setter
+            def Value(self, v):
+                state["cells"][(self.r, self.c)] = v
+
+        class FakeSheet:
+            def Cells(self, r, c):
+                return BusyOrOkCell(r, c)
+
+        class FakeWb:
+            FullName = str(excel_file.resolve())
+            Name = excel_file.name
+            ActiveSheet = FakeSheet()
+
+            def Save(self):
+                pass
+
+        class FakeApp:
+            Workbooks = [FakeWb()]
+
+        def fake_get_active(_):
+            state["com_calls"] += 1
+            if state["in_edit_mode"]:
+                raise RuntimeError("Excel in Edit Mode")
+            return FakeApp()
+
+        win32_mod = types.ModuleType("win32com")
+        win32_client = types.ModuleType("win32com.client")
+        win32_client.GetActiveObject = fake_get_active
+        win32_mod.client = win32_client
+        monkeypatch.setitem(sys.modules, "win32com", win32_mod)
+        monkeypatch.setitem(sys.modules, "win32com.client", win32_client)
+
+        def mock_push_fn(**kwargs):
+            if kwargs.get("out_full_state") is not None:
+                kwargs["out_full_state"].update(
+                    {
+                        "date": date.today().isoformat(),
+                        "state_hash": "h_deferred_1",
+                        "rows": [
+                            {
+                                "excel_row_index": 2,
+                                "excel_file_column": 0,
+                                "starting_price": 50.0,
+                                "selling_price": 45.0,
+                                "is_exchange": False,
+                                "col_o_phone": "3401234567",
+                                "col_p_status": "🎁 Test - Salva per chiudere",
+                            }
+                        ],
+                    }
+                )
+            return [2]
+
+        with patch("scripts.excel_agent.ltdb_forwarder.push_batch_to_ltdb", side_effect=mock_push_fn) as m_push, patch(
+            "scripts.excel_agent.ltdb_forwarder.time.sleep"
+        ):
+            # Tick 1: Excel is in Edit Mode -> max 2 COM attempts (NOT 10!), stores deferred_full_state
+            run_cycle(tmp_path, runtime_cfg, local_cfg, logger, agent_state=agent_state)
+            assert state["com_calls"] == 2
+            assert agent_state["deferred_full_state"] is not None
+            assert agent_state["applied_state_hash"] is None
+            assert m_push.call_count == 1
+
+            # Sync mtime so Timer 1 doesn't re-push; Tick 2 while cashier exits Edit Mode -> applies deferred_full_state with 0 HTTP calls!
+            agent_state["last_seen_mtime"] = get_file_mtime(excel_file)
+            agent_state["active_excel_path"] = str(excel_file)
+            state["in_edit_mode"] = False
+            run_cycle(tmp_path, runtime_cfg, local_cfg, logger, agent_state=agent_state)
+            assert m_push.call_count == 1
+            assert agent_state["deferred_full_state"] is None
+            assert agent_state["applied_state_hash"] == "h_deferred_1"
+            assert state["cells"][(2, 2)] == 45.0
+
+    def test_empty_unreadable_heartbeat_suppression_new_tx_close_reason_and_async_summary(
+        self, db_session: Session, monkeypatch
+    ):
+        from src.services import transaction_window_service
+
+        client = TestClient(app)
+
+        # 1. Unreadable file + empty DB + null applied_state_hash -> suppresses redundant empty full_state!
+        hb_unreadable = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-12-01",
+                "rows": [],
+                "agent_status": {"file_readable": False, "applied_state_hash": None},
+            },
+        )
+        assert hb_unreadable.status_code == 200
+        assert hb_unreadable.json()["full_state"] is None
+
+        # 2. Open confirmed tx on row 2 + new anonymous row 3 in same batch -> close_reason is NEW_TRANSACTION!
+        cust = _create_customer(db_session, "3408880001", "Laura", "Bianchi", initial_points=20)
+        r2 = [{"excel_row_index": 2, "excel_file_column": 0, "starting_price": 40.0, "selling_price": 40.0, "phone_number": "3408880001"}]
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": r2})
+        client.post("/api/v1/excel-synchronization/push-batch", json={"date": "2026-12-01", "rows": r2})
+
+        class _NoCloseSessionProxy:
+            def __getattr__(self, name):
+                if name == "close":
+                    return lambda: None
+                return getattr(db_session, name)
+
+        monkeypatch.setattr(
+            transaction_window_service, "_window_session_factory", lambda: _NoCloseSessionProxy()
+        )
+
+        # Push unchanged confirmed row 2 together with brand-new anonymous row 3
+        res_new_sale = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-12-01",
+                "rows": [
+                    {"excel_row_index": 2, "excel_file_column": 0, "starting_price": 40.0, "selling_price": 40.0, "phone_number": "3408880001"},
+                    {"excel_row_index": 3, "excel_file_column": 0, "starting_price": 25.0, "selling_price": 25.0, "phone_number": None},
+                ],
+            },
+        )
+        assert res_new_sale.status_code == 200
+
+        # Wait briefly for daemon thread to record post_purchase_notified_at
+        for _ in range(20):
+            tx = db_session.query(Transaction).filter(Transaction.customer_id == cust.id).one()
+            db_session.refresh(tx)
+            if tx.post_purchase_notified_at is not None:
+                break
+            time.sleep(0.02)
+
+        tx = db_session.query(Transaction).filter(Transaction.customer_id == cust.id).one()
+        assert tx.closed_at is not None
+        assert tx.close_reason == "NEW_TRANSACTION"
+        assert tx.post_purchase_notified_at is not None

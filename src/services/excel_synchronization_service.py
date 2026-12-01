@@ -155,19 +155,24 @@ def _format_customer_short_name(customer: Any) -> str:
     return getattr(customer, "phone_number", None) or "Cliente"
 
 
-def _format_open_window_status(customer: Any, effective_balance: int, tx: Any, disc_amt: Any) -> str:
+def _format_open_window_status(
+    customer: Any, effective_balance: int, tx: Any, disc_amt: Any
+) -> Tuple[str, str, str]:
     """
-    Formats the descriptive open-window Col P status string in two distinct sub-states:
-    - Sub-state 1 (pre-discount): `✅ <Initial>. <LastName> - <pts> pt - Ctrl+S per chiudere`
+    Formats the descriptive open-window Col P status string in two distinct sub-states,
+    returning `(col_p_status, col_p_action_hint, status_style)`:
+    - Sub-state 1 (pre-discount):
+      `("✅ <Initial>. <LastName> - <pts> pt - Salva per chiudere", "- Salva per chiudere", "confirmed")`
     - Sub-state 2 (post-discount, PERCENTAGE):
-      `🎁 <Initial>. <LastName> - <val>% sconto (-€ <amt>) - <post_pts> pt - Ctrl+S per chiudere`
+      `("🎁 <Initial>. <LastName> - <val>% sconto (-€ <amt>) - <post_pts> pt - Salva per chiudere", "- Salva per chiudere", "discounted")`
     - Sub-state 2 (post-discount, FIXED / fallback):
-      `🎁 <Initial>. <LastName> - Sconto -€ <amt> - <post_pts> pt - Ctrl+S per chiudere`
+      `("🎁 <Initial>. <LastName> - Sconto -€ <amt> - <post_pts> pt - Salva per chiudere", "- Salva per chiudere", "discounted")`
     """
     from decimal import Decimal
     from src.services.loyalty_service import get_redemption_tier
 
     short_name = _format_customer_short_name(customer)
+    hint = "- Salva per chiudere"
     if disc_amt > Decimal("0.00"):
         tier = None
         if getattr(tx, "discount_rule_code", None):
@@ -182,14 +187,22 @@ def _format_open_window_status(customer: Any, effective_balance: int, tx: Any, d
             if dtype == "PERCENTAGE" and dval > 0.0:
                 return (
                     f"🎁 {short_name} - {dval:g}% sconto (-€ {disc_amt:.2f}) - "
-                    f"{effective_balance} pt - Ctrl+S per chiudere"
+                    f"{effective_balance} pt {hint}",
+                    hint,
+                    "discounted",
                 )
         return (
             f"🎁 {short_name} - Sconto -€ {disc_amt:.2f} - "
-            f"{effective_balance} pt - Ctrl+S per chiudere"
+            f"{effective_balance} pt {hint}",
+            hint,
+            "discounted",
         )
 
-    return f"✅ {short_name} - {effective_balance} pt - Ctrl+S per chiudere"
+    return (
+        f"✅ {short_name} - {effective_balance} pt {hint}",
+        hint,
+        "confirmed",
+    )
 
 
 def _round_opt_price(val: Any) -> Optional[float]:
@@ -343,6 +356,9 @@ def build_full_state(db: Session, target_date: date) -> FullState:
 
         col_o_phone = ""
         col_p_status = ""
+        col_p_action_hint = ""
+        status_style: Optional[str] = None
+        is_discounted = False
         identification_pending = False
         close_on_save = False
 
@@ -352,17 +368,26 @@ def build_full_state(db: Session, target_date: date) -> FullState:
             col_o_phone = cust.phone_number or ""
             if cust.status == CustomerStatus.PENDING_ONBOARDING:
                 col_p_status = "📱 In attesa registrazione WhatsApp..."
+                col_p_action_hint = ""
+                status_style = "onboarding"
                 identification_pending = False
                 close_on_save = False
             elif tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_PENDING:
                 short_name = _format_customer_short_name(cust)
-                col_p_status = f"❓ {short_name} - Ctrl+S per confermare"
+                col_p_action_hint = "- Salva per confermare"
+                col_p_status = f"❓ {short_name} {col_p_action_hint}"
+                status_style = "pending"
                 identification_pending = True
                 close_on_save = False
             else:
                 balance = balances_map.get(str(cust.id), 0)
                 disc_amt = _to_cents(tx.loyalty_discount_amount)
-                col_p_status = _format_open_window_status(cust, balance, tx, disc_amt)
+                col_p_status, col_p_action_hint, status_style = _format_open_window_status(
+                    cust, balance, tx, disc_amt
+                )
+                is_discounted = bool(
+                    not sale.is_exchange and disc_amt > Decimal("0.00")
+                )
                 identification_pending = False
                 close_on_save = True
         elif (
@@ -371,7 +396,9 @@ def build_full_state(db: Session, target_date: date) -> FullState:
             and (sale.customer_phone or "").startswith(INVALID_PHONE_PREFIX)
         ):
             col_o_phone = (sale.customer_phone or "")[len(INVALID_PHONE_PREFIX) :]
-            col_p_status = "❌ Numero non valido - Correggi tel. e premi Ctrl+S"
+            col_p_action_hint = "- Correggi tel. e salva"
+            col_p_status = f"❌ Numero non valido {col_p_action_hint}"
+            status_style = "error"
             identification_pending = False
             close_on_save = False
 
@@ -385,6 +412,9 @@ def build_full_state(db: Session, target_date: date) -> FullState:
                 raw_article_code=sale.raw_article_code,
                 col_o_phone=col_o_phone,
                 col_p_status=col_p_status,
+                col_p_action_hint=col_p_action_hint,
+                status_style=status_style,
+                is_discounted=is_discounted,
                 identification_pending=identification_pending,
                 close_on_save=close_on_save,
             )
@@ -433,42 +463,81 @@ def _mark_ui_rows_synced_if_hash_matches(
     return computed_state
 
 
-def _recalculate_or_cleanup_detached_transaction(db: Session, old_tx_id: str) -> None:
+def _detach_sale_from_open_transaction(
+    db: Session,
+    sale: Any,
+    old_tx: Any,
+    manual_price_edited: bool = False,
+) -> bool:
     """
-    Reconciles or removes an unconfirmed/provisional transaction after one of its ExcelSale
-    rows has been detached due to a pre-confirmation phone number correction in Col O.
+    Detaches `sale` from an OPEN Transaction (`old_tx.closed_at is None`), whether provisional
+    (`IDENTIFICATION_PENDING` / `PENDING_ONBOARDING`) or already confirmed/discounted
+    (`IDENTIFICATION_CONFIRMED`):
+    - Restores `pre_loyalty_selling_price` across `old_tx.excel_sales` before detaching `sale`
+      (preserving a manual price edit on `sale` if the cashier explicitly modified its price too).
+    - If 0 rows remain on `old_tx`, releases any linked `CustomerDiscount` back to `AVAILABLE`,
+      deletes provisional ledger entries, cancels the window timer, deletes `old_tx`, and
+      re-evaluates the customer's discounts.
+    - If >= 1 rows remain on `old_tx`, recalculates loyalty discounts/points on the remaining cart.
+    Returns True if `old_tx` still exists and remains an open confirmed transaction (needs timer refresh).
     """
-    from src.models.crm import (
-        CustomerIdentificationStatus,
-        Transaction,
+    from decimal import Decimal
+    from src.models.crm import CustomerIdentificationStatus
+    from src.services.loyalty_service import (
+        _apply_loyalty_engine,
+        _release_linked_discount_record,
+        _to_cents,
+        reevaluate_customer_discounts,
+        restore_pre_loyalty_prices,
     )
-    from src.services.loyalty_service import _apply_loyalty_engine
     from src.services.transaction_window_service import cancel_transaction_timer
 
-    old_tx = db.query(Transaction).filter(Transaction.id == old_tx_id).first()
-    if not old_tx:
-        return
+    old_tx_id_str = str(old_tx.id)
+    previous_customer_id = str(old_tx.customer_id) if old_tx.customer_id else None
+    active_discount_code = old_tx.discount_rule_code
+    manual_sale_price = sale.selling_price if manual_price_edited else None
 
+    if _to_cents(old_tx.loyalty_discount_amount) > Decimal("0.00"):
+        restore_pre_loyalty_prices(old_tx)
+        if manual_price_edited and manual_sale_price is not None:
+            sale.selling_price = manual_sale_price
+
+    sale.transaction_id = None
+    sale.customer_phone = None
+    sale.pii_cleaned = True
+    sale.pre_loyalty_selling_price = None
+    db.add(sale)
     db.flush()
+
     db.refresh(old_tx)
     remaining_sales = [s for s in old_tx.excel_sales if s.transaction_id == old_tx.id]
 
     if not remaining_sales:
+        released_cust_id = _release_linked_discount_record(db, old_tx_id_str)
         for entry in list(old_tx.loyalty_ledger_entries):
             db.delete(entry)
         old_tx.customer = None
         db.flush()
-        cancel_transaction_timer(str(old_tx.id))
+        cancel_transaction_timer(old_tx_id_str)
         db.delete(old_tx)
         db.flush()
-    elif old_tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED:
+        if previous_customer_id:
+            reevaluate_customer_discounts(db, previous_customer_id)
+        if released_cust_id and str(released_cust_id) != str(previous_customer_id):
+            reevaluate_customer_discounts(db, str(released_cust_id))
+        return False
+
+    if old_tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED:
         _apply_loyalty_engine(
             db=db,
             transaction=old_tx,
-            target_discount_rule_code=old_tx.discount_rule_code,
-            previous_customer_id=None,
+            target_discount_rule_code=active_discount_code,
+            previous_customer_id=old_tx.customer_id,
         )
         db.flush()
+        return True
+
+    return False
 
 
 def _process_crm_for_pushed_rows(
@@ -534,8 +603,10 @@ def _process_crm_for_pushed_rows(
     col_o_mismatch_tx_ids: Set[str] = set()
     candidate_manual_close_tx_ids: List[str] = []
     updated_open_tx_ids: Set[str] = set()
+    force_full_state: bool = False
 
-    # 1. Validate phone numbers, preserve closed txs, enforce open post-confirmation lock, or detach provisional rows
+    # 1. Validate phone numbers, preserve closed txs, allow open-tx unlink via clearing Col O,
+    #    protect open confirmed txs from accidental direct phone overwrite, or detach provisional rows
     valid_crm_entries: List[Tuple[int, ExcelRowPushItem, Any, str]] = []
     sorted_items = sorted(rows, key=lambda r: r.excel_row_index)
 
@@ -565,14 +636,20 @@ def _process_crm_for_pushed_rows(
                 old_customer = crm_customer_repo.get(db, old_tx.customer_id)
 
         # Case A: Row belongs to an ALREADY CLOSED transaction -> keep customer link & GDPR wipe intact
+        #         (Unlinking on closed transactions is strictly restricted to the LTDB Web UI)
         if old_tx is not None and old_tx.closed_at is not None:
+            if raw_phone:
+                force_full_state = True
             sale.pii_cleaned = True
             db.add(sale)
             if item.excel_row_index in changed_prices:
                 closed_txs_with_price_edits[str(old_tx.id)] = old_tx
             continue
 
-        # Case B: Row belongs to an OPEN confirmed registered customer transaction -> lock Col O
+        # Case B: Row belongs to an OPEN confirmed registered customer transaction
+        #         - Clearing Col O (`not raw_phone`) explicitly unlinks the customer (restoring prices & discounts)
+        #         - Direct non-empty overwrite to a different/invalid phone keeps the confirmed customer locked
+        #           and forces `full_state` emission so Excel immediately restores Col O
         is_locked_open_confirmed = (
             old_tx is not None
             and old_tx.closed_at is None
@@ -580,10 +657,25 @@ def _process_crm_for_pushed_rows(
             and old_tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED
             and old_customer.status != CustomerStatus.PENDING_ONBOARDING
         )
-        if is_locked_open_confirmed and old_customer and old_customer.phone_number:
+        if is_locked_open_confirmed and old_tx is not None and old_customer and old_customer.phone_number:
+            if not raw_phone:
+                old_tx_id_str = str(old_tx.id)
+                updated_open_tx_ids.add(old_tx_id_str)
+                force_full_state = True
+                still_open_confirmed = _detach_sale_from_open_transaction(
+                    db=db,
+                    sale=sale,
+                    old_tx=old_tx,
+                    manual_price_edited=(item.excel_row_index in changed_prices),
+                )
+                if still_open_confirmed and old_tx_id_str not in open_confirmed_tx_ids_to_schedule:
+                    open_confirmed_tx_ids_to_schedule.append(old_tx_id_str)
+                continue
+
             locked_phone = old_customer.phone_number
-            if not raw_phone or phone_invalid or parsed_phone != locked_phone:
+            if phone_invalid or parsed_phone != locked_phone:
                 col_o_mismatch_tx_ids.add(str(old_tx.id))
+                force_full_state = True
             sale.customer_phone = locked_phone
             sale.pii_cleaned = False
             db.add(sale)
@@ -595,11 +687,16 @@ def _process_crm_for_pushed_rows(
             old_phone = old_customer.phone_number if old_customer else None
             if not raw_phone or phone_invalid or parsed_phone != old_phone:
                 old_tx_id_str = str(old_tx.id)
-                sale.transaction_id = None
-                sale.customer_phone = None
-                db.add(sale)
-                db.flush()
-                _recalculate_or_cleanup_detached_transaction(db, old_tx_id_str)
+                updated_open_tx_ids.add(old_tx_id_str)
+                force_full_state = True
+                still_open_confirmed = _detach_sale_from_open_transaction(
+                    db=db,
+                    sale=sale,
+                    old_tx=old_tx,
+                    manual_price_edited=(item.excel_row_index in changed_prices),
+                )
+                if still_open_confirmed and old_tx_id_str not in open_confirmed_tx_ids_to_schedule:
+                    open_confirmed_tx_ids_to_schedule.append(old_tx_id_str)
 
         if not raw_phone:
             if (sale.customer_phone or "").startswith(INVALID_PHONE_PREFIX):
@@ -826,6 +923,7 @@ def _process_crm_for_pushed_rows(
                 and not secondary_txs
                 and not any_row_modified_or_inserted
                 and str(tx.id) not in col_o_mismatch_tx_ids
+                and str(tx.id) not in updated_open_tx_ids
             ):
                 candidate_manual_close_tx_ids.append(str(tx.id))
                 continue
@@ -870,22 +968,27 @@ def _process_crm_for_pushed_rows(
             if str(tx.id) not in open_confirmed_tx_ids_to_schedule:
                 open_confirmed_tx_ids_to_schedule.append(str(tx.id))
 
-    manual_close_tx_ids = [
-        tid
-        for tid in dict.fromkeys(candidate_manual_close_tx_ids)
-        if tid not in updated_open_tx_ids and tid not in col_o_mismatch_tx_ids
-    ]
-    if manual_close_tx_ids:
-        manual_close_set = set(manual_close_tx_ids)
-        open_confirmed_tx_ids_to_schedule = [
-            tid for tid in open_confirmed_tx_ids_to_schedule if tid not in manual_close_set
-        ]
-
     has_new_unlinked_excel_row = any(
         existing_by_row.get(r_idx) is not None
         and existing_by_row[r_idx].transaction_id is None
         for r_idx in inserted_indexes
     )
+
+    # When a brand-new sale row/transaction is started in the same push, let Step 8 close previous
+    # open transactions with `close_reason="NEW_TRANSACTION"` rather than `MANUAL_EXCEL`.
+    if newly_created_tx_ids or has_new_unlinked_excel_row:
+        manual_close_tx_ids: List[str] = []
+    else:
+        manual_close_tx_ids = [
+            tid
+            for tid in dict.fromkeys(candidate_manual_close_tx_ids)
+            if tid not in updated_open_tx_ids and tid not in col_o_mismatch_tx_ids
+        ]
+    if manual_close_tx_ids:
+        manual_close_set = set(manual_close_tx_ids)
+        open_confirmed_tx_ids_to_schedule = [
+            tid for tid in open_confirmed_tx_ids_to_schedule if tid not in manual_close_set
+        ]
 
     return {
         "open_confirmed_tx_ids_to_schedule": open_confirmed_tx_ids_to_schedule,
@@ -895,6 +998,7 @@ def _process_crm_for_pushed_rows(
         "touched_open_tx_ids": touched_open_tx_ids,
         "has_new_unlinked_excel_row": has_new_unlinked_excel_row,
         "manual_close_tx_ids": manual_close_tx_ids,
+        "force_full_state": force_full_state,
     }
 
 
@@ -935,12 +1039,20 @@ def ingest_pushed_sales(
         has_active_transaction = any(
             bool(r.col_o_phone or r.col_p_status) for r in computed_state.rows
         )
-        state_to_return = _mark_ui_rows_synced_if_hash_matches(
-            db=db,
-            target_date=target_date,
-            applied_state_hash=incoming_applied_hash,
-            computed_state=computed_state,
-        )
+        if (
+            not computed_state.rows
+            and incoming_applied_hash is None
+            and agent_status is not None
+            and not bool(agent_status.get("file_readable", True))
+        ):
+            state_to_return = None
+        else:
+            state_to_return = _mark_ui_rows_synced_if_hash_matches(
+                db=db,
+                target_date=target_date,
+                applied_state_hash=incoming_applied_hash,
+                computed_state=computed_state,
+            )
         agent_commands = drain_agent_commands()
         logger.log_execution(
             "excel_synchronization_service",
@@ -1114,9 +1226,14 @@ def ingest_pushed_sales(
 
     db.commit()
 
-    # 6b. Execute explicit manual Excel closures (`Ctrl+S` on already-confirmed open tx)
+    # 6b. Execute explicit manual Excel closures (`Salva` on already-confirmed open tx)
     for close_tx_id in crm_res["manual_close_tx_ids"]:
-        close_transaction(db=db, transaction_id=close_tx_id, reason="MANUAL_EXCEL")
+        close_transaction(
+            db=db,
+            transaction_id=close_tx_id,
+            reason="MANUAL_EXCEL",
+            async_notification=True,
+        )
 
     # 7. Schedule unconfirmed pending / invalid-phone timers
     for pending_tx_id in crm_res["pending_tx_ids_to_schedule"]:
@@ -1130,12 +1247,14 @@ def ingest_pushed_sales(
             db=db,
             keep_tx_ids=crm_res["newly_created_tx_ids"],
             target_date=target_date,
+            async_notification=True,
         )
     elif crm_res["has_new_unlinked_excel_row"]:
         close_other_open_auto_transactions(
             db=db,
             keep_tx_ids=set(),
             target_date=target_date,
+            async_notification=True,
         )
 
     computed_state = build_full_state(db, target_date)
@@ -1148,6 +1267,34 @@ def ingest_pushed_sales(
         applied_state_hash=incoming_applied_hash,
         computed_state=computed_state,
     )
+
+    # Anti-desync guarantee: if LTDB normalized, rejected, or overwrote any value relative to what
+    # Excel just pushed (e.g. Col O cleared/restored, closed-tx protection, phone normalization,
+    # or price rollback), ALWAYS emit `computed_state` even if `incoming_applied_hash` matched.
+    if state_to_return is None:
+        force_emit = bool(crm_res.get("force_full_state", False))
+        if not force_emit and rows:
+            computed_by_idx = {r.excel_row_index: r for r in computed_state.rows}
+            for item in rows:
+                if item.is_unprocessable:
+                    continue
+                comp_r = computed_by_idx.get(item.excel_row_index)
+                if comp_r is None:
+                    force_emit = True
+                    break
+                inc_phone = (item.phone_number or "").strip()
+                inc_code = (item.raw_article_code or "").strip()
+                if (
+                    comp_r.col_o_phone != inc_phone
+                    or comp_r.selling_price != _round_opt_price(item.selling_price)
+                    or comp_r.starting_price != _round_opt_price(item.starting_price)
+                    or bool(comp_r.is_exchange) != bool(item.is_exchange)
+                    or (comp_r.raw_article_code or "").strip() != inc_code
+                ):
+                    force_emit = True
+                    break
+        if force_emit:
+            state_to_return = computed_state
 
     agent_commands = drain_agent_commands()
     inserted_or_updated_ids = [str(r.id) for r in created_records] + [str(r.id) for r in sales_to_update]
