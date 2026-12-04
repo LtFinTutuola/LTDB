@@ -17,6 +17,7 @@ from src.schemas.excel_sales import (
     ExcelAgentConfigData,
     ExcelPushBatchRequest,
     ExcelPushBatchResponse,
+    ExcelSaleUpdateRequest,
 )
 from src.services.excel_synchronization_service import HistoricalFileError
 
@@ -283,5 +284,35 @@ def get_sale_detail(
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.log_execution("excel_synchronization_router", "get_sale_detail", "err", exc=e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.patch("/sales/{sale_id}", status_code=status.HTTP_200_OK)
+def update_excel_sale(
+    sale_id: str,
+    payload: ExcelSaleUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthUser = Depends(require_cassa_or_admin),
+):
+    """
+    Updates an existing sale row from the LTDB Sales page UI, recalculating loyalty points/discounts
+    and ensuring the change is propagated to Excel on the next forwarder sync cycle.
+    """
+    try:
+        updated = excel_synchronization_service.update_excel_sale_from_ui(
+            db=db,
+            sale_id=sale_id,
+            payload=payload,
+        )
+        return {"status": "success", "data": updated}
+    except LookupError as e:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except Exception as e:
+        db.rollback()
+        logger.log_execution("excel_synchronization_router", "update_excel_sale", "err", exc=e)
         raise HTTPException(status_code=500, detail=str(e))
 

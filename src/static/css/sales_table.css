@@ -708,6 +708,60 @@
     padding: 3px 8px;
 }
 
+/* Existing Sale Inline Edit Mode (Double-Click) */
+.sales-table--desktop tbody tr.sales-existing-editor-row {
+    height: 40px;
+}
+
+.sales-table--desktop tbody tr.sales-existing-editor-row td {
+    background: #273244 !important;
+    padding: 0 !important;
+    height: 40px;
+    vertical-align: middle !important;
+    box-shadow: inset 0 -1px 0 rgba(168, 199, 250, 0.35), inset 0 1px 0 rgba(168, 199, 250, 0.35);
+}
+
+.sales-table--desktop tbody tr.sales-existing-editor-row td:first-child {
+    padding: 0 4px !important;
+    text-align: center;
+    background: #2b384d !important;
+    box-shadow: inset 3px 0 0 var(--accent), inset 0 -1px 0 rgba(168, 199, 250, 0.35), inset 0 1px 0 rgba(168, 199, 250, 0.35);
+}
+
+.sales-table--desktop tbody tr.sales-existing-editor-row td.col-customer {
+    padding: 4px 8px !important;
+    height: auto !important;
+    background: #222c3c !important;
+}
+
+.sales-table--desktop tbody tr.sales-existing-editor-row td:focus-within {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    background: #2d3c52 !important;
+}
+
+.sales-table--desktop tbody tr.sales-edit-actions-row {
+    height: auto !important;
+}
+
+.sales-table--desktop tbody tr.sales-edit-actions-row:hover {
+    background: transparent !important;
+}
+
+.sales-table--desktop tbody tr.sales-edit-actions-row td {
+    height: auto !important;
+    padding: 6px 10px 8px 10px !important;
+    background: #1d2734;
+    border-left: none !important;
+    border-right: none !important;
+    border-top: none !important;
+    border-bottom: 1px solid rgba(168, 199, 250, 0.4);
+}
+
+.sales-edit-actions-row .tx-open-actions-bar__dot {
+    background: var(--accent);
+    box-shadow: 0 0 6px rgba(168, 199, 250, 0.75);
+}
+
 /* Floating customer autocomplete dropdown in sticky desktop editor row */
 .sales-table--desktop .sales-inline-editor-row .inline-cust-dropdown {
     position: absolute;

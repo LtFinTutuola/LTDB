@@ -124,6 +124,25 @@ export function shouldDeleteDraftRowOnArrowUp(rows, rowIdx, colIdx) {
     return Boolean(row) && !isInlineDraftRowEdited(row);
 }
 
+export function createExistingSaleEditDraft(sale) {
+    if (!sale) return createEmptyInlineDraftRow();
+    return {
+        starting_price:
+            sale.starting_price !== null && sale.starting_price !== undefined
+                ? String(sale.starting_price)
+                : '',
+        excel_file_column:
+            sale.excel_file_column !== null && sale.excel_file_column !== undefined
+                ? parseInt(sale.excel_file_column, 10)
+                : null,
+        selling_price:
+            sale.selling_price !== null && sale.selling_price !== undefined
+                ? String(sale.selling_price)
+                : '',
+        raw_article_code: sale.raw_article_code || '',
+    };
+}
+
 const state = {
     sales: [],
     activeCell: null, // { row: ..., col: ... }
@@ -137,6 +156,9 @@ const state = {
     inlineDraftRows: [createEmptyInlineDraftRow()],
     lastSalesViewHeight: 0,
     inlineSubmitting: false,
+    editingSaleId: null,
+    editingSaleDraft: null,
+    editingSaleSubmitting: false,
     inlineDraft: {
         starting_price: '',
         excel_file_column: '0',
@@ -513,6 +535,20 @@ function init() {
 
     document.addEventListener('keydown', handleKeyNav);
 
+    // Clicking anywhere else in the sales table cancels active existing-sale row editing
+    if (dom.salesView) {
+        dom.salesView.addEventListener('click', (e) => {
+            if (!state.editingSaleId) return;
+            if (
+                e.target.closest('.sales-existing-editor-row') ||
+                e.target.closest('.sales-edit-actions-row')
+            ) {
+                return;
+            }
+            cancelEditingExistingSale();
+        });
+    }
+
     // Keep dummy filler rows matched to viewport height on resize
     if (typeof ResizeObserver !== 'undefined' && dom.salesView) {
         const ro = new ResizeObserver(() => {
@@ -581,6 +617,8 @@ async function fetchDailySales(dateStr, silent = false) {
     if (!dateStr) return;
 
     if (!silent) {
+        state.editingSaleId = null;
+        state.editingSaleDraft = null;
         dom.loading.style.display = 'block';
         if (dom.table) dom.table.style.display = 'none';
         if (dom.tableMobile) dom.tableMobile.style.display = 'none';
@@ -1002,6 +1040,244 @@ function buildOpenTransactionActionRow(sale, spanInfo, colSpan) {
     return tr;
 }
 
+function focusExistingSaleEditCol(colIdx) {
+    if (!dom.tbody) return false;
+    const clamped = Math.max(1, Math.min(10, colIdx));
+    const el = dom.tbody.querySelector(`.sales-existing-editor-row [data-edit-sale-col="${clamped}"]`);
+    if (el) {
+        el.focus();
+        if (typeof el.select === 'function' && el.tagName === 'INPUT') {
+            el.select();
+        }
+        return true;
+    }
+    return false;
+}
+
+function startEditingExistingSale(sale, focusCol = 1) {
+    if (!canManageSales || isMobileLayout() || !sale || !sale.id) return;
+    state.editingSaleId = sale.id;
+    state.editingSaleDraft = createExistingSaleEditDraft(sale);
+    state.editingSaleSubmitting = false;
+    const targetCol = Math.max(1, Math.min(10, focusCol || 1));
+    renderTable();
+    requestAnimationFrame(() => {
+        focusExistingSaleEditCol(targetCol);
+    });
+}
+
+function cancelEditingExistingSale() {
+    state.editingSaleId = null;
+    state.editingSaleDraft = null;
+    state.editingSaleSubmitting = false;
+    renderTable();
+}
+
+async function submitExistingSaleEdit() {
+    if (state.editingSaleSubmitting || !state.editingSaleId || !state.editingSaleDraft) return;
+    const payload = buildPayloadItemFromDraftRow(state.editingSaleDraft);
+    if (!payload) {
+        showSalesToast('Inserisci un importo valido in una delle colonne categoria (es. B, Sam/AT, V...).', 'error');
+        focusExistingSaleEditCol(2);
+        return;
+    }
+
+    state.editingSaleSubmitting = true;
+    const saveBtn = dom.tbody ? dom.tbody.querySelector('.js-edit-sale-save') : null;
+    if (saveBtn) saveBtn.disabled = true;
+
+    try {
+        await api.updateExcelSale(state.editingSaleId, payload);
+        state.editingSaleId = null;
+        state.editingSaleDraft = null;
+        showSalesToast('Vendita aggiornata • Punti ricalcolati e sincronizzazione Excel programmata!');
+        await fetchDailySales(dom.datePicker.value, true);
+    } catch (err) {
+        showSalesToast(err.message || 'Errore durante il salvataggio delle modifiche.', 'error');
+        if (saveBtn) saveBtn.disabled = false;
+    } finally {
+        state.editingSaleSubmitting = false;
+    }
+}
+
+function bindExistingSaleEditKeyNav(inputEl, colIdx) {
+    inputEl.addEventListener('keydown', (ev) => {
+        const isText = inputEl.tagName === 'INPUT';
+        const valLen = isText ? (inputEl.value || '').length : 0;
+        const selStart = isText && 'selectionStart' in inputEl ? inputEl.selectionStart : 0;
+        const selEnd = isText && 'selectionEnd' in inputEl ? inputEl.selectionEnd : 0;
+        const allSelected = isText && valLen > 0 && selStart === 0 && selEnd === valLen;
+
+        if (ev.key === 'ArrowRight') {
+            if (!isText || valLen === 0 || allSelected || selEnd === valLen) {
+                ev.preventDefault();
+                focusExistingSaleEditCol(colIdx + 1);
+            }
+        } else if (ev.key === 'ArrowLeft') {
+            if (!isText || valLen === 0 || allSelected || selStart === 0) {
+                ev.preventDefault();
+                focusExistingSaleEditCol(colIdx - 1);
+            }
+        } else if (ev.key === 'Enter') {
+            ev.preventDefault();
+            submitExistingSaleEdit();
+        } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            cancelEditingExistingSale();
+        }
+    });
+}
+
+function buildExistingSaleEditActionsRow(sale, colSpan) {
+    const rowNum =
+        sale.excel_row_index !== null && sale.excel_row_index !== undefined
+            ? sale.excel_row_index
+            : '';
+    const tr = document.createElement('tr');
+    tr.className = 'sales-edit-actions-row';
+    tr.dataset.editingSaleId = sale.id;
+    tr.innerHTML = `
+        <td colspan="${colSpan}">
+            <div class="tx-open-actions-bar">
+                <div class="tx-open-actions-bar__info">
+                    <span class="tx-open-actions-bar__dot"></span>
+                    <span>Modifica vendita${rowNum ? ` · <strong>Riga #${_esc(rowNum)}</strong>` : ''}</span>
+                    <span class="tx-open-actions-bar__meta">Invio per salvare · Esc per annullare</span>
+                </div>
+                <div class="tx-open-actions-bar__buttons">
+                    <button type="button" class="btn-close-tx-window js-edit-sale-save" title="Salva modifiche sul database e aggiorna Excel (Invio)">✓ Salva modifiche</button>
+                </div>
+            </div>
+        </td>
+    `;
+    const btnSave = tr.querySelector('.js-edit-sale-save');
+    if (btnSave) {
+        btnSave.addEventListener('click', (e) => {
+            e.stopPropagation();
+            submitExistingSaleEdit();
+        });
+    }
+    return tr;
+}
+
+function renderExistingSaleEditRow(tr, sale, idx, spanInfo) {
+    const draft = state.editingSaleDraft || createExistingSaleEditDraft(sale);
+    state.editingSaleDraft = draft;
+    const activeCatIdx =
+        draft.excel_file_column !== null && draft.excel_file_column !== undefined
+            ? parseInt(draft.excel_file_column, 10)
+            : null;
+    const parsedSell = parseFloat(String(draft.selling_price || '').replace(',', '.'));
+    const isNegSell = !Number.isNaN(parsedSell) && parsedSell < 0;
+    const parsedStart = parseFloat(String(draft.starting_price || '').replace(',', '.'));
+    const isNegStart = !Number.isNaN(parsedStart) && parsedStart < 0;
+
+    tr.classList.add('sales-existing-editor-row');
+    let logicalCol = 0;
+
+    // Col 0: Cancel '✕' button on the left
+    const tdStatus = document.createElement('td');
+    tdStatus.className = 'col-status';
+    tdStatus.innerHTML = `<button type="button" class="excel-grid-cancel-btn js-edit-sale-cancel" title="Annulla modifiche (Esc)">✕</button>`;
+    const btnCancel = tdStatus.querySelector('.js-edit-sale-cancel');
+    if (btnCancel) {
+        btnCancel.addEventListener('click', (e) => {
+            e.stopPropagation();
+            cancelEditingExistingSale();
+        });
+    }
+    registerLogicalCell(state.desktopCellMatrix, tdStatus, 'status', logicalCol++, idx, 1);
+    tr.appendChild(tdStatus);
+
+    // Col 1: PL (starting price)
+    const tdPL = document.createElement('td');
+    tdPL.className = 'col-price';
+    const plInput = document.createElement('input');
+    plInput.type = 'text';
+    plInput.inputMode = 'decimal';
+    plInput.className = `excel-grid-input js-edit-sale-pl${isNegStart ? ' excel-grid-input--negative' : ''}`;
+    plInput.dataset.editSaleCol = '1';
+    plInput.placeholder = 'PL';
+    plInput.value = draft.starting_price || '';
+    plInput.addEventListener('input', () => {
+        draft.starting_price = plInput.value;
+        const n = parseFloat(plInput.value.replace(',', '.'));
+        plInput.classList.toggle('excel-grid-input--negative', !Number.isNaN(n) && n < 0);
+    });
+    bindExistingSaleEditKeyNav(plInput, 1);
+    tdPL.appendChild(plInput);
+    registerLogicalCell(state.desktopCellMatrix, tdPL, 'pl', logicalCol++, idx, 1);
+    tr.appendChild(tdPL);
+
+    // Cols 2..9: 8 Category columns (B..O+A)
+    const catInputs = [];
+    CATEGORY_COLUMNS.forEach((cat, i) => {
+        const editCol = 2 + i;
+        const tdCat = document.createElement('td');
+        tdCat.className = 'col-cat';
+        const catInput = document.createElement('input');
+        catInput.type = 'text';
+        catInput.inputMode = 'decimal';
+        const isThisCat = activeCatIdx === cat.index && String(draft.selling_price || '').trim() !== '';
+        catInput.className = `excel-grid-input js-edit-sale-cat${isThisCat ? ' excel-grid-input--active-cat' : ''}${isThisCat && isNegSell ? ' excel-grid-input--negative' : ''}`;
+        catInput.dataset.editSaleCol = String(editCol);
+        catInput.dataset.catIndex = String(cat.index);
+        catInput.placeholder = cat.header;
+        catInput.value = isThisCat ? draft.selling_price : '';
+        catInput.addEventListener('input', () => {
+            const val = catInput.value;
+            if (val.trim() !== '') {
+                draft.excel_file_column = cat.index;
+                draft.selling_price = val;
+                catInputs.forEach((other) => {
+                    if (other !== catInput && other.value !== '') {
+                        other.value = '';
+                        other.classList.remove('excel-grid-input--active-cat', 'excel-grid-input--negative');
+                    }
+                });
+                const n = parseFloat(val.replace(',', '.'));
+                catInput.classList.add('excel-grid-input--active-cat');
+                catInput.classList.toggle('excel-grid-input--negative', !Number.isNaN(n) && n < 0);
+            } else if (draft.excel_file_column === cat.index) {
+                draft.selling_price = '';
+                draft.excel_file_column = null;
+                catInput.classList.remove('excel-grid-input--active-cat', 'excel-grid-input--negative');
+            }
+        });
+        bindExistingSaleEditKeyNav(catInput, editCol);
+        catInputs.push(catInput);
+        tdCat.appendChild(catInput);
+        registerLogicalCell(state.desktopCellMatrix, tdCat, `cat_${cat.index}`, logicalCol++, idx, 1);
+        tr.appendChild(tdCat);
+    });
+
+    // Col 10: Articolo (raw_article_code)
+    const tdCode = document.createElement('td');
+    tdCode.className = 'col-recon';
+    const codeInput = document.createElement('input');
+    codeInput.type = 'text';
+    codeInput.className = 'excel-grid-input excel-grid-input--text js-edit-sale-code';
+    codeInput.dataset.editSaleCol = '10';
+    codeInput.placeholder = 'Cod. art.';
+    codeInput.value = draft.raw_article_code || '';
+    codeInput.addEventListener('input', () => {
+        draft.raw_article_code = codeInput.value;
+    });
+    bindExistingSaleEditKeyNav(codeInput, 10);
+    tdCode.appendChild(codeInput);
+    registerLogicalCell(state.desktopCellMatrix, tdCode, 'article', logicalCol++, idx, 1);
+    tr.appendChild(tdCode);
+
+    // Col 11: Cliente (preserved intact with rowspan if spanned across transaction)
+    if (spanInfo.spanCount >= 1) {
+        const tdCust = document.createElement('td');
+        tdCust.className = 'col-customer';
+        renderCustomerPartitionCell(tdCust, sale, spanInfo);
+        registerLogicalCell(state.desktopCellMatrix, tdCust, 'customer', logicalCol, idx, spanInfo.spanCount);
+        tr.appendChild(tdCust);
+    }
+}
+
 function attachCellClickListener(td, tr) {
     td.addEventListener('click', (e) => {
         if (
@@ -1020,6 +1296,27 @@ function attachCellClickListener(td, tr) {
             setActiveCell(targetRow, targetCol, shouldTriggerContext, true);
         }
     });
+
+    td.addEventListener('dblclick', (e) => {
+        if (!canManageSales || isMobileLayout()) return;
+        if (
+            e.target.closest('a') ||
+            e.target.closest('button') ||
+            e.target.closest('input')
+        ) {
+            return;
+        }
+        if (td.dataset.colKey === 'customer') return;
+        const targetRow = parseInt(tr.dataset.rowIndex, 10);
+        const targetCol = parseInt(td.dataset.logicalCol, 10);
+        const targetSale = state.sales[targetRow];
+        if (!isNaN(targetRow) && targetSale) {
+            e.preventDefault();
+            e.stopPropagation();
+            const focusCol = !isNaN(targetCol) && targetCol >= 1 && targetCol <= 10 ? targetCol : 1;
+            startEditingExistingSale(targetSale, focusCol);
+        }
+    });
 }
 
 function renderTable() {
@@ -1033,6 +1330,10 @@ function renderTable() {
         activeEl && activeEl.dataset && activeEl.dataset.draftRow !== undefined
             ? parseInt(activeEl.dataset.draftRow, 10)
             : null;
+    const focusedEditSaleCol =
+        activeEl && activeEl.dataset && activeEl.dataset.editSaleCol !== undefined
+            ? parseInt(activeEl.dataset.editSaleCol, 10)
+            : null;
     const isExternalInputFocused = activeEl && (
         activeEl.tagName === 'INPUT' ||
         activeEl.tagName === 'TEXTAREA' ||
@@ -1040,7 +1341,7 @@ function renderTable() {
     ) && (!dom.tbody || !dom.tbody.contains(activeEl)) && (!dom.tbodyMobile || !dom.tbodyMobile.contains(activeEl));
     let selectionStart = null;
     let selectionEnd = null;
-    if ((isExternalInputFocused || focusedInlineGridCol !== null) && 'selectionStart' in activeEl) {
+    if ((isExternalInputFocused || focusedInlineGridCol !== null || focusedEditSaleCol !== null) && 'selectionStart' in activeEl) {
         selectionStart = activeEl.selectionStart;
         selectionEnd = activeEl.selectionEnd;
     }
@@ -1109,61 +1410,79 @@ function renderTable() {
                 tr.classList.add('tx-row--window-open');
             }
 
-            let logicalCol = 0;
+            if (canManageSales && state.editingSaleId && state.editingSaleId === sale.id) {
+                renderExistingSaleEditRow(tr, sale, idx, spanInfo);
+            } else {
+                let logicalCol = 0;
 
-            // Col: Status indicator
-            const tdStatus = document.createElement('td');
-            tdStatus.className = 'col-status';
-            if (sale.status === 'ORPHAN') tdStatus.classList.add('status-cell--orphan');
-            else if (sale.status === 'UNPROCESSABLE') tdStatus.classList.add('status-cell--unprocessable');
-            else if (sale.status === 'RECONCILED') tdStatus.classList.add('status-cell--reconciled');
-            tdStatus.textContent = sale.excel_row_index !== null && sale.excel_row_index !== undefined ? sale.excel_row_index : (idx + 1);
-            registerLogicalCell(state.desktopCellMatrix, tdStatus, 'status', logicalCol++, idx, 1);
-            attachCellClickListener(tdStatus, tr);
-            tr.appendChild(tdStatus);
+                // Col: Status indicator
+                const tdStatus = document.createElement('td');
+                tdStatus.className = 'col-status';
+                if (sale.status === 'ORPHAN') tdStatus.classList.add('status-cell--orphan');
+                else if (sale.status === 'UNPROCESSABLE') tdStatus.classList.add('status-cell--unprocessable');
+                else if (sale.status === 'RECONCILED') tdStatus.classList.add('status-cell--reconciled');
+                tdStatus.textContent = sale.excel_row_index !== null && sale.excel_row_index !== undefined ? sale.excel_row_index : (idx + 1);
+                registerLogicalCell(state.desktopCellMatrix, tdStatus, 'status', logicalCol++, idx, 1);
+                attachCellClickListener(tdStatus, tr);
+                tr.appendChild(tdStatus);
 
-            // Col: PL (starting price)
-            const tdPL = document.createElement('td');
-            tdPL.className = 'col-price';
-            tdPL.textContent = sale.starting_price !== null && sale.starting_price !== undefined ? sale.starting_price : '';
-            registerLogicalCell(state.desktopCellMatrix, tdPL, 'pl', logicalCol++, idx, 1);
-            attachCellClickListener(tdPL, tr);
-            tr.appendChild(tdPL);
+                // Col: PL (starting price)
+                const tdPL = document.createElement('td');
+                tdPL.className = 'col-price';
+                tdPL.textContent = sale.starting_price !== null && sale.starting_price !== undefined ? sale.starting_price : '';
+                registerLogicalCell(state.desktopCellMatrix, tdPL, 'pl', logicalCol++, idx, 1);
+                attachCellClickListener(tdPL, tr);
+                tr.appendChild(tdPL);
 
-            // Cols: Categories (B..O+A)
-            CATEGORY_COLUMNS.forEach((cat) => {
-                const tdCat = document.createElement('td');
-                tdCat.className = 'col-cat';
-                if (sale.excel_file_column === cat.index && sale.selling_price !== null && sale.selling_price !== undefined) {
-                    tdCat.textContent = sale.selling_price;
-                    tdCat.style.fontWeight = 'bold';
-                } else {
-                    tdCat.textContent = '';
+                // Cols: Categories (B..O+A)
+                CATEGORY_COLUMNS.forEach((cat) => {
+                    const tdCat = document.createElement('td');
+                    tdCat.className = 'col-cat';
+                    if (sale.excel_file_column === cat.index && sale.selling_price !== null && sale.selling_price !== undefined) {
+                        tdCat.textContent = sale.selling_price;
+                        tdCat.style.fontWeight = 'bold';
+                    } else {
+                        tdCat.textContent = '';
+                    }
+                    registerLogicalCell(state.desktopCellMatrix, tdCat, `cat_${cat.index}`, logicalCol++, idx, 1);
+                    attachCellClickListener(tdCat, tr);
+                    tr.appendChild(tdCat);
+                });
+
+                // Col: Articolo (Reconciliation)
+                const tdRecon = document.createElement('td');
+                tdRecon.className = 'col-recon';
+                renderDesktopReconCell(tdRecon, sale);
+                registerLogicalCell(state.desktopCellMatrix, tdRecon, 'article', logicalCol++, idx, 1);
+                attachCellClickListener(tdRecon, tr);
+                tr.appendChild(tdRecon);
+
+                // Col: Cliente (Spanned across contiguous Transaction rows via rowspan)
+                if (spanInfo.spanCount >= 1) {
+                    const tdCust = document.createElement('td');
+                    tdCust.className = 'col-customer';
+                    renderCustomerPartitionCell(tdCust, sale, spanInfo);
+                    registerLogicalCell(state.desktopCellMatrix, tdCust, 'customer', logicalCol, idx, spanInfo.spanCount);
+                    attachCellClickListener(tdCust, tr);
+                    tr.appendChild(tdCust);
                 }
-                registerLogicalCell(state.desktopCellMatrix, tdCat, `cat_${cat.index}`, logicalCol++, idx, 1);
-                attachCellClickListener(tdCat, tr);
-                tr.appendChild(tdCat);
-            });
-
-            // Col: Articolo (Reconciliation)
-            const tdRecon = document.createElement('td');
-            tdRecon.className = 'col-recon';
-            renderDesktopReconCell(tdRecon, sale);
-            registerLogicalCell(state.desktopCellMatrix, tdRecon, 'article', logicalCol++, idx, 1);
-            attachCellClickListener(tdRecon, tr);
-            tr.appendChild(tdRecon);
-
-            // Col: Cliente (Spanned across contiguous Transaction rows via rowspan)
-            if (spanInfo.spanCount >= 1) {
-                const tdCust = document.createElement('td');
-                tdCust.className = 'col-customer';
-                renderCustomerPartitionCell(tdCust, sale, spanInfo);
-                registerLogicalCell(state.desktopCellMatrix, tdCust, 'customer', logicalCol, idx, spanInfo.spanCount);
-                attachCellClickListener(tdCust, tr);
-                tr.appendChild(tdCust);
             }
 
             dom.tbody.appendChild(tr);
+
+            // Insert edit actions bar cleanly after groupEndRow so multi-row rowspan is never broken
+            if (canManageSales && state.editingSaleId && idx === spanInfo.groupEndRow) {
+                let editedSaleInGroup = null;
+                for (let g = spanInfo.groupStartRow; g <= spanInfo.groupEndRow; g++) {
+                    if (state.sales[g] && state.sales[g].id === state.editingSaleId) {
+                        editedSaleInGroup = state.sales[g];
+                        break;
+                    }
+                }
+                if (editedSaleInGroup) {
+                    dom.tbody.appendChild(buildExistingSaleEditActionsRow(editedSaleInGroup, 12));
+                }
+            }
 
             if (canManageSales && isOpenWindowRow && idx === spanInfo.groupEndRow) {
                 const startSpan = txSpans[spanInfo.groupStartRow] || spanInfo;
@@ -1299,6 +1618,21 @@ function renderTable() {
             if (selectionStart !== null && selectionEnd !== null && 'setSelectionRange' in targetInlineInput) {
                 try {
                     targetInlineInput.setSelectionRange(selectionStart, selectionEnd);
+                } catch (_) { }
+            }
+        }
+    }
+
+    // Restore focus inside existing-sale inline editor after silent poll re-render
+    if (focusedEditSaleCol !== null && state.editingSaleId && dom.tbody) {
+        const targetEditInput = dom.tbody.querySelector(
+            `.sales-existing-editor-row [data-edit-sale-col="${focusedEditSaleCol}"]`
+        );
+        if (targetEditInput) {
+            targetEditInput.focus();
+            if (selectionStart !== null && selectionEnd !== null && 'setSelectionRange' in targetEditInput) {
+                try {
+                    targetEditInput.setSelectionRange(selectionStart, selectionEnd);
                 } catch (_) { }
             }
         }
@@ -1517,20 +1851,24 @@ function getActiveInlineEditorRow() {
     return targetTbody ? targetTbody.querySelector('.sales-inline-editor-row') : null;
 }
 
-function buildPayloadItemFromDraftRow(row) {
+export function buildPayloadItemFromDraftRow(row) {
     const rawSell = String(row.selling_price || '').replace(',', '.').trim();
     const rawStart = String(row.starting_price || '').replace(',', '.').trim();
     const sellNum = parseFloat(rawSell);
     if (rawSell === '' || Number.isNaN(sellNum)) {
         return null;
     }
-    const startNum = rawStart !== '' && !Number.isNaN(parseFloat(rawStart)) ? parseFloat(rawStart) : sellNum;
+    const parsedStart = rawStart !== '' ? parseFloat(rawStart) : NaN;
+    const startNum = !Number.isNaN(parsedStart) ? parsedStart : sellNum;
     const catCol = row.excel_file_column !== null && row.excel_file_column !== undefined
         ? parseInt(row.excel_file_column, 10)
         : 0;
     const isExch = sellNum < 0 || startNum < 0;
-    const signedSell = isExch ? -Math.abs(sellNum) : sellNum;
-    const signedStart = isExch ? -Math.abs(startNum) : startNum;
+    const absSell = Math.abs(sellNum);
+    // Avoid negative discounts: if PL is lower than the category price, raise PL to match selling_price
+    const absStart = Math.max(Math.abs(startNum), absSell);
+    const signedSell = isExch ? -absSell : absSell;
+    const signedStart = isExch ? -absStart : absStart;
 
     return {
         starting_price: signedStart,

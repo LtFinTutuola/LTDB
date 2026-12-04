@@ -2330,3 +2330,144 @@ def get_historical_aggregations(db: Session, target_date: date) -> Dict[str, Any
         "last_30_days": last_30_days,
     }
 
+
+def update_excel_sale_from_ui(
+    db: Session,
+    sale_id: str,
+    payload: Any,
+) -> Dict[str, Any]:
+    """
+    Updates an existing `ExcelSale` row directly from the LTDB Sales page UI:
+    - Handles standalone Excel sales (`transaction_id is None`), anonymous transactions,
+      open customer transactions (recalculating loyalty & active discounts + extending window),
+      and closed transactions (`preserve_manual_prices=True` -> `PRICE_CORRECTION` delta on ledger).
+    - Preserves `RECONCILED` WMS association (flipping stock movement sign if `is_exchange` changes).
+    - Because `build_full_state` hashes all valued rows, the updated values are automatically
+      propagated to Excel on the very next forwarder sync heartbeat.
+    """
+    from decimal import Decimal
+    from src.models.crm import (
+        CustomerIdentificationStatus,
+        Transaction,
+        TransactionWindowMode,
+    )
+    from src.models.excel_sales import ExcelSale
+    from src.services.loyalty_service import (
+        _apply_loyalty_engine,
+        _reconcile_sale_line_with_wms,
+        _to_cents,
+        _unreconcile_sale_line_from_wms,
+        restore_pre_loyalty_prices,
+    )
+    from src.services.search_service import invalidate_search_cache
+    from src.services.transaction_window_service import open_or_extend_transaction_window
+
+    sale = db.query(ExcelSale).filter(ExcelSale.id == sale_id).first()
+    if not sale:
+        raise LookupError(f"Vendita '{sale_id}' non trovata")
+
+    sell_dec = _to_cents(payload.selling_price)
+    start_dec = (
+        _to_cents(payload.starting_price)
+        if payload.starting_price is not None
+        else sell_dec
+    )
+
+    is_exch = bool(payload.is_exchange) if payload.is_exchange is not None else False
+    if sell_dec < Decimal("0.00") or start_dec < Decimal("0.00"):
+        is_exch = True
+
+    signed_sell = -abs(sell_dec) if is_exch else abs(sell_dec)
+    signed_start = -abs(start_dec) if is_exch else abs(start_dec)
+    clean_code = (payload.raw_article_code or "").strip() or None
+
+    wms_touched = False
+    if sale.article_id and bool(sale.is_exchange) != bool(is_exch):
+        saved_article_id = sale.article_id
+        _unreconcile_sale_line_from_wms(db, sale)
+        sale.is_exchange = is_exch
+        _reconcile_sale_line_with_wms(db, sale, saved_article_id)
+        wms_touched = True
+    else:
+        sale.is_exchange = is_exch
+
+    sale.starting_price = float(signed_start)
+    sale.selling_price = float(signed_sell)
+    sale.excel_file_column = int(payload.excel_file_column)
+    sale.raw_article_code = clean_code
+    if sale.status == ExcelSaleStatus.UNPROCESSABLE:
+        sale.status = ExcelSaleStatus.ORPHAN
+    if sale.manual_review:
+        sale.manual_review = False
+    db.add(sale)
+    db.flush()
+
+    if sale.transaction_id:
+        tx = db.query(Transaction).filter(Transaction.id == sale.transaction_id).first()
+        if tx is not None:
+            db.refresh(tx)
+            if tx.closed_at is not None:
+                # Closed transaction: preserve exact manually edited price and emit PRICE_CORRECTION delta
+                _apply_loyalty_engine(
+                    db=db,
+                    transaction=tx,
+                    target_discount_rule_code=tx.discount_rule_code,
+                    previous_customer_id=None,
+                    preserve_manual_prices=True,
+                )
+            else:
+                # Open transaction: update pre-loyalty snapshot for this edited row if a discount is active
+                if _to_cents(tx.loyalty_discount_amount) > Decimal("0.00"):
+                    if not sale.is_exchange:
+                        sale.pre_loyalty_selling_price = float(signed_sell)
+                    else:
+                        sale.pre_loyalty_selling_price = None
+                    db.add(sale)
+                    db.flush()
+                    restore_pre_loyalty_prices(tx)
+
+                _apply_loyalty_engine(
+                    db=db,
+                    transaction=tx,
+                    target_discount_rule_code=tx.discount_rule_code,
+                    previous_customer_id=tx.customer_id,
+                )
+
+                if (
+                    tx.customer_id is not None
+                    and tx.identification_status == CustomerIdentificationStatus.IDENTIFICATION_CONFIRMED
+                ):
+                    open_or_extend_transaction_window(
+                        db=db,
+                        tx=tx,
+                        mode=tx.window_mode or TransactionWindowMode.MANUAL,
+                    )
+
+    db.commit()
+    db.refresh(sale)
+    if wms_touched:
+        invalidate_search_cache()
+
+    logger.log_execution(
+        "excel_synchronization_service",
+        "update_excel_sale_from_ui",
+        "ok",
+        sale_id=str(sale.id),
+        transaction_id=str(sale.transaction_id) if sale.transaction_id else None,
+        selling_price=float(sale.selling_price) if sale.selling_price is not None else None,
+        excel_file_column=sale.excel_file_column,
+    )
+
+    return {
+        "id": str(sale.id),
+        "date": sale.date.isoformat() if sale.date else None,
+        "excel_row_index": sale.excel_row_index,
+        "excel_file_column": sale.excel_file_column,
+        "status": sale.status.value if hasattr(sale.status, "value") else str(sale.status),
+        "starting_price": float(sale.starting_price) if sale.starting_price is not None else None,
+        "selling_price": float(sale.selling_price) if sale.selling_price is not None else None,
+        "is_exchange": bool(sale.is_exchange),
+        "raw_article_code": sale.raw_article_code,
+        "transaction_id": str(sale.transaction_id) if sale.transaction_id else None,
+    }
+

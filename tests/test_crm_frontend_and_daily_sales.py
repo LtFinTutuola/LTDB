@@ -753,6 +753,8 @@ class TestFrontendJsModulesAndPartitionLogic:
             computeFillerRowCount,
             removeInlineDraftRowFromList,
             shouldDeleteDraftRowOnArrowUp,
+            createExistingSaleEditDraft,
+            buildPayloadItemFromDraftRow,
         } = await import('./src/static/js/sales_page.js');
 
         // 1. Empty vs edited row detection
@@ -832,6 +834,53 @@ class TestFrontendJsModulesAndPartitionLogic:
         }
         if (shouldDeleteDraftRowOnArrowUp([emptyRow, rowB], 0, 11)) {
             throw new Error('ArrowUp on shared customer column (11) must NOT delete row 0');
+        }
+
+        // 6. Existing sale edit draft initialization
+        const editDraft = createExistingSaleEditDraft({
+            starting_price: 120,
+            selling_price: 95.5,
+            excel_file_column: 3,
+            raw_article_code: 'BAG-01',
+        });
+        if (
+            editDraft.starting_price !== '120' ||
+            editDraft.selling_price !== '95.5' ||
+            editDraft.excel_file_column !== 3 ||
+            editDraft.raw_article_code !== 'BAG-01'
+        ) {
+            throw new Error('createExistingSaleEditDraft did not map sale fields properly');
+        }
+
+        // 7. Avoid negative discounts: if PL < category price, PL is automatically raised to match category price
+        const raisedPL = buildPayloadItemFromDraftRow({
+            starting_price: '80',
+            selling_price: '100',
+            excel_file_column: 0,
+            raw_article_code: '',
+        });
+        if (raisedPL.starting_price !== 100 || raisedPL.selling_price !== 100 || raisedPL.is_exchange) {
+            throw new Error('Expected PL=80 with B=100 to auto-adjust PL to 100, got ' + JSON.stringify(raisedPL));
+        }
+        // Valid discount (PL > category price) is preserved untouched
+        const validDiscount = buildPayloadItemFromDraftRow({
+            starting_price: '100',
+            selling_price: '80',
+            excel_file_column: 1,
+            raw_article_code: '',
+        });
+        if (validDiscount.starting_price !== 100 || validDiscount.selling_price !== 80) {
+            throw new Error('Valid discount (PL=100, selling=80) must be preserved, got ' + JSON.stringify(validDiscount));
+        }
+        // Exchange/return with |PL| < |selling_price| also raises |PL|
+        const raisedExchange = buildPayloadItemFromDraftRow({
+            starting_price: '-60',
+            selling_price: '-90',
+            excel_file_column: 2,
+            raw_article_code: '',
+        });
+        if (raisedExchange.starting_price !== -90 || raisedExchange.selling_price !== -90 || !raisedExchange.is_exchange) {
+            throw new Error('Exchange with PL=-60 and selling=-90 must adjust PL to -90, got ' + JSON.stringify(raisedExchange));
         }
 
         console.log('EXCEL_UX_HELPERS_OK');

@@ -1,6 +1,6 @@
 from datetime import date, datetime, date as dt_date
 from typing import Any, Optional
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from enum import Enum
 
 
@@ -29,6 +29,15 @@ class ExcelSaleCreate(ExcelSaleBase):
 class ExcelSaleUpdate(BaseModel):
     status: Optional[ExcelSaleStatus] = None
     article_id: Optional[str] = None
+
+
+class ExcelSaleUpdateRequest(BaseModel):
+    """Payload for editing an existing sale row from the LTDB Sales page UI."""
+    starting_price: Optional[float] = None
+    selling_price: float
+    excel_file_column: int = Field(..., ge=0, le=7)
+    is_exchange: Optional[bool] = None
+    raw_article_code: Optional[str] = None
 
 
 class ExcelSaleResponse(ExcelSaleBase):

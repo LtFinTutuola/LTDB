@@ -733,3 +733,175 @@ class TestMacroArea2PriceCorrectionOnClosedAndReconciledSales:
         cust_detail = client.get(f"/api/v1/customers/{customer.id}").json()
         assert cust_detail["points_balance"] == 170  # 100 initial + 45 + 25
 
+    def test_ui_inline_edit_existing_sale_updates_db_recalculates_loyalty_and_propagates_to_excel(
+        self, db_session: Session
+    ):
+        """
+        End-to-end verification of PATCH /api/v1/excel-synchronization/sales/{sale_id}:
+        1. Standalone Excel sale: updates prices/column/code in DB and emits updated `full_state` on next heartbeat.
+        2. Open customer transaction: updates price, recalculates loyalty, and emits updated `full_state`.
+        3. Closed customer transaction: updates price, emits `PRICE_CORRECTION` ledger delta on customer points,
+           preserves GDPR wipe (`col_o_phone == ""`), and propagates new price to Excel on next heartbeat.
+        4. Unknown sale_id returns 404.
+        """
+        client = TestClient(app)
+        target_date = "2026-11-25"
+        customer = _create_active_customer(
+            db_session,
+            phone="3406008888",
+            first_name="Marco",
+            last_name="Rossi",
+            initial_points=200,
+        )
+
+        # 1. Seed a standalone Excel sale (row 2)
+        res_push = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [
+                    {
+                        "excel_row_index": 2,
+                        "excel_file_column": 0,
+                        "starting_price": 80.0,
+                        "selling_price": 70.0,
+                        "raw_article_code": "OLD-CODE",
+                        "phone_number": None,
+                    }
+                ],
+            },
+        )
+        assert res_push.status_code == 200
+        initial_hash = res_push.json()["full_state"]["state_hash"]
+        standalone_sale = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.date == date(2026, 11, 25), ExcelSale.excel_row_index == 2)
+            .first()
+        )
+        assert standalone_sale is not None
+        assert standalone_sale.transaction_id is None
+
+        # Edit standalone sale from UI (70 -> 65, col 0 -> col 2, code OLD-CODE -> NEW-CODE)
+        res_patch_standalone = client.patch(
+            f"/api/v1/excel-synchronization/sales/{standalone_sale.id}",
+            json={
+                "starting_price": 80.0,
+                "selling_price": 65.0,
+                "excel_file_column": 2,
+                "raw_article_code": "NEW-CODE",
+            },
+        )
+        assert res_patch_standalone.status_code == 200
+        db_session.refresh(standalone_sale)
+        assert float(standalone_sale.selling_price) == 65.0
+        assert standalone_sale.excel_file_column == 2
+        assert standalone_sale.raw_article_code == "NEW-CODE"
+
+        # Next forwarder heartbeat with old hash immediately gets full_state with updated row 2!
+        res_hb1 = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [],
+                "agent_status": {"applied_state_hash": initial_hash},
+            },
+        )
+        assert res_hb1.status_code == 200
+        fs1 = res_hb1.json()["full_state"]
+        assert fs1 is not None
+        assert fs1["state_hash"] != initial_hash
+        row2_fs = next(r for r in fs1["rows"] if r["excel_row_index"] == 2)
+        assert row2_fs["selling_price"] == 65.0
+        assert row2_fs["excel_file_column"] == 2
+        assert row2_fs["raw_article_code"] == "NEW-CODE"
+
+        # 2. Create an open customer transaction (row 3: 100 EUR)
+        res_tx = client.post(
+            "/api/v1/transactions",
+            json={
+                "date": target_date,
+                "customer_id": customer.id,
+                "items": [
+                    {"starting_price": 100.0, "selling_price": 100.0, "excel_file_column": 0}
+                ],
+            },
+        )
+        assert res_tx.status_code == 201
+        tx_id = res_tx.json()["id"]
+        tx_sale = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.transaction_id == tx_id)
+            .first()
+        )
+        assert tx_sale is not None
+
+        # Edit open transaction sale from UI (100 -> 130)
+        res_patch_open = client.patch(
+            f"/api/v1/excel-synchronization/sales/{tx_sale.id}",
+            json={
+                "starting_price": 130.0,
+                "selling_price": 130.0,
+                "excel_file_column": 0,
+            },
+        )
+        assert res_patch_open.status_code == 200
+        db_session.refresh(tx_sale)
+        assert float(tx_sale.selling_price) == 130.0
+        assert str(tx_sale.transaction_id) == tx_id
+
+        # Close transaction -> customer gets 200 + 130 = 330 points
+        res_close = client.post(f"/api/v1/transactions/{tx_id}/close")
+        assert res_close.status_code == 200
+        assert client.get(f"/api/v1/customers/{customer.id}").json()["points_balance"] == 330
+
+        # Capture state_hash after close
+        res_hb_closed = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={"date": target_date, "rows": [], "agent_status": {"applied_state_hash": "stale"}},
+        )
+        hash_after_close = res_hb_closed.json()["full_state"]["state_hash"]
+
+        # 3. Edit CLOSED customer transaction from UI (130 -> 150, +20 EUR -> +20 PRICE_CORRECTION points)
+        res_patch_closed = client.patch(
+            f"/api/v1/excel-synchronization/sales/{tx_sale.id}",
+            json={
+                "starting_price": 150.0,
+                "selling_price": 150.0,
+                "excel_file_column": 0,
+            },
+        )
+        assert res_patch_closed.status_code == 200
+        cust_after = client.get(f"/api/v1/customers/{customer.id}").json()
+        assert cust_after["points_balance"] == 350  # 330 + 20 PRICE_CORRECTION
+        corrections = [
+            e["points_delta"]
+            for e in cust_after["loyalty_ledger"]
+            if e["transaction_id"] == tx_id and e["reason"] == "PRICE_CORRECTION"
+        ]
+        assert corrections == [20]
+
+        # Next forwarder heartbeat with hash_after_close receives updated full_state with 150.0 and GDPR wipe intact!
+        res_hb2 = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [],
+                "agent_status": {"applied_state_hash": hash_after_close},
+            },
+        )
+        assert res_hb2.status_code == 200
+        fs2 = res_hb2.json()["full_state"]
+        assert fs2 is not None
+        row3_fs = next(r for r in fs2["rows"] if r["excel_row_index"] == tx_sale.excel_row_index)
+        assert row3_fs["selling_price"] == 150.0
+        assert row3_fs["col_o_phone"] == ""
+        assert row3_fs["col_p_status"] == ""
+
+        # 4. Non-existent sale returns 404
+        res_404 = client.patch(
+            "/api/v1/excel-synchronization/sales/nonexistent-sale-id",
+            json={"starting_price": 10.0, "selling_price": 10.0, "excel_file_column": 0},
+        )
+        assert res_404.status_code == 404
+
+

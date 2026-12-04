@@ -1134,6 +1134,17 @@ def test_vendite_excel_ux_sticky_inline_entry_filler_rows_and_no_orphan_autoscro
     assert "const txHasCustomer = Boolean(tx && tx.customer && tx.customer.id);" in js
     assert "if (!tx || (!txHasCustomer && !(sale && sale.customer_phone)))" in js
     assert "api.updateTransaction(sale.transaction_id" in js
+    # Existing sale inline edit on double-click ('✕' on left, '✓ Salva modifiche' on right)
+    assert ".sales-existing-editor-row" in css
+    assert ".sales-edit-actions-row" in css
+    assert "startEditingExistingSale" in js
+    assert "cancelEditingExistingSale" in js
+    assert "submitExistingSaleEdit" in js
+    assert "✓ Salva modifiche" in js
+    assert "api.updateExcelSale" in js
+    assert "addEventListener('dblclick'" in js
+    assert "Math.max(Math.abs(startNum), absSell)" in js
+    assert "e.target.closest('.sales-existing-editor-row')" in js
 
 
 

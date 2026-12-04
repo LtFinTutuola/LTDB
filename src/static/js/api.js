@@ -576,6 +576,18 @@ export async function detachTransactionItem(transactionId, saleId) {
     return _handleResponse(res);
 }
 
+export async function updateExcelSale(saleId, payload) {
+    const res = await fetch(
+        `${API_BASE}/excel-synchronization/sales/${encodeURIComponent(saleId)}`,
+        {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        }
+    );
+    return _handleResponse(res);
+}
+
 export async function updateCustomer(customerId, payload) {
     const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}`, {
         method: 'PATCH',
