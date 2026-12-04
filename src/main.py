@@ -28,6 +28,7 @@ from src.routers.sales_router import router as sales_router
 from src.routers.customers_router import router as customers_router
 from src.routers.transactions_router import router as transactions_router
 from src.routers.webhooks_router import router as webhooks_router
+from src.routers.legal_router import router as legal_router
 from src.routers.settings_router import router as settings_router
 from src.routers.frontend_router import router as frontend_router
 
@@ -160,6 +161,9 @@ app.include_router(excel_synchronization_edge_router)
 
 # Public Webhooks router (Meta WhatsApp WABA challenge & HMAC-signed flow events)
 app.include_router(webhooks_router)
+
+# Public Legal & GDPR pages router (Privacy Policy, User Data Deletion, Terms of Service)
+app.include_router(legal_router)
 
 # Protected API routers — require valid authenticated user
 auth_dependencies = [Depends(get_current_user)]

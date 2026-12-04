@@ -1,0 +1,260 @@
+{% extends "legal/legal_base.html" %}
+
+{% block legal_content %}
+<header class="legal-hero">
+  <span class="legal-badge">Condizioni Generali — Programma Fedeltà &amp; WhatsApp Business</span>
+  <h1 class="legal-title">Termini e Condizioni di Servizio</h1>
+  <p class="legal-subtitle">
+    Regolamento di partecipazione al Programma Fedeltà di <strong>{{ controller.business_name }}</strong> e condizioni
+    di utilizzo del servizio di messaggistica <strong>WhatsApp Business</strong> associato.
+  </p>
+  <div class="legal-meta">
+    <span><strong>Ultimo aggiornamento:</strong> {{ controller.last_updated_display }}</span>
+    <span><strong>Titolare del servizio:</strong> {{ controller.legal_entity_name }}</span>
+  </div>
+</header>
+
+<nav class="legal-toc" aria-label="Indice dei contenuti">
+  <p class="legal-toc__title">Indice</p>
+  <ol class="legal-toc__list">
+    <li><a href="#oggetto">Oggetto e Ambito di Applicazione</a></li>
+    <li><a href="#adesione">Requisiti di Adesione e Iscrizione</a></li>
+    <li><a href="#punti-sconti">Accumulo Punti, Bonus Compleanno e Sconti</a></li>
+    <li><a href="#canale-whatsapp">Utilizzo del Servizio WhatsApp Business</a></li>
+    <li><a href="#durata-recesso">Durata, Inattività e Recesso</a></li>
+    <li><a href="#obblighi-abusi">Obblighi dell'Utente e Prevenzione Abusi</a></li>
+    <li><a href="#responsabilita">Limitazione di Responsabilità</a></li>
+    <li><a href="#modifiche">Modifiche ai Termini e al Programma</a></li>
+    <li><a href="#privacy-rinvio">Trattamento dei Dati Personali</a></li>
+    <li><a href="#legge-foro">Legge Applicabile e Foro Competente</a></li>
+  </ol>
+</nav>
+
+<section id="oggetto" class="legal-section">
+  <h2>1. Oggetto e Ambito di Applicazione</h2>
+  <p>
+    I presenti Termini e Condizioni di Servizio («Termini») disciplinano l'adesione e la partecipazione al
+    <strong>Programma Fedeltà {{ controller.business_name }}</strong> nonché l'utilizzo del relativo servizio di
+    comunicazione tramite <strong>WhatsApp Business</strong> erogato da <strong>{{ controller.legal_entity_name }}</strong>
+    {% if controller.registered_address %}({{ controller.registered_address }}){% endif %}{% if controller.vat_number %}, P.IVA/C.F. {{ controller.vat_number }}{% endif %}.
+  </p>
+  <p>
+    La partecipazione al Programma Fedeltà è completamente <strong>gratuita</strong>, facoltativa e non comporta alcun
+    obbligo minimo di acquisto. L'adesione si perfeziona mediante la compilazione del modulo ufficiale su WhatsApp e
+    l'accettazione espressa dei presenti Termini.
+  </p>
+</section>
+
+<section id="adesione" class="legal-section">
+  <h2>2. Requisiti di Adesione e Procedura di Iscrizione</h2>
+  <ul>
+    <li>
+      <strong>Maggiore età:</strong> il Programma Fedeltà è riservato esclusivamente a persone fisiche consumatori che
+      abbiano compiuto almeno <strong>{{ program.minimum_age_years }} anni di età</strong>.
+    </li>
+    <li>
+      <strong>Avvio in cassa e completamento via WhatsApp Flow:</strong> l'iscrizione viene avviata presso il punto
+      vendita comunicando il proprio numero di telefono cellulare (stato provvisorio <code>PENDING_ONBOARDING</code>) e
+      completata entro <strong>{{ program.onboarding_ttl_hours }} ore</strong> compilando il modulo ufficiale inviato
+      su WhatsApp (nome, cognome, data di nascita, indirizzo di residenza/domicilio) e confermando l'accettazione dei
+      presenti Termini e la presa visione dell'<a href="{{ routes.privacy_policy }}">Informativa Privacy</a>.
+    </li>
+    <li>
+      <strong>Decadenza della pre-registrazione:</strong> in caso di mancato completamento del modulo WhatsApp entro
+      <strong>{{ program.onboarding_ttl_hours }} ore</strong>, la pre-registrazione decade automaticamente e i dati
+      provvisori (inclusi eventuali punti provvisori) vengono cancellati definitivamente.
+    </li>
+    <li>
+      <strong>Unicità e personalità del profilo:</strong> ciascun cliente può essere titolare di un solo profilo fedeltà
+      associato in modo univoco al proprio numero di cellulare. Il profilo, i punti e gli sconti sono strettamente
+      personali e non cedibili né trasferibili a terzi.
+    </li>
+  </ul>
+</section>
+
+<section id="punti-sconti" class="legal-section">
+  <h2>3. Funzionamento del Programma: Punti, Bonus Compleanno e Sconti</h2>
+
+  <h3>3.1 Accumulo dei Punti</h3>
+  <p>
+    Per ogni acquisto associato al tuo profilo fedeltà presso il punto vendita {{ controller.business_name }}, maturi
+    <strong>1 punto ogni {{ program.earning_euro_per_point_display }}</strong> di importo netto effettivamente pagato
+    (al netto di eventuali sconti o resi). I punti vengono contabilizzati definitivamente nel registro fedeltà al
+    momento della chiusura della transazione in cassa.
+  </p>
+  <p>
+    In caso di <strong>reso o sostituzione</strong> di un articolo precedentemente acquistato, il saldo punti viene
+    rettificato stornando i punti corrispondenti all'importo reso.
+  </p>
+
+  <h3>3.2 Bonus Compleanno</h3>
+  <p>
+    I titolari di un profilo attivo (<code>ACTIVE</code>) beneficiano di un moltiplicatore punti pari a
+    <strong>x{{ program.birthday_multiplier }}</strong> sugli acquisti effettuati nella finestra compresa tra
+    <strong>{{ program.birthday_window_days }} giorni prima e {{ program.birthday_window_days }} giorni dopo</strong>
+    la propria data di nascita. Il Bonus Compleanno è riconosciuto per gli acquisti effettuati in una singola giornata
+    per anno solare (anche in via retroattiva qualora il cliente completi l'iscrizione WhatsApp nella stessa giornata
+    dell'acquisto).
+  </p>
+
+  <h3>3.3 Soglie e Sconti Fedeltà</h3>
+  <p>
+    Al raggiungimento delle soglie punti previste dal Programma, il cliente sblocca i seguenti sconti riscattabili su
+    acquisti successivi:
+  </p>
+  {% if program.redemption_tiers %}
+  <div class="legal-table-wrap">
+    <table class="legal-table">
+      <thead>
+        <tr>
+          <th>Soglia Punti</th>
+          <th>Vantaggio / Sconto</th>
+          <th>Massimale / Tipologia</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for tier in program.redemption_tiers %}
+        <tr>
+          <td><strong>{{ tier.points_required }} punti</strong></td>
+          <td>{{ tier.display_text }}</td>
+          <td>{{ tier.cap_summary }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <h3>3.4 Modalità di Riscatto via WhatsApp</h3>
+  <ul>
+    <li>
+      Dopo ogni acquisto associato al profilo, il cliente riceve su WhatsApp il riepilogo del saldo punti aggiornato
+      con il pulsante <em>«Mostra i miei sconti»</em>, utilizzabile per verificare in qualsiasi momento gli sconti
+      attualmente sbloccati.
+    </li>
+    <li>
+      L'attivazione di uno sconto avviene toccando il relativo pulsante interattivo su WhatsApp
+      <strong>esclusivamente durante una transazione aperta in cassa</strong> con il proprio profilo associato.
+    </li>
+    <li>
+      È consentito applicare <strong>un solo sconto fedeltà per transazione</strong>. I punti necessari vengono scalati
+      definitivamente alla chiusura della transazione; se la transazione viene annullata o lo sconto revocato prima
+      della chiusura, lo sconto ritorna disponibile e i punti non vengono detratti.
+    </li>
+    <li>
+      I punti e gli sconti non sono convertibili in denaro, non danno diritto a resto e sono utilizzabili unicamente per
+      acquisti presso il punto vendita {{ controller.business_name }}.
+    </li>
+  </ul>
+</section>
+
+<section id="canale-whatsapp" class="legal-section">
+  <h2>4. Utilizzo del Canale WhatsApp Business</h2>
+  <p>
+    Il servizio di comunicazione si appoggia all'infrastruttura ufficiale <strong>WhatsApp Business Platform</strong>
+    fornita da Meta Platforms. Utilizzando il canale WhatsApp di {{ controller.business_name }}:
+  </p>
+  <ul>
+    <li>
+      Acconsenti a ricevere comunicazioni strettamente funzionali all'erogazione del Programma Fedeltà (modulo di
+      iscrizione, conferma attivazione profilo, riepilogo saldo punti post-acquisto, menu interattivo sconti e relative
+      conferme operative).
+    </li>
+    <li>
+      Eventuali comunicazioni promozionali o di marketing diretto vengono inviate <strong>esclusivamente</strong> se hai
+      espresso il relativo consenso facoltativo e possono essere interrotte in qualsiasi momento revocando il consenso.
+    </li>
+    <li>
+      Restano fermi i Termini di Servizio e le condizioni d'uso dell'applicazione WhatsApp accettati direttamente
+      dall'utente con Meta / WhatsApp. Eventuali costi di connessione dati dipendono dal piano tariffario del proprio
+      operatore telefonico.
+    </li>
+  </ul>
+</section>
+
+<section id="durata-recesso" class="legal-section">
+  <h2>5. Durata del Profilo, Inattività e Recesso</h2>
+  <ul>
+    <li>
+      <strong>Validità a scorrimento:</strong> il profilo fedeltà attivo rimane valido per
+      <strong>{{ program.retention_months }} mesi</strong>{% if program.retention_years %} ({{ program.retention_years }} anni){% endif %}
+      a decorrere dalla data dell'ultimo acquisto associato al profilo. Ogni nuovo acquisto rinnova automaticamente il
+      periodo di validità.
+    </li>
+    <li>
+      <strong>Scadenza per inattività:</strong> qualora non venga registrato alcun acquisto per
+      {{ program.retention_months }} mesi consecutivi, il profilo passa allo stato inattivo
+      (<code>INACTIVE_EXPIRED</code>) e i punti residui possono decadere.
+    </li>
+    <li>
+      <strong>Recesso volontario del cliente:</strong> puoi recedere dal Programma Fedeltà in qualsiasi momento e senza
+      alcun costo richiedendo la cancellazione/anonimizzazione del tuo profilo secondo le modalità illustrate nella
+      pagina <a href="{{ routes.data_deletion }}">Cancellazione dei Dati Personali</a>. Il recesso con cancellazione del
+      profilo comporta l'azzeramento definitivo del saldo punti residuo e degli sconti non utilizzati.
+    </li>
+  </ul>
+</section>
+
+<section id="obblighi-abusi" class="legal-section">
+  <h2>6. Obblighi dell'Utente e Prevenzione di Usi Impropri</h2>
+  <p>L'utente si impegna a:</p>
+  <ul>
+    <li>fornire dati personali veritieri, corretti e aggiornati (comunicando eventuali variazioni del numero di cellulare);</li>
+    <li>non creare profili multipli o fittizi e non tentare di aggirare le regole di maturazione o riscatto degli sconti;</li>
+    <li>utilizzare il canale WhatsApp in modo lecito e conforme alla finalità del servizio.</li>
+  </ul>
+  <p>
+    In caso di violazione dei presenti Termini, dichiarazioni mendaci o condotte fraudolente,
+    {{ controller.legal_entity_name }} si riserva il diritto di sospendere o revocare l'adesione al Programma Fedeltà e
+    annullare eventuali punti o sconti ottenuti indebitamente.
+  </p>
+</section>
+
+<section id="responsabilita" class="legal-section">
+  <h2>7. Limitazione di Responsabilità</h2>
+  <p>
+    {{ controller.legal_entity_name }} si impegna a garantire la continuità e l'accuratezza del Programma Fedeltà e del
+    canale WhatsApp Business, ma non potrà essere ritenuta responsabile per:
+  </p>
+  <ul>
+    <li>ritardi, mancati recapiti o interruzioni temporanee dei messaggi dovuti a disservizi della piattaforma WhatsApp/Meta, della rete telefonica o della connettività internet del dispositivo dell'utente;</li>
+    <li>errata comunicazione del numero di cellulare da parte del cliente in cassa o mancato aggiornamento del numero in caso di cambio SIM;</li>
+    <li>eventi di forza maggiore o cause non imputabili al Titolare.</li>
+  </ul>
+  <p>
+    Restano in ogni caso salvi i diritti inderogabili riconosciuti al consumatore dalla legge applicabile.
+  </p>
+</section>
+
+<section id="modifiche" class="legal-section">
+  <h2>8. Modifiche ai Termini e al Regolamento Fedeltà</h2>
+  <p>
+    {{ controller.legal_entity_name }} si riserva il diritto di modificare, aggiornare o integrare i presenti Termini,
+    le soglie punti e le condizioni degli sconti, ovvero di sospendere o cessare il Programma Fedeltà per giustificati
+    motivi organizzativi, tecnici o normativi. Le modifiche avranno efficacia per il futuro e saranno rese pubblicamente
+    consultabili su questa pagina con l'indicazione della nuova data di aggiornamento, fermo restando il rispetto dei
+    diritti e degli sconti già maturati secondo la normativa vigente.
+  </p>
+</section>
+
+<section id="privacy-rinvio" class="legal-section">
+  <h2>9. Trattamento dei Dati Personali</h2>
+  <p>
+    Il trattamento dei dati personali raccolti nell'ambito del Programma Fedeltà e del canale WhatsApp Business avviene
+    nel pieno rispetto del Regolamento (UE) 2016/679 (GDPR). Per tutti i dettagli su finalità, basi giuridiche, tempi di
+    conservazione e diritti dell'interessato si rinvia integralmente all'<a href="{{ routes.privacy_policy }}">Informativa
+    Privacy</a> e alle <a href="{{ routes.data_deletion }}">Istruzioni per la Cancellazione dei Dati Personali</a>.
+  </p>
+</section>
+
+<section id="legge-foro" class="legal-section">
+  <h2>10. Legge Applicabile e Foro Competente</h2>
+  <p>
+    I presenti Termini e Condizioni sono regolati dalla <strong>legge italiana</strong>. Per ogni controversia relativa
+    alla validità, interpretazione o esecuzione dei presenti Termini, qualora l'utente agisca in qualità di consumatore
+    ai sensi del D.Lgs. 6 settembre 2005, n. 206 («Codice del Consumo»), è competente in via esclusiva il foro del luogo
+    di residenza o domicilio elettivo del consumatore, se ubicato nel territorio dello Stato italiano.
+  </p>
+</section>
+{% endblock %}
+

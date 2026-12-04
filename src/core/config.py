@@ -36,6 +36,9 @@ else:
 
 # Loyalty / CRM Points & Discounts
 loyalty_config = yaml_config.get("loyalty", {})
+
+# Legal / GDPR Public Policies Config
+legal_config = yaml_config.get("legal", {}) or {}
 default_redemption_tiers: List[Dict[str, Any]] = [
     {
         "code": "TIER_500_5PCT",
@@ -225,6 +228,18 @@ class Settings(BaseSettings):
     LOYALTY_REDEMPTION_TIERS: list = validate_loyalty_tiers(
         loyalty_config.get("redemption_tiers", default_redemption_tiers)
     )
+
+    # Legal / GDPR Public Information Config
+    LEGAL_BUSINESS_NAME: str = str(legal_config.get("business_name", "La Triestina") or "La Triestina")
+    LEGAL_ENTITY_NAME: str = str(legal_config.get("legal_entity_name", "La Triestina") or "La Triestina")
+    LEGAL_VAT_NUMBER: str = str(legal_config.get("vat_number", "") or "")
+    LEGAL_REGISTERED_ADDRESS: str = str(legal_config.get("registered_address", "") or "")
+    LEGAL_STORE_ADDRESS: str = str(legal_config.get("store_address", "") or "")
+    LEGAL_PRIVACY_EMAIL: str = str(legal_config.get("privacy_email", "") or "")
+    LEGAL_PEC_EMAIL: str = str(legal_config.get("pec_email", "") or "")
+    LEGAL_SUPPORT_PHONE: str = str(legal_config.get("support_phone", "") or "")
+    LEGAL_WEBSITE_URL: str = str(legal_config.get("website_url", "") or "")
+    LEGAL_LAST_UPDATED: str = str(legal_config.get("last_updated", "2026-12-04") or "2026-12-04")
 
     class Config:
         env_file = ".env"

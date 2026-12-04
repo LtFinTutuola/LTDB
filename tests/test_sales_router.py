@@ -1018,3 +1018,60 @@ def test_active_chat_session_api_and_loading(db_session):
     assert "/api/v1/sales/chats/deactivate" in js_res.text
     assert "/activate" in js_res.text
 
+
+def test_vendite_work_panel_collapsible_and_resizable_ui(db_session):
+    """Verify the sales working area can be collapsed/expanded via matching top-right and top-left toggle buttons and freely resized up to the max width."""
+    client = TestClient(app)
+
+    # 1. HTML structure: top-right open toggle in page header + top-left close toggle inside work panel
+    page_res = client.get("/vendite")
+    assert page_res.status_code == 200
+    html = page_res.text
+
+    assert 'class="sales-page work-panel-collapsed"' in html
+    assert 'id="btn-open-work-panel"' in html
+    assert 'id="btn-close-work-panel"' in html
+    assert 'id="work-panel-topbar"' in html
+    assert 'id="work-panel-resizer"' in html
+    assert html.count('aria-controls="work-panel"') >= 2
+    assert 'class="work-panel-toggle-btn work-panel-toggle-btn--open"' in html
+    assert 'class="work-panel-toggle-btn work-panel-toggle-btn--close"' in html
+
+    # Both toggles live inside #work-panel-topbar
+    work_panel_idx = html.find('id="work-panel"')
+    open_btn_idx = html.find('id="btn-open-work-panel"')
+    close_btn_idx = html.find('id="btn-close-work-panel"')
+    assert open_btn_idx != -1 and work_panel_idx != -1 and close_btn_idx != -1
+    assert work_panel_idx < open_btn_idx < close_btn_idx
+
+    # 2. CSS rules for collapsed state (56px right gutter with 24px right margin & 40px header/topbar alignment with datepicker), borderless/transparent toggle
+    css_res = client.get("/static/css/sales_table.css")
+    assert css_res.status_code == 200
+    css = css_res.text
+    assert ".sales-page.work-panel-collapsed" in css
+    assert "grid-template-columns: minmax(0, 1fr) 56px;" in css
+    assert "padding: var(--space-md) var(--space-lg) 0 0;" in css
+    assert "min-height: 40px;" in css
+    assert "border: none;" in css
+    assert "background: transparent;" in css
+    assert ".work-panel__topbar" in css
+    assert ".work-panel-toggle-btn" in css
+    assert ".work-panel-toggle-btn--open" in css
+    assert ".sales-page.work-panel-collapsed .work-panel-toggle-btn--open" in css
+
+    # 3. JS controller for toggle, default collapsed unless previously left open, free resize up to max ratio, drag-to-collapse, persistence, and auto-open on context
+    js_res = client.get("/static/js/sales_page.js")
+    assert js_res.status_code == 200
+    js = js_res.text
+    assert "initWorkPanelController" in js
+    assert "setWorkPanelCollapsed" in js
+    assert "applyWorkPanelWidth" in js
+    assert "let savedCollapsed = true;" in js
+    assert "savedCollapsed = rawCollapsed !== 'false';" in js
+    assert "WORK_PANEL_MAX_RATIO = 0.75" in js
+    assert "WORK_PANEL_COLLAPSE_THRESHOLD" in js
+    assert "WORK_PANEL_COLLAPSED_STORAGE_KEY" in js
+    assert "WORK_PANEL_WIDTH_STORAGE_KEY" in js
+    assert "if (state.workPanelCollapsed)" in js
+
+

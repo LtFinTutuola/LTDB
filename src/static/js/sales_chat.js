@@ -753,43 +753,6 @@ export function initSalesChat(dom) {
     });
 
 
-    // Horizontal drag-to-resize for the side panel
-    const resizer = document.getElementById('work-panel-resizer');
-    const salesPage = dom.page || document.querySelector('.sales-page');
-    if (resizer && salesPage) {
-        const MIN_PANEL_WIDTH = 300;
-        const MAX_PANEL_RATIO = 0.75;
-
-        let isResizing = false;
-
-        const onMouseMove = (e) => {
-            if (!isResizing) return;
-            const pageRect = salesPage.getBoundingClientRect();
-            const maxPanelWidth = Math.floor(pageRect.width * MAX_PANEL_RATIO);
-            const desiredWidth = pageRect.right - e.clientX;
-            const clampedWidth = Math.min(Math.max(MIN_PANEL_WIDTH, desiredWidth), maxPanelWidth);
-            salesPage.style.setProperty('--work-panel-width', `${clampedWidth}px`);
-        };
-
-        const onMouseUp = () => {
-            if (!isResizing) return;
-            isResizing = false;
-            resizer.classList.remove('is-resizing');
-            salesPage.classList.remove('is-resizing-panel');
-            window.removeEventListener('mousemove', onMouseMove);
-            window.removeEventListener('mouseup', onMouseUp);
-        };
-
-        resizer.addEventListener('mousedown', (e) => {
-            e.preventDefault();
-            isResizing = true;
-            resizer.classList.add('is-resizing');
-            salesPage.classList.add('is-resizing-panel');
-            window.addEventListener('mousemove', onMouseMove);
-            window.addEventListener('mouseup', onMouseUp);
-        });
-    }
-
     fetchChatSessions().then(() => {
         checkAndLoadActiveChat();
     });

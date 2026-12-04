@@ -61,3 +61,14 @@ loyalty:
     button_label: Sconto 20% max 100€
     display_text: Sconto 20% (fino a 100 €)
     active: true
+legal:
+  business_name: La Triestina
+  legal_entity_name: La Triestina
+  vat_number: ""
+  registered_address: ""
+  store_address: ""
+  privacy_email: ""
+  pec_email: ""
+  support_phone: ""
+  website_url: ""
+  last_updated: "2026-12-04"

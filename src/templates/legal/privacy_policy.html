@@ -1,0 +1,421 @@
+{% extends "legal/legal_base.html" %}
+
+{% block legal_content %}
+<header class="legal-hero">
+  <span class="legal-badge">Regolamento (UE) 2016/679 (GDPR) — Artt. 13 e 14</span>
+  <h1 class="legal-title">Informativa sul Trattamento dei Dati Personali (Privacy Policy)</h1>
+  <p class="legal-subtitle">
+    Informativa resa agli utenti e ai clienti di <strong>{{ controller.business_name }}</strong> in relazione
+    all'iscrizione al Programma Fedeltà e all'utilizzo del canale di messaggistica <strong>WhatsApp Business</strong>.
+  </p>
+  <div class="legal-meta">
+    <span><strong>Ultimo aggiornamento:</strong> {{ controller.last_updated_display }}</span>
+    <span><strong>Ambito:</strong> Punto vendita &amp; WhatsApp Business Platform</span>
+  </div>
+</header>
+
+<nav class="legal-toc" aria-label="Indice dei contenuti">
+  <p class="legal-toc__title">Indice</p>
+  <ol class="legal-toc__list">
+    <li><a href="#titolare">Titolare del Trattamento</a></li>
+    <li><a href="#dati-trattati">Categorie di Dati Personali Trattati</a></li>
+    <li><a href="#finalita-basi">Finalità, Basi Giuridiche e Conferimento</a></li>
+    <li><a href="#whatsapp-business">Funzionamento del Canale WhatsApp Business</a></li>
+    <li><a href="#modalita-sicurezza">Modalità del Trattamento e Misure di Sicurezza</a></li>
+    <li><a href="#destinatari">Destinatari dei Dati e Trasferimenti Extra-UE</a></li>
+    <li><a href="#conservazione">Tempi di Conservazione (Data Retention)</a></li>
+    <li><a href="#minori">Limitazione per i Minori di 18 Anni</a></li>
+    <li><a href="#diritti">Diritti dell'Interessato e Reclamo al Garante</a></li>
+    <li><a href="#aggiornamenti">Aggiornamenti della Presente Informativa</a></li>
+  </ol>
+</nav>
+
+<section id="titolare" class="legal-section">
+  <h2>1. Titolare del Trattamento</h2>
+  <p>
+    Ai sensi degli artt. 13 e 14 del Regolamento (UE) 2016/679 («GDPR») e del D.Lgs. 196/2003 come modificato dal
+    D.Lgs. 101/2018 («Codice Privacy»), il Titolare del Trattamento dei dati personali raccolti presso il punto vendita
+    e attraverso l'applicazione WhatsApp Business è:
+  </p>
+  <div class="legal-controller-box">
+    <dl class="legal-controller-grid">
+      <div>
+        <dt>Titolare / Insegna</dt>
+        <dd>{{ controller.legal_entity_name }}{% if controller.legal_entity_name != controller.business_name %} ({{ controller.business_name }}){% endif %}</dd>
+      </div>
+      {% if controller.vat_number %}
+      <div>
+        <dt>Partita IVA / Codice Fiscale</dt>
+        <dd>{{ controller.vat_number }}</dd>
+      </div>
+      {% endif %}
+      {% if controller.registered_address %}
+      <div>
+        <dt>Sede Legale</dt>
+        <dd>{{ controller.registered_address }}</dd>
+      </div>
+      {% endif %}
+      {% if controller.store_address and controller.store_address != controller.registered_address %}
+      <div>
+        <dt>Punto Vendita</dt>
+        <dd>{{ controller.store_address }}</dd>
+      </div>
+      {% endif %}
+      {% if controller.privacy_email %}
+      <div>
+        <dt>Email Privacy</dt>
+        <dd><a href="mailto:{{ controller.privacy_email }}">{{ controller.privacy_email }}</a></dd>
+      </div>
+      {% endif %}
+      {% if controller.pec_email %}
+      <div>
+        <dt>PEC</dt>
+        <dd><a href="mailto:{{ controller.pec_email }}">{{ controller.pec_email }}</a></dd>
+      </div>
+      {% endif %}
+      {% if controller.support_phone %}
+      <div>
+        <dt>Telefono / Assistenza</dt>
+        <dd><a href="tel:{{ controller.support_phone }}">{{ controller.support_phone }}</a></dd>
+      </div>
+      {% endif %}
+      {% if controller.website_url %}
+      <div>
+        <dt>Sito Web</dt>
+        <dd><a href="{{ controller.website_url }}" rel="noopener noreferrer">{{ controller.website_url }}</a></dd>
+      </div>
+      {% endif %}
+      {% if not controller.privacy_email and not controller.pec_email and not controller.support_phone %}
+      <div>
+        <dt>Contatto diretto</dt>
+        <dd>Presso la cassa del punto vendita {{ controller.business_name }} o tramite il canale WhatsApp Business ufficiale</dd>
+      </div>
+      {% endif %}
+    </dl>
+  </div>
+  <p>
+    La presente informativa descrive in modo trasparente quali dati personali raccogliamo, come li utilizziamo, con chi
+    li condividiamo, per quanto tempo li conserviamo e come puoi esercitare i tuoi diritti — incluso il diritto alla
+    cancellazione integrale dei dati (<a href="{{ routes.data_deletion }}">Istruzioni per la Cancellazione Dati</a>).
+  </p>
+</section>
+
+<section id="dati-trattati" class="legal-section">
+  <h2>2. Categorie di Dati Personali Trattati</h2>
+  <p>
+    Nell'ambito del Programma Fedeltà e delle comunicazioni tramite WhatsApp Business, {{ controller.business_name }}
+    tratta esclusivamente i dati personali strettamente necessari alle finalità descritte al punto successivo, secondo
+    il principio di minimizzazione (Art. 5, par. 1, lett. c GDPR):
+  </p>
+  <div class="legal-table-wrap">
+    <table class="legal-table">
+      <thead>
+        <tr>
+          <th>Categoria</th>
+          <th>Dati raccolti</th>
+          <th>Origine del dato</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Dati di contatto e pre-registrazione</strong></td>
+          <td>Numero di telefono cellulare (normalizzato in formato numerico), token tecnico monouso di sessione per l'invio del modulo WhatsApp.</td>
+          <td>Comunicati verbalmente dal cliente in cassa all'avvio della registrazione.</td>
+        </tr>
+        <tr>
+          <td><strong>Dati anagrafici e di residenza</strong></td>
+          <td>Nome, cognome, data di nascita (necessaria per verificare la maggiore età &ge; {{ program.minimum_age_years }} anni e riconoscere il bonus compleanno), indirizzo di residenza o domicilio (via, CAP, città, utile anche per prevenire casi di omonimia in cassa).</td>
+          <td>Compilati direttamente dall'interessato tramite il modulo ufficiale <em>WhatsApp Flow</em>.</td>
+        </tr>
+        <tr>
+          <td><strong>Consensi e tracciabilità legale</strong></td>
+          <td>Data e ora (UTC) di accettazione dei <a href="{{ routes.terms_of_service }}">Termini di Servizio</a> e di presa visione della presente Privacy Policy; scelte facoltative relative a marketing diretto e profilazione; data e ora dell'ultimo aggiornamento dei consensi.</td>
+          <td>Registrati all'invio del modulo WhatsApp Flow o aggiornati su richiesta dell'interessato.</td>
+        </tr>
+        <tr>
+          <td><strong>Dati transazionali e fedeltà</strong></td>
+          <td>Data e importi degli acquisti e dei resi associati al profilo, articoli acquistati, saldo punti e registro cronologico immutabile dei movimenti punti (accrediti, bonus compleanno, riscatti, storni), sconti fedeltà maturati, disponibili o utilizzati.</td>
+          <td>Generati dalle transazioni effettuate presso il punto vendita e dall'interazione dell'utente con i pulsanti sconto su WhatsApp.</td>
+        </tr>
+        <tr>
+          <td><strong>Dati tecnici di messaggistica</strong></td>
+          <td>Identificativi tecnici univoci dei messaggi WhatsApp in ingresso (<code>wamid</code>) e stato di consegna tecnico delle notifiche di servizio.</td>
+          <td>Ricevuti dai webhook ufficiali della WhatsApp Business Cloud API di Meta.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="legal-callout legal-callout--success">
+    <p>
+      <strong>Dati che NON trattiamo:</strong> {{ controller.business_name }} non raccoglie né tratta categorie
+      particolari di dati personali ai sensi dell'Art. 9 GDPR (dati sanitari, opinioni politiche, convinzioni religiose,
+      dati biometrici o giudiziari), né raccoglie numeri di carte di pagamento o credenziali bancarie attraverso
+      WhatsApp.
+    </p>
+  </div>
+</section>
+
+<section id="finalita-basi" class="legal-section">
+  <h2>3. Finalità del Trattamento, Basi Giuridiche e Natura del Conferimento</h2>
+  <p>
+    Ogni trattamento è fondato su una base giuridica specifica prevista dall'Art. 6, par. 1 del GDPR:
+  </p>
+  <div class="legal-table-wrap">
+    <table class="legal-table">
+      <thead>
+        <tr>
+          <th>Finalità del trattamento</th>
+          <th>Base giuridica (GDPR)</th>
+          <th>Natura del conferimento</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>
+            <strong>A. Gestione del Programma Fedeltà e comunicazioni di servizio via WhatsApp</strong><br>
+            Iscrizione tramite WhatsApp Flow, identificazione in cassa, calcolo e accredito punti, applicazione del bonus
+            compleanno, invio del riepilogo punti post-acquisto, consultazione e attivazione in cassa degli sconti
+            fedeltà tramite pulsanti interattivi WhatsApp, assistenza clienti.
+          </td>
+          <td><strong>Art. 6, par. 1, lett. b)</strong><br>Esecuzione di un contratto di cui l'interessato è parte o di misure precontrattuali adottate su sua richiesta.</td>
+          <td><strong>Obbligatorio per aderire al programma.</strong> Il mancato conferimento impedisce l'iscrizione e la fruizione dei punti/sconti, ma non pregiudica in alcun modo la possibilità di effettuare acquisti in negozio come cliente occasionale.</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>B. Adempimenti fiscali, contabili e amministrativi</strong><br>
+            Registrazione contabile delle vendite, dei resi e degli sconti applicati in cassa, tenuta delle scritture
+            obbligatorie e riscontro a eventuali richieste delle autorità competenti.
+          </td>
+          <td><strong>Art. 6, par. 1, lett. c)</strong><br>Adempimento di un obbligo legale al quale è soggetto il Titolare del trattamento.</td>
+          <td><strong>Obbligatorio per legge</strong> in relazione alle operazioni di vendita effettuate.</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>C. Sicurezza tecnica, integrità del servizio e prevenzione abusi</strong><br>
+            Verifica crittografica (firma HMAC) delle comunicazioni webhook WhatsApp, prevenzione di elaborazioni
+            duplicate (deduplicazione <code>wamid</code>), prevenzione di utilizzi fraudolenti degli sconti e gestione
+            dell'integrità del database.
+          </td>
+          <td><strong>Art. 6, par. 1, lett. f)</strong><br>Legittimo interesse del Titolare alla sicurezza dei propri sistemi informatici e alla correttezza del programma fedeltà.</td>
+          <td>Trattamento tecnico necessario al funzionamento sicuro della piattaforma.</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>D. Marketing diretto e comunicazioni promozionali</strong><br>
+            Invio di novità, promozioni, iniziative commerciali ed eventi del punto vendita tramite WhatsApp o altri
+            canali di contatto associati al profilo.
+          </td>
+          <td><strong>Art. 6, par. 1, lett. a)</strong><br>Consenso libero, specifico, informato e inequivocabile dell'interessato.</td>
+          <td><strong>Totalmente facoltativo.</strong> Il mancato consenso o la sua revoca successiva non limitano né compromettono la partecipazione al Programma Fedeltà.</td>
+        </tr>
+        <tr>
+          <td>
+            <strong>E. Profilazione commerciale e offerte personalizzate</strong><br>
+            Analisi delle abitudini di acquisto e delle preferenze merceologiche al fine di proporre promozioni,
+            iniziative e suggerimenti mirati.
+          </td>
+          <td><strong>Art. 6, par. 1, lett. a)</strong><br>Consenso libero, specifico, informato e inequivocabile dell'interessato.</td>
+          <td><strong>Totalmente facoltativo e separato</strong> dal consenso marketing e dall'iscrizione al Programma Fedeltà; revocabile in ogni momento.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="whatsapp-business" class="legal-section">
+  <h2>4. Come Utilizziamo WhatsApp Business</h2>
+  <p>
+    La nostra integrazione con la <strong>WhatsApp Business Platform (Cloud API)</strong> è progettata per offrire
+    un'esperienza fedeltà completamente digitale e senza tessere fisiche:
+  </p>
+  <ul>
+    <li>
+      <strong>Modulo di registrazione (WhatsApp Flow):</strong> quando richiedi in cassa di iscriverti al Programma
+      Fedeltà, il sistema invia al numero da te fornito un messaggio ufficiale contenente il modulo guidato di
+      registrazione. L'attivazione del profilo avviene solo dopo la compilazione volontaria dei campi e l'accettazione
+      espressa dei Termini di Servizio.
+    </li>
+    <li>
+      <strong>Riepilogo punti post-acquisto:</strong> alla chiusura di ogni transazione associata al tuo profilo,
+      riceverai un messaggio di servizio con il tuo saldo punti aggiornato e il pulsante <em>«Mostra i miei sconti»</em>.
+    </li>
+    <li>
+      <strong>Attivazione sconti su tua iniziativa:</strong> toccando <em>«Mostra i miei sconti»</em> riceverai
+      l'elenco degli sconti che hai sbloccato e potrai attivare uno sconto direttamente durante l'acquisto in cassa
+      toccando il relativo pulsante interattivo.
+    </li>
+    <li>
+      <strong>Nessun messaggio non richiesto:</strong> salvo il tuo consenso espresso al marketing diretto, riceverai
+      esclusivamente messaggi transazionali/di servizio direttamente collegati alle tue richieste o ai tuoi acquisti in
+      negozio.
+    </li>
+  </ul>
+</section>
+
+<section id="modalita-sicurezza" class="legal-section">
+  <h2>5. Modalità del Trattamento e Misure di Sicurezza</h2>
+  <p>
+    I dati personali sono trattati prevalentemente con strumenti elettronici e informatici nel pieno rispetto delle
+    misure tecniche e organizzative adeguate ai sensi dell'Art. 32 GDPR:
+  </p>
+  <ul>
+    <li>
+      <strong>Controllo degli accessi basato sui ruoli (RBAC):</strong> l'accesso all'anagrafica clienti e alle funzioni
+      di gestione dei profili è protetto da autenticazione nominativa e limitato esclusivamente al personale di cassa e
+      agli amministratori appositamente autorizzati e istruiti.
+    </li>
+    <li>
+      <strong>Integrità delle comunicazioni webhook:</strong> tutte le notifiche in ingresso dalla WhatsApp Business
+      Cloud API vengono autenticate mediante verifica crittografica della firma HMAC-SHA256 prima di qualsiasi
+      elaborazione.
+    </li>
+    <li>
+      <strong>Pulizia automatica dei dati sui fogli di cassa:</strong> qualora il numero di telefono venga inserito sul
+      foglio operativo di cassa per associare una vendita, il sistema provvede alla rimozione automatica del riferimento
+      telefonico dal foglio di lavoro non appena la transazione viene chiusa.
+    </li>
+    <li>
+      <strong>Assenza di decisioni unicamente automatizzate (Art. 22 GDPR):</strong> non sottoponiamo gli interessati ad
+      alcun processo decisionale unicamente automatizzato che produca effetti giuridici o incida in modo analogo
+      significativamente sulla loro persona.
+    </li>
+  </ul>
+</section>
+
+<section id="destinatari" class="legal-section">
+  <h2>6. Destinatari dei Dati e Trasferimenti verso Paesi Terzi</h2>
+  <p>
+    I tuoi dati personali <strong>non vengono mai venduti, affittati né ceduti a terzi</strong> per finalità
+    commerciali o pubblicitarie di terze parti. I dati possono essere resi accessibili esclusivamente ai seguenti
+    soggetti, nei limiti strettamente necessari alle finalità indicate:
+  </p>
+  <ul>
+    <li>
+      <strong>Personale interno autorizzato</strong> al trattamento da parte del Titolare (addetti alla cassa,
+      amministratori di negozio), vincolato a riservatezza.
+    </li>
+    <li>
+      <strong>Meta Platforms Ireland Limited</strong> (4 Grand Canal Square, Grand Canal Harbour, Dublino 2, Irlanda) e,
+      quale sub-responsabile infrastrutturale, <strong>Meta Platforms, Inc.</strong> (Menlo Park, California, USA), per
+      la fornitura tecnica del servizio <em>WhatsApp Business Platform / Cloud API</em>. In relazione agli eventuali
+      trasferimenti di dati verso gli Stati Uniti, il trattamento avviene nel rispetto del Capo V del GDPR sulla base
+      della decisione di adeguatezza <em>EU-U.S. Data Privacy Framework</em> e/o delle <em>Clausole Contrattuali
+      Standard (SCC)</em> approvate dalla Commissione Europea.
+    </li>
+    <li>
+      <strong>Fornitori tecnici IT e consulenti amministrativo-fiscali</strong> nominati, ove applicabile, Responsabili
+      del Trattamento ai sensi dell'Art. 28 GDPR.
+    </li>
+    <li>
+      <strong>Autorità giudiziarie, fiscali o di vigilanza</strong> nei soli casi in cui la comunicazione sia imposta da
+      una norma di legge o da un provvedimento vincolante.
+    </li>
+  </ul>
+</section>
+
+<section id="conservazione" class="legal-section">
+  <h2>7. Tempi di Conservazione dei Dati (Data Retention)</h2>
+  <p>
+    In conformità al principio di limitazione della conservazione (Art. 5, par. 1, lett. e GDPR), i dati sono
+    conservati per il solo tempo strettamente necessario al conseguimento delle finalità per cui sono raccolti, mediante
+    meccanismi automatici di manutenzione periodica:
+  </p>
+  <div class="legal-table-wrap">
+    <table class="legal-table">
+      <thead>
+        <tr>
+          <th>Tipologia di dato / stato del profilo</th>
+          <th>Periodo di conservazione</th>
+          <th>Azione alla scadenza</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Pre-registrazioni non completate</strong> (<code>PENDING_ONBOARDING</code>)</td>
+          <td><strong>{{ program.onboarding_ttl_hours }} ore</strong> dall'avvio della registrazione in cassa.</td>
+          <td><strong>Cancellazione definitiva automatica</strong> (<em>hard delete</em>) del record cliente e dei movimenti provvisori, con scollegamento delle vendite associate.</td>
+        </tr>
+        <tr>
+          <td><strong>Profilo Fedeltà attivo</strong> (<code>ACTIVE</code>)</td>
+          <td><strong>{{ program.retention_months }} mesi</strong>{% if program.retention_years %} ({{ program.retention_years }} anni){% endif %} a scorrimento dalla data dell'ultimo acquisto registrato.</td>
+          <td>In assenza di acquisti nel periodo indicato, il profilo passa allo stato inattivo (<code>INACTIVE_EXPIRED</code>) e viene destinato alla cancellazione/anonimizzazione.</td>
+        </tr>
+        <tr>
+          <td><strong>Consensi marketing e profilazione</strong></td>
+          <td>Fino a revoca espressa del consenso (e comunque non oltre i limiti di legge e la durata attiva del profilo).</td>
+          <td>Cessazione immediata delle attività promozionali o di profilazione.</td>
+        </tr>
+        <tr>
+          <td><strong>Numero di telefono sui fogli operativi di cassa</strong></td>
+          <td>Solo per la durata della transazione aperta (e comunque non oltre <strong>{{ program.excel_retention_days }} giorni</strong> sui file operativi).</td>
+          <td>Rimozione automatica del numero di telefono dal foglio operativo alla chiusura della vendita.</td>
+        </tr>
+        <tr>
+          <td><strong>Identificativi tecnici messaggi WhatsApp</strong> (<code>wamid</code>)</td>
+          <td><strong>{{ program.wamid_dedup_days }} giorni</strong> dalla ricezione del messaggio.</td>
+          <td>Eliminazione automatica definitiva dal registro tecnico di deduplicazione.</td>
+        </tr>
+        <tr>
+          <td><strong>Dati contabili e fiscali delle vendite</strong></td>
+          <td><strong>{{ program.fiscal_retention_years }} anni</strong> ai sensi dell'art. 2220 del Codice Civile e della normativa tributaria.</td>
+          <td>In caso di esercizio del Diritto all'Oblio prima della scadenza fiscale, i dati contabili vengono conservati esclusivamente in forma anonima e non più riconducibile all'interessato.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="minori" class="legal-section">
+  <h2>8. Trattamento dei Dati di Minori</h2>
+  <p>
+    L'iscrizione al Programma Fedeltà e l'utilizzo del servizio WhatsApp Business di {{ controller.business_name }} sono
+    riservati esclusivamente a persone fisiche che abbiano compiuto almeno <strong>{{ program.minimum_age_years }} anni
+    di età</strong>. La maggiore età è verificata tecnicamente tramite la data di nascita inserita nel modulo di
+    registrazione; eventuali richieste provenienti da soggetti minorenni vengono automaticamente rifiutate.
+  </p>
+</section>
+
+<section id="diritti" class="legal-section">
+  <h2>9. Diritti dell'Interessato e Modalità di Esercizio</h2>
+  <p>
+    In qualità di interessato, hai il diritto di esercitare gratuitamente e in qualsiasi momento i diritti previsti dagli
+    artt. 15–22 del GDPR:
+  </p>
+  <ul>
+    <li><strong>Diritto di accesso (Art. 15):</strong> ottenere conferma dell'esistenza di dati che ti riguardano, conoscerne il contenuto, l'origine, il saldo punti e riceverne copia.</li>
+    <li><strong>Diritto di rettifica (Art. 16):</strong> ottenere l'aggiornamento o la correzione dei tuoi dati anagrafici, dell'indirizzo o del numero di telefono.</li>
+    <li><strong>Diritto alla cancellazione / Diritto all'Oblio (Art. 17):</strong> ottenere la cancellazione e l'anonimizzazione irreversibile del tuo profilo fedeltà.</li>
+    <li><strong>Diritto di limitazione del trattamento (Art. 18):</strong> ottenere il blocco temporaneo del trattamento nei casi previsti dalla legge.</li>
+    <li><strong>Diritto alla portabilità dei dati (Art. 20):</strong> ricevere in formato strutturato, di uso comune e leggibile da dispositivo automatico i dati forniti sulla base del contratto o del consenso.</li>
+    <li><strong>Diritto di opposizione (Art. 21):</strong> opporti in qualsiasi momento al trattamento basato sul legittimo interesse o effettuato per finalità di marketing diretto e profilazione.</li>
+    <li><strong>Diritto di revoca del consenso (Art. 7, par. 3):</strong> revocare in qualsiasi momento i consensi marketing e/o profilazione, senza pregiudicare la liceità del trattamento basato sul consenso prestato prima della revoca.</li>
+    <li>
+      <strong>Diritto di proporre reclamo (Art. 77):</strong> qualora ritenga che il trattamento violi il GDPR, hai il
+      diritto di proporre reclamo all'Autorità di controllo competente — in Italia il
+      <strong>Garante per la protezione dei dati personali</strong> (Piazza Venezia 11, 00187 Roma —
+      <a href="https://www.garanteprivacy.it" target="_blank" rel="noopener noreferrer">www.garanteprivacy.it</a>) —
+      oppure di adire le opportune sedi giudiziarie (Art. 79 GDPR).
+    </li>
+  </ul>
+  <div class="legal-callout">
+    <p>
+      <strong>Vuoi richiedere la cancellazione o l'anonimizzazione dei tuoi dati?</strong><br>
+      Consulta la pagina dedicata <a href="{{ routes.data_deletion }}"><strong>Istruzioni per la Cancellazione dei Dati
+      Personali</strong></a> con la procedura passo-passo e tutti i canali di contatto disponibili. Le richieste vengono
+      evase senza ingiustificato ritardo e comunque entro <strong>{{ program.gdpr_response_days }} giorni</strong> dalla
+      ricezione (Art. 12, par. 3 GDPR).
+    </p>
+  </div>
+</section>
+
+<section id="aggiornamenti" class="legal-section">
+  <h2>10. Aggiornamenti della Presente Informativa</h2>
+  <p>
+    La presente Informativa Privacy può essere soggetta ad aggiornamenti periodici in conseguenza di modifiche normative,
+    tecniche o organizzative del servizio. La versione aggiornata è sempre pubblicamente consultabile su questa pagina
+    senza necessità di autenticazione, con chiara indicazione della data di ultimo aggiornamento
+    (<strong>{{ controller.last_updated_display }}</strong>).
+  </p>
+</section>
+{% endblock %}
+

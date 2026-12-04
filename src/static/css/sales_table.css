@@ -7,6 +7,7 @@
     min-height: 0;
     background: var(--bg-app);
     overflow: hidden;
+    transition: grid-template-columns 0.28s cubic-bezier(0.25, 0.1, 0.25, 1);
 }
 
 .sales-page__main {
@@ -53,7 +54,7 @@
     align-items: center;
     flex-shrink: 0;
     width: 100%;
-    min-height: 32px;
+    min-height: 40px;
 }
 
 .sales-page__header-left {
@@ -1009,7 +1010,55 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    min-width: 0;
     overflow: hidden;
+    transition: opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.work-panel__topbar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+    padding: var(--space-md) var(--space-md) 0 var(--space-md);
+    min-height: 40px;
+    flex-shrink: 0;
+}
+
+.work-panel__topbar #work-panel-tabs {
+    min-width: 0;
+    flex: 1;
+    overflow-x: auto;
+}
+
+.work-panel-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 8px 0 0 0;
+    border-radius: var(--radius-sm, 8px);
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color var(--transition-fast);
+}
+
+.work-panel-toggle-btn:hover {
+    color: var(--text-primary);
+    background: transparent;
+    border: none;
+}
+
+.work-panel-toggle-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.work-panel-toggle-btn--open {
+    display: none;
 }
 
 .work-panel__resizer {
@@ -1032,6 +1081,37 @@
 .sales-page.is-resizing-panel {
     user-select: none;
     cursor: col-resize;
+    transition: none !important;
+}
+
+.sales-page.is-resizing-panel .sales-page__panel {
+    transition: none !important;
+}
+
+@media (min-width: 769px) {
+    .sales-page.work-panel-collapsed {
+        grid-template-columns: minmax(0, 1fr) 56px;
+    }
+
+    .sales-page.work-panel-collapsed .sales-page__panel {
+        border-left-color: transparent;
+    }
+
+    .sales-page.work-panel-collapsed .work-panel__resizer,
+    .sales-page.work-panel-collapsed .work-panel__body,
+    .sales-page.work-panel-collapsed #work-panel-tabs,
+    .sales-page.work-panel-collapsed .work-panel-toggle-btn--close {
+        display: none !important;
+    }
+
+    .sales-page.work-panel-collapsed .work-panel__topbar {
+        justify-content: flex-end;
+        padding: var(--space-md) var(--space-lg) 0 0;
+    }
+
+    .sales-page.work-panel-collapsed .work-panel-toggle-btn--open {
+        display: inline-flex;
+    }
 }
 
 .work-panel__header {
@@ -1137,7 +1217,7 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-sm);
-    padding: var(--space-md) var(--space-md) 0 var(--space-md);
+    padding: var(--space-sm) var(--space-md) 0 var(--space-md);
     min-height: 48px;
     border: none;
     border-bottom: none;
@@ -1937,6 +2017,7 @@
 
 /* Desktop/Tablet: hide mobile controls & show desktop elements */
 @media (min-width: 769px) {
+
     .btn-mobile-gemini-trigger,
     .mobile-panel-topbar,
     .mobile-panel-backdrop,
@@ -1956,6 +2037,7 @@
 
 /* Mobile (phones) */
 @media (max-width: 768px) {
+
     .sales-desktop-tabs,
     .sales-table--desktop {
         display: none !important;
@@ -2183,8 +2265,18 @@
         transform: translateX(0);
     }
 
-    .work-panel__resizer {
+    .work-panel__resizer,
+    .work-panel-toggle-btn {
         display: none !important;
+    }
+
+    .work-panel__topbar {
+        padding: 0;
+        min-height: 0;
+    }
+
+    .work-panel__topbar #work-panel-tabs {
+        padding: var(--space-sm) var(--space-md) 0 var(--space-md);
     }
 
     .mobile-panel-topbar {

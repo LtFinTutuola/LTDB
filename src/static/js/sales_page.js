@@ -52,7 +52,16 @@ const state = {
         target_open_tx_id: '',
     },
     linkingOrphanSaleId: null,
+    workPanelCollapsed: true,
+    workPanelWidth: 380,
 };
+
+const WORK_PANEL_DEFAULT_WIDTH = 380;
+const WORK_PANEL_MIN_WIDTH = 240;
+const WORK_PANEL_COLLAPSE_THRESHOLD = 140;
+const WORK_PANEL_MAX_RATIO = 0.75;
+const WORK_PANEL_COLLAPSED_STORAGE_KEY = 'ltdb_sales_work_panel_collapsed';
+const WORK_PANEL_WIDTH_STORAGE_KEY = 'ltdb_sales_work_panel_width';
 
 function showSalesToast(message, type = 'success') {
     if (typeof document === 'undefined' || !document.body) return;
@@ -270,11 +279,11 @@ const dom = {
     tabContext: document.getElementById('tab-context'),
     tabContextTitle: document.getElementById('tab-context-title'),
     btnCloseContext: document.getElementById('btn-close-context'),
-    
+
     panelChat: document.getElementById('panel-chat'),
     panelSearch: document.getElementById('panel-search'),
     panelDetail: document.getElementById('panel-detail'),
-    
+
     chatMessages: document.getElementById('chat-messages'),
     chatInput: document.getElementById('chat-input'),
     btnChatSend: document.getElementById('btn-chat-send'),
@@ -282,12 +291,15 @@ const dom = {
     reconPromptInput: document.getElementById('recon-prompt-input'),
     btnReconSearch: document.getElementById('btn-recon-search'),
     candidatesContainer: document.getElementById('candidates-container'),
-    
+
     detailContainer: document.getElementById('detail-container'),
     substitutesSection: document.getElementById('substitutes-section'),
     substitutesContainer: document.getElementById('substitutes-container'),
-    
+
     page: document.querySelector('.sales-page'),
+    workPanelResizer: document.getElementById('work-panel-resizer'),
+    btnOpenWorkPanel: document.getElementById('btn-open-work-panel'),
+    btnCloseWorkPanel: document.getElementById('btn-close-work-panel'),
     btnMobileOpenGemini: document.getElementById('btn-mobile-open-gemini'),
     btnMobileBackToTable: document.getElementById('btn-mobile-back-to-table')
 };
@@ -319,14 +331,14 @@ function init() {
             fetchHistoricalSales(dom.datePicker.value);
         }
     });
-    
+
     const mainTabs = document.querySelectorAll('.sales-page__header-left .tab');
     mainTabs.forEach(tab => {
         tab.addEventListener('click', () => {
             mainTabs.forEach(t => t.classList.remove('active'));
             tab.classList.add('active');
             if (dom.page) dom.page.classList.remove('mobile-panel-open');
-            
+
             const target = tab.dataset.tab;
             if (target === 'sales') {
                 if (dom.statsView) dom.statsView.style.display = 'none';
@@ -400,11 +412,14 @@ function init() {
 
     document.addEventListener('keydown', handleKeyNav);
 
+    // Init collapsible & resizable desktop work panel
+    initWorkPanelController();
+
     // Init chat
     initSalesChat(dom);
 
     fetchDailySales(dom.datePicker.value);
-    
+
     // Adaptive auto-refresh: 2s when any transaction on screen has an open redemption window, 5s otherwise
     let lastSilentPollAt = Date.now();
     setInterval(() => {
@@ -417,7 +432,7 @@ function init() {
             fetchDailySales(dom.datePicker.value, true);
         }
     }, 1000);
-    
+
     // Poll sync status
     setInterval(updateSyncStatus, 5000);
     updateSyncStatus();
@@ -473,7 +488,7 @@ async function fetchDailySales(dateStr, silent = false) {
                 state.sales = res.data;
                 renderTable();
             }
-            
+
             if (silent && state.sales.length > oldLength) {
                 // Scroll to bottom when new records arrive
                 const container = document.querySelector('.sales-page__table-container');
@@ -722,10 +737,10 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
     const discountChipHtml =
         !isPendingId && discAmt > 0
             ? `<span class="tx-mini-badge tx-mini-badge--discount" title="${_esc(
-                  tx.discount_display_text
-                      ? `${tx.discount_display_text} (-€ ${discAmt.toFixed(2)})`
-                      : 'Sconto punti applicato'
-              )}">🎁 -€ ${discAmt.toFixed(2)}</span>`
+                tx.discount_display_text
+                    ? `${tx.discount_display_text} (-€ ${discAmt.toFixed(2)})`
+                    : 'Sconto punti applicato'
+            )}">🎁 -€ ${discAmt.toFixed(2)}</span>`
             : '';
 
     const usaScontiChipHtml =
@@ -807,11 +822,10 @@ function buildOpenTransactionActionRow(sale, spanInfo, colSpan) {
                     <span class="tx-open-actions-bar__meta">${rowCount} ${rowCount === 1 ? 'riga' : 'righe'} · € ${netStr}</span>
                 </div>
                 <div class="tx-open-actions-bar__buttons">
-                    ${
-                        canDetach
-                            ? `<button type="button" class="btn-detach-tx-row" title="Rimuove l'ultima riga dalla transazione in corso trasformandola in vendita separata">✂ Separa transazione</button>`
-                            : ''
-                    }
+                    ${canDetach
+            ? `<button type="button" class="btn-detach-tx-row" title="Rimuove l'ultima riga dalla transazione in corso trasformandola in vendita separata">✂ Separa transazione</button>`
+            : ''
+        }
                     <button type="button" class="btn-close-tx-window" title="Chiude la finestra sconto, contabilizza i punti, invia il riepilogo WhatsApp e pulisce i dati su Excel">✓ Chiudi transazione</button>
                 </div>
             </div>
@@ -1120,7 +1134,7 @@ function renderTable() {
             if (selectionStart !== null && selectionEnd !== null && 'setSelectionRange' in targetInlineInput) {
                 try {
                     targetInlineInput.setSelectionRange(selectionStart, selectionEnd);
-                } catch (_) {}
+                } catch (_) { }
             }
         }
     }
@@ -1131,7 +1145,7 @@ function renderTable() {
         if (selectionStart !== null && selectionEnd !== null && 'setSelectionRange' in activeEl) {
             try {
                 activeEl.setSelectionRange(selectionStart, selectionEnd);
-            } catch (_) {}
+            } catch (_) { }
         }
     }
 }
@@ -1536,7 +1550,7 @@ function appendInlineSaleEntryRow() {
                 <td colspan="12">
                     <button type="button" id="btn-open-inline-sale-row" class="btn-open-inline-sale" title="Apre una riga editabile stile Excel (oppure premi ↓ dall'ultima riga)">
                         <span>＋</span>
-                        <span>Aggiungi vendita / reso (stile Excel)</span>
+                        <span>Aggiungi vendita o reso</span>
                     </button>
                 </td>
             `;
@@ -1767,7 +1781,7 @@ function renderDesktopReconCell(td, sale) {
             : ``;
 
         container.innerHTML = photoHtml;
-        
+
         container.onclick = (e) => {
             if (sale.photo_url) {
                 openImageModal(sale.photo_url);
@@ -1803,7 +1817,7 @@ function renderDesktopReconCell(td, sale) {
                 if (!isNaN(idx)) setActiveCell(idx, articleCol, true, true);
             }
         };
-        
+
         container.appendChild(btn);
     }
     td.appendChild(container);
@@ -2025,7 +2039,7 @@ function switchTab(mode) {
     dom.panelDetail.classList.remove('active');
     dom.tabChat.classList.remove('active');
     dom.tabContext.classList.remove('active');
-    
+
     if (mode === 'chat') {
         dom.panelChat.classList.add('active');
         dom.tabChat.classList.add('active');
@@ -2038,15 +2052,167 @@ function switchTab(mode) {
     }
 }
 
+function getMaxWorkPanelWidth() {
+    if (!dom.page) return 720;
+    const pageRect = dom.page.getBoundingClientRect();
+    if (!pageRect.width) return 720;
+    return Math.floor(pageRect.width * WORK_PANEL_MAX_RATIO);
+}
+
+function applyWorkPanelWidth(widthPx, { persist = true } = {}) {
+    if (!dom.page) return;
+    const maxWidth = getMaxWorkPanelWidth();
+    const minWidth = Math.min(WORK_PANEL_MIN_WIDTH, maxWidth);
+    const clampedWidth = Math.min(Math.max(minWidth, Math.round(widthPx)), maxWidth);
+    state.workPanelWidth = clampedWidth;
+    dom.page.style.setProperty('--work-panel-width', `${clampedWidth}px`);
+    if (persist) {
+        try {
+            window.localStorage.setItem(WORK_PANEL_WIDTH_STORAGE_KEY, String(clampedWidth));
+        } catch (_) { /* ignore storage errors */ }
+    }
+}
+
+function setWorkPanelCollapsed(collapsed, { persist = true } = {}) {
+    if (!dom.page) return;
+    const isCollapsed = Boolean(collapsed);
+    state.workPanelCollapsed = isCollapsed;
+    dom.page.classList.toggle('work-panel-collapsed', isCollapsed);
+
+    if (!isCollapsed) {
+        applyWorkPanelWidth(state.workPanelWidth || WORK_PANEL_DEFAULT_WIDTH, { persist: false });
+    }
+
+    if (dom.btnOpenWorkPanel) {
+        dom.btnOpenWorkPanel.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+    }
+    if (dom.btnCloseWorkPanel) {
+        dom.btnCloseWorkPanel.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+    }
+
+    if (persist) {
+        try {
+            window.localStorage.setItem(WORK_PANEL_COLLAPSED_STORAGE_KEY, isCollapsed ? 'true' : 'false');
+        } catch (_) { /* ignore storage errors */ }
+    }
+}
+
+function initWorkPanelController() {
+    if (!dom.page) return;
+
+    // Restore persisted width & collapsed state (default: collapsed unless left open previously)
+    let savedWidth = WORK_PANEL_DEFAULT_WIDTH;
+    let savedCollapsed = true;
+    try {
+        const rawWidth = window.localStorage.getItem(WORK_PANEL_WIDTH_STORAGE_KEY);
+        if (rawWidth) {
+            const parsed = parseInt(rawWidth, 10);
+            if (!isNaN(parsed) && parsed >= WORK_PANEL_MIN_WIDTH) {
+                savedWidth = parsed;
+            }
+        }
+        const rawCollapsed = window.localStorage.getItem(WORK_PANEL_COLLAPSED_STORAGE_KEY);
+        if (rawCollapsed !== null) {
+            savedCollapsed = rawCollapsed !== 'false';
+        }
+    } catch (_) { /* ignore storage errors */ }
+
+    dom.page.classList.add('is-resizing-panel');
+    applyWorkPanelWidth(savedWidth, { persist: false });
+    setWorkPanelCollapsed(savedCollapsed, { persist: false });
+    requestAnimationFrame(() => {
+        if (dom.page) dom.page.classList.remove('is-resizing-panel');
+    });
+
+    if (dom.btnOpenWorkPanel) {
+        dom.btnOpenWorkPanel.addEventListener('click', () => {
+            setWorkPanelCollapsed(false);
+        });
+    }
+
+    if (dom.btnCloseWorkPanel) {
+        dom.btnCloseWorkPanel.addEventListener('click', () => {
+            setWorkPanelCollapsed(true);
+        });
+    }
+
+    // Horizontal drag-to-resize (freely resizable up to MAX_RATIO, drag past threshold collapses)
+    const resizer = dom.workPanelResizer;
+    if (resizer) {
+        let isResizing = false;
+        let dragWillCollapse = false;
+
+        const onMouseMove = (e) => {
+            if (!isResizing) return;
+            const pageRect = dom.page.getBoundingClientRect();
+            const maxPanelWidth = Math.floor(pageRect.width * WORK_PANEL_MAX_RATIO);
+            const desiredWidth = pageRect.right - e.clientX;
+
+            if (desiredWidth < WORK_PANEL_COLLAPSE_THRESHOLD) {
+                dragWillCollapse = true;
+                dom.page.style.setProperty('--work-panel-width', '0px');
+                return;
+            }
+
+            dragWillCollapse = false;
+            const minWidth = Math.min(WORK_PANEL_MIN_WIDTH, maxPanelWidth);
+            const clampedWidth = Math.min(Math.max(minWidth, Math.round(desiredWidth)), maxPanelWidth);
+            state.workPanelWidth = clampedWidth;
+            dom.page.style.setProperty('--work-panel-width', `${clampedWidth}px`);
+        };
+
+        const onMouseUp = () => {
+            if (!isResizing) return;
+            isResizing = false;
+            resizer.classList.remove('is-resizing');
+            dom.page.classList.remove('is-resizing-panel');
+            window.removeEventListener('mousemove', onMouseMove);
+            window.removeEventListener('mouseup', onMouseUp);
+
+            if (dragWillCollapse) {
+                setWorkPanelCollapsed(true);
+            } else {
+                applyWorkPanelWidth(state.workPanelWidth, { persist: true });
+            }
+        };
+
+        resizer.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            isResizing = true;
+            dragWillCollapse = false;
+            resizer.classList.add('is-resizing');
+            dom.page.classList.add('is-resizing-panel');
+            window.addEventListener('mousemove', onMouseMove);
+            window.addEventListener('mouseup', onMouseUp);
+        });
+
+        resizer.addEventListener('dblclick', () => {
+            applyWorkPanelWidth(WORK_PANEL_DEFAULT_WIDTH, { persist: true });
+            if (state.workPanelCollapsed) {
+                setWorkPanelCollapsed(false);
+            }
+        });
+    }
+
+    window.addEventListener('resize', () => {
+        if (!isMobileLayout() && !state.workPanelCollapsed) {
+            applyWorkPanelWidth(state.workPanelWidth, { persist: false });
+        }
+    });
+}
+
 function openContextTab(sale) {
     dom.workPanelTabs.style.display = 'flex';
     state.activeSaleId = sale.id;
+    if (state.workPanelCollapsed) {
+        setWorkPanelCollapsed(false);
+    }
     if (dom.page) dom.page.classList.add('mobile-panel-open');
-    
+
     if (sale.status === 'ORPHAN') {
         dom.tabContextTitle.textContent = 'Ricerca Articolo';
         switchTab('search');
-        
+
         dom.candidatesContainer.innerHTML = '';
         const defaultVal = sale.raw_article_code || '';
         dom.reconPromptInput.value = defaultVal;
@@ -2077,17 +2243,17 @@ function closeContextTab() {
 async function fetchAndRenderSaleDetail(saleId) {
     dom.detailContainer.innerHTML = '<span class="spinner"></span> Caricamento dettagli...';
     dom.substitutesSection.style.display = 'none';
-    
+
     try {
         const res = await fetch(`/api/v1/excel-synchronization/sale-detail/${saleId}`).then(r => r.json());
-        
-        const photoHtml = res.photo_url 
+
+        const photoHtml = res.photo_url
             ? `<img src="${res.photo_url}" class="detail-card__img" alt="Foto" onclick="openImageModal(this.src)">`
             : `<div class="detail-card__img" style="display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12px;">No Img</div>`;
-            
+
         const invBadgeClass = res.inventory > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
         const invText = res.inventory > 0 ? `In Giacenza (${res.inventory})` : `Esaurito (0)`;
-        
+
         dom.detailContainer.innerHTML = `
             <div class="detail-card">
                 <div class="detail-card__header">
@@ -2100,11 +2266,11 @@ async function fetchAndRenderSaleDetail(saleId) {
                 </div>
             </div>
         `;
-        
+
         if (res.inventory === 0) {
             fetchSubstitutes(res.blueprint_id);
         }
-        
+
     } catch (err) {
         dom.detailContainer.innerHTML = `<div style="color:var(--error);">Errore nel caricamento del dettaglio</div>`;
     }
@@ -2112,7 +2278,7 @@ async function fetchAndRenderSaleDetail(saleId) {
 
 async function fetchSubstitutes(blueprintId) {
     dom.substitutesSection.style.display = 'none';
-    
+
     // Using semantic search with in_stock_only=true, passing the name or id would require a small trick.
     // For mock/fast, we just do a semantic search for the ID or something basic. 
     // Wait, semantic search takes natural language. We could just search for a generic term or we need to pass a good query.
@@ -2120,15 +2286,15 @@ async function fetchSubstitutes(blueprintId) {
     // Or we can just call semantic search with query="borse simili"
     try {
         const payload = {
-            query: "sostituti simili", 
+            query: "sostituti simili",
             in_stock_only: true
         };
         const res = await fetch(`/api/v1/catalog/search/semantic`, {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         }).then(r => r.json());
-        
+
         if (res.results && res.results.length > 0) {
             let html = '';
             res.results.slice(0, 3).forEach(item => {
@@ -2336,11 +2502,11 @@ function renderStatsTable(data) {
     rows.forEach(r => {
         const fw = r.strong ? 'font-weight: bold;' : '';
         html += `<tr><td style="${fw}"><strong>${r.label}</strong></td>`;
-        
+
         const plVal = pl_column[r.key] || 0;
         const plDisplayVal = r.transform ? r.transform(plVal) : plVal;
         html += `<td style="${fw}">${plDisplayVal}</td>`;
-        
+
         for (let i = 0; i < 8; i++) {
             const val = colMap[i] ? colMap[i][r.key] : 0;
             const displayVal = r.transform ? r.transform(val) : val;
@@ -2393,17 +2559,17 @@ function renderStatsTable(data) {
     let pnlHtml = `
         <div style="display: flex; gap: 20px; margin-top: 20px; flex-wrap: wrap;">
             ${renderCard(
-                'Fatturato', 
-                pnl_summary.net_discounted, 
-                false, 
-                'Incasso totale al netto degli sconti applicati, IVA inclusa.'
-            )}
+        'Fatturato',
+        pnl_summary.net_discounted,
+        false,
+        'Incasso totale al netto degli sconti applicati, IVA inclusa.'
+    )}
             ${renderCard(
-                'Netto', 
-                pnl_summary.net_margin, 
-                false, 
-                'Utile netto stimato dopo la deduzione di sconti, IVA, costo della merce e costi operativi/fissi.'
-            )}
+        'Netto',
+        pnl_summary.net_margin,
+        false,
+        'Utile netto stimato dopo la deduzione di sconti, IVA, costo della merce e costi operativi/fissi.'
+    )}
         </div>
     `;
 

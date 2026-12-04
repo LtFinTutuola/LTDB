@@ -1,0 +1,218 @@
+{% extends "legal/legal_base.html" %}
+
+{% block legal_content %}
+<header class="legal-hero">
+  <span class="legal-badge">Art. 17 GDPR — Diritto all'Oblio &amp; Meta User Data Deletion</span>
+  <h1 class="legal-title">Istruzioni per la Cancellazione dei Dati Personali</h1>
+  <p class="legal-subtitle">
+    Guida chiara e completa per richiedere in qualsiasi momento la cancellazione e l'anonimizzazione irreversibile dei
+    dati personali trattati da <strong>{{ controller.business_name }}</strong> nell'ambito del Programma Fedeltà e del
+    canale <strong>WhatsApp Business</strong>.
+  </p>
+  <div class="legal-meta">
+    <span><strong>Ultimo aggiornamento:</strong> {{ controller.last_updated_display }}</span>
+    <span><strong>Tempo massimo di evasione:</strong> Immediato in negozio / entro {{ program.gdpr_response_days }} giorni da remoto</span>
+  </div>
+</header>
+
+<section id="come-richiedere" class="legal-section">
+  <h2>1. Come Richiedere la Cancellazione dei Tuoi Dati</h2>
+  <p>
+    Puoi esercitare gratuitamente il tuo diritto alla cancellazione dei dati personali (Art. 17 del Regolamento UE
+    2016/679 — GDPR) utilizzando uno qualsiasi dei tre canali seguenti, scegliendo quello per te più comodo:
+  </p>
+
+  <div class="legal-steps">
+    <div class="legal-step-card">
+      <div class="legal-step-card__num">1</div>
+      <h3>Di persona presso il punto vendita</h3>
+      <p>
+        Rivolgiti a un operatore autorizzato in cassa presso <strong>{{ controller.business_name }}</strong>{% if controller.store_address %} ({{ controller.store_address }}){% endif %}, comunica il numero di
+        cellulare o il nominativo associato al tuo profilo e richiedi la cancellazione immediata del profilo fedeltà.
+        L'anonimizzazione viene eseguita sul momento, previa verifica della tua identità.
+      </p>
+    </div>
+
+    <div class="legal-step-card">
+      <div class="legal-step-card__num">2</div>
+      <h3>Tramite Email{% if controller.pec_email %} o PEC{% endif %}</h3>
+      <p>
+        Invia una richiesta scritta
+        {% if controller.privacy_email %}all'indirizzo <a href="mailto:{{ controller.privacy_email }}">{{ controller.privacy_email }}</a>{% endif %}
+        {% if controller.privacy_email and controller.pec_email %} oppure tramite PEC a <a href="mailto:{{ controller.pec_email }}">{{ controller.pec_email }}</a>{% endif %}
+        {% if not controller.privacy_email and controller.pec_email %}tramite PEC all'indirizzo <a href="mailto:{{ controller.pec_email }}">{{ controller.pec_email }}</a>{% endif %}
+        {% if not controller.privacy_email and not controller.pec_email %}ai recapiti ufficiali del Titolare indicati in negozio{% endif %}
+        con oggetto <em>«Richiesta cancellazione dati personali — Art. 17 GDPR»</em>, specificando nome, cognome e
+        numero di telefono registrato.
+      </p>
+    </div>
+
+    <div class="legal-step-card">
+      <div class="legal-step-card__num">3</div>
+      <h3>Via WhatsApp Business</h3>
+      <p>
+        Invia un messaggio nella chat ufficiale <strong>WhatsApp Business</strong> di {{ controller.business_name }}
+        {% if controller.support_phone %}({{ controller.support_phone }}){% endif %}
+        utilizzando <strong>lo stesso numero di cellulare registrato</strong> e scrivendo esplicitamente di voler
+        cancellare il tuo profilo e i tuoi dati personali dal Programma Fedeltà.
+      </p>
+    </div>
+  </div>
+
+  <div class="legal-callout legal-callout--success">
+    <p>
+      <strong>Hai avviato la registrazione in cassa ma non hai completato il modulo WhatsApp?</strong><br>
+      Non devi fare nulla: le pre-registrazioni non completate (<code>PENDING_ONBOARDING</code>) vengono
+      <strong>eliminate automaticamente e definitivamente</strong> (<em>hard delete</em>) dai nostri sistemi dopo
+      <strong>{{ program.onboarding_ttl_hours }} ore</strong>, senza conservare il tuo numero di telefono né alcun
+      altro dato identificativo.
+    </p>
+  </div>
+</section>
+
+<section id="informazioni-richiesta" class="legal-section">
+  <h2>2. Informazioni Necessarie per Identificare la Richiesta</h2>
+  <p>
+    Per proteggere i tuoi dati da richieste non autorizzate da parte di terzi (Art. 12, par. 6 GDPR), ti chiediamo di
+    indicare nella richiesta:
+  </p>
+  <ul>
+    <li><strong>Numero di cellulare</strong> associato al tuo profilo fedeltà / chat WhatsApp;</li>
+    <li><strong>Nome e cognome</strong> con cui ti sei registrato (se il profilo è già attivo);</li>
+    <li><strong>Dichiarazione chiara</strong> di voler procedere alla cancellazione/anonimizzazione dei dati personali ai sensi dell'Art. 17 GDPR.</li>
+  </ul>
+  <p>
+    Qualora sussistano ragionevoli dubbi circa l'identità del richiedente, il Titolare potrà chiedere una breve conferma
+    aggiuntiva (es. verifica del numero o di un documento di riconoscimento in negozio) prima di procedere, essendo
+    l'operazione di anonimizzazione irreversibile.
+  </p>
+</section>
+
+<section id="cosa-viene-cancellato" class="legal-section">
+  <h2>3. Quali Dati Vengono Cancellati e Cosa Succede al Profilo</h2>
+  <p>
+    Una volta verificata e presa in carico la richiesta, il sistema esegue l'operazione tecnica di
+    <strong>Diritto all'Oblio GDPR</strong> (cancellazione/anonimizzazione irreversibile):
+  </p>
+  <div class="legal-table-wrap">
+    <table class="legal-table">
+      <thead>
+        <tr>
+          <th>Dato / Componente del profilo</th>
+          <th>Effetto della cancellazione</th>
+          <th>Reversibilità</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Nome e cognome</strong></td>
+          <td>Sovrascritti irreversibilmente con il valore anonimo <code>ANONIMO</code> (oppure eliminazione integrale del record se in stato <code>PENDING_ONBOARDING</code>).</td>
+          <td>Irreversibile</td>
+        </tr>
+        <tr>
+          <td><strong>Numero di cellulare, data di nascita, indirizzo</strong></td>
+          <td>Rimossi definitivamente dal database (impostati a <code>NULL</code>) e non più recuperabili.</td>
+          <td>Irreversibile</td>
+        </tr>
+        <tr>
+          <td><strong>Token WhatsApp Flow e scadenze retention</strong></td>
+          <td>Eliminati definitivamente (<code>NULL</code>).</td>
+          <td>Irreversibile</td>
+        </tr>
+        <tr>
+          <td><strong>Consensi marketing e profilazione</strong></td>
+          <td>Revocati immediatamente (<code>false</code>) con cessazione di qualsiasi comunicazione futura.</td>
+          <td>Immediato</td>
+        </tr>
+        <tr>
+          <td><strong>Saldo punti e sconti non utilizzati</strong></td>
+          <td>Il saldo punti residuo viene azzerato definitivamente e tutti gli sconti fedeltà non ancora riscattati vengono eliminati.</td>
+          <td>Irreversibile</td>
+        </tr>
+        <tr>
+          <td><strong>Identificativi tecnici messaggi WhatsApp (<code>wamid</code>)</strong></td>
+          <td>Eliminati automaticamente dal sistema di deduplicazione tecnica entro <strong>{{ program.wamid_dedup_days }} giorni</strong>.</td>
+          <td>Automatico</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="legal-callout legal-callout--warn">
+    <p>
+      <strong>Importante:</strong> l'operazione di cancellazione / anonimizzazione è <strong>permanente e
+      irreversibile</strong>. Una volta completata, il saldo punti accumulato e gli eventuali sconti disponibili non
+      potranno più essere recuperati né trasferiti a un altro profilo.
+    </p>
+  </div>
+</section>
+
+<section id="eccezioni-legali" class="legal-section">
+  <h2>4. Dati Conservati Esclusivamente in Forma Anonima per Obblighi di Legge</h2>
+  <p>
+    In conformità all'Art. 17, par. 3, lett. b) del GDPR e agli obblighi fiscali e contabili vigenti in Italia
+    (art. 2220 del Codice Civile — conservazione per {{ program.fiscal_retention_years }} anni), i dati strettamente
+    contabili relativi alle vendite già concluse (date, importi di cassa, categorie merceologiche, sconti applicati)
+    possono rimanere registrati nei sistemi gestionali <strong>esclusivamente in forma anonima</strong> e del tutto
+    priva di qualsiasi riferimento anagrafico, telefonico o di indirizzo che consenta di risalire alla tua identità.
+  </p>
+  <p>
+    Si precisa inoltre che eventuali copie dei messaggi conservate localmente sul tuo dispositivo personale all'interno
+    dell'app WhatsApp dipendono esclusivamente dal tuo account WhatsApp e possono essere eliminate direttamente da te
+    cancellando la chat sul tuo telefono.
+  </p>
+</section>
+
+<section id="tempi-conferma" class="legal-section">
+  <h2>5. Tempi di Riscontro, Conferma e Contatti del Titolare</h2>
+  <ul>
+    <li><strong>Richiesta in punto vendita:</strong> l'anonimizzazione viene eseguita immediatamente in cassa.</li>
+    <li><strong>Richiesta via email, PEC o WhatsApp:</strong> presa in carico tempestiva e completamento garantito entro e non oltre <strong>{{ program.gdpr_response_days }} giorni</strong> solari dalla ricezione (Art. 12, par. 3 GDPR).</li>
+    <li><strong>Conferma di avvenuta cancellazione:</strong> al completamento della procedura riceverai conferma attraverso il canale utilizzato per la richiesta (fatto salvo che, dopo l'anonimizzazione, il tuo numero non sarà più conservato nei nostri archivi).</li>
+    <li><strong>Tutela presso il Garante:</strong> in caso di mancato riscontro o risposta ritenuta non soddisfacente, hai sempre diritto di proporre reclamo al <strong>Garante per la protezione dei dati personali</strong> (<a href="https://www.garanteprivacy.it" target="_blank" rel="noopener noreferrer">www.garanteprivacy.it</a>).</li>
+  </ul>
+
+  <div class="legal-controller-box">
+    <dl class="legal-controller-grid">
+      <div>
+        <dt>Titolare del Trattamento</dt>
+        <dd>{{ controller.legal_entity_name }}</dd>
+      </div>
+      {% if controller.vat_number %}
+      <div>
+        <dt>Partita IVA / C.F.</dt>
+        <dd>{{ controller.vat_number }}</dd>
+      </div>
+      {% endif %}
+      {% if controller.store_address %}
+      <div>
+        <dt>Indirizzo Punto Vendita</dt>
+        <dd>{{ controller.store_address }}</dd>
+      </div>
+      {% endif %}
+      {% if controller.privacy_email %}
+      <div>
+        <dt>Email Privacy</dt>
+        <dd><a href="mailto:{{ controller.privacy_email }}">{{ controller.privacy_email }}</a></dd>
+      </div>
+      {% endif %}
+      {% if controller.pec_email %}
+      <div>
+        <dt>PEC</dt>
+        <dd><a href="mailto:{{ controller.pec_email }}">{{ controller.pec_email }}</a></dd>
+      </div>
+      {% endif %}
+      {% if controller.support_phone %}
+      <div>
+        <dt>Telefono / WhatsApp</dt>
+        <dd><a href="tel:{{ controller.support_phone }}">{{ controller.support_phone }}</a></dd>
+      </div>
+      {% endif %}
+    </dl>
+  </div>
+  <p>
+    Per ulteriori informazioni sul trattamento complessivo dei dati personali consulta l'<a href="{{ routes.privacy_policy }}">Informativa Privacy</a> e i <a href="{{ routes.terms_of_service }}">Termini e Condizioni di Servizio</a>.
+  </p>
+</section>
+{% endblock %}
+

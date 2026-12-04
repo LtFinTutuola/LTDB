@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>{{ page_title }}</title>
+  <meta name="description" content="{{ meta_description }}">
+  <link rel="stylesheet" href="/static/css/legal.css">
+</head>
+<body>
+  <header class="legal-header">
+    <div class="legal-header__inner">
+      <a href="{{ routes.privacy_policy }}" class="legal-brand">
+        <img src="/static/assets/logo.png" alt="{{ controller.business_name }}" class="legal-brand__logo">
+        <span>{{ controller.business_name }}</span>
+      </a>
+      <nav class="legal-nav" aria-label="Documenti legali e GDPR">
+        <a href="{{ routes.privacy_policy }}" class="legal-nav__link {% if active_doc == 'privacy_policy' %}legal-nav__link--active{% endif %}">Privacy Policy</a>
+        <a href="{{ routes.data_deletion }}" class="legal-nav__link {% if active_doc == 'data_deletion' %}legal-nav__link--active{% endif %}">Cancellazione Dati</a>
+        <a href="{{ routes.terms_of_service }}" class="legal-nav__link {% if active_doc == 'terms_of_service' %}legal-nav__link--active{% endif %}">Termini di Servizio</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="legal-main">
+    <article class="legal-card">
+      {% block legal_content %}{% endblock %}
+    </article>
+  </main>
+
+  <footer class="legal-footer">
+    <div>
+      &copy; {{ controller.business_name }} — Documentazione legale pubblica conforme al Regolamento (UE) 2016/679 (GDPR).
+    </div>
+    <div class="legal-footer__links">
+      <a href="{{ routes.privacy_policy }}">Informativa Privacy</a>
+      <a href="{{ routes.data_deletion }}">Cancellazione Dati</a>
+      <a href="{{ routes.terms_of_service }}">Termini di Servizio</a>
+    </div>
+  </footer>
+</body>
+</html>
+
