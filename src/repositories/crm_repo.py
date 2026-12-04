@@ -300,11 +300,15 @@ class CustomerRepository(BaseRepository[Customer, CustomerCreateInternal, Custom
         if q and q.strip():
             term = q.strip()
             like_pattern = f"%{term}%"
-            digits_only = "".join(ch for ch in term if ch.isdigit())
+            raw_digits = "".join(ch for ch in term if ch.isdigit())
+            digits_only = raw_digits
+            alt_prefix_digits: Optional[str] = None
             if digits_only.startswith("0039") and len(digits_only) > 4:
                 digits_only = digits_only[4:]
             elif digits_only.startswith("39") and (term.strip().startswith("+39") or len(digits_only) > 10):
                 digits_only = digits_only[2:]
+            elif digits_only.startswith("39") and len(digits_only) > 4:
+                alt_prefix_digits = digits_only[2:]
 
             full_name_fwd = (
                 func.coalesce(Customer.first_name, "")
@@ -325,6 +329,8 @@ class CustomerRepository(BaseRepository[Customer, CustomerCreateInternal, Custom
             ]
             if digits_only:
                 conditions.append(Customer.phone_number.ilike(f"%{digits_only}%"))
+            if alt_prefix_digits:
+                conditions.append(Customer.phone_number.ilike(f"{alt_prefix_digits}%"))
 
             query = query.filter(or_(*conditions))
 

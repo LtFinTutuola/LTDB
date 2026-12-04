@@ -38,6 +38,7 @@ const state = {
     desktopCellMatrix: [],
     mobileCellMatrix: [],
     inlineEditorOpen: false,
+    inlineSubmitting: false,
     inlineDraft: {
         starting_price: '',
         excel_file_column: '0',
@@ -45,6 +46,8 @@ const state = {
         is_exchange: false,
         raw_article_code: '',
         customer_query: '',
+        customer_search_query: '',
+        customer_search_results: [],
         selected_customer: null,
         target_open_tx_id: '',
     },
@@ -126,6 +129,74 @@ export function computeTransactionSpans(sales) {
         i = j;
     }
     return spans;
+}
+
+export function normalizeCustomerSearchDigits(rawQuery) {
+    const term = String(rawQuery || '').trim();
+    let digits = term.replace(/\D/g, '');
+    if (digits.startsWith('0039') && digits.length > 4) {
+        digits = digits.slice(4);
+    } else if (digits.startsWith('39') && (term.startsWith('+39') || digits.length > 10)) {
+        digits = digits.slice(2);
+    }
+    return digits;
+}
+
+export async function resolveInlineCustomerForSubmit(draft, fetchCustomersFn) {
+    if (draft.selected_customer && draft.selected_customer.id) {
+        return { status: 'selected', customer: draft.selected_customer, candidates: [draft.selected_customer] };
+    }
+
+    const q = String(draft.customer_query || '').trim();
+    if (!q) {
+        return { status: 'none', customer: null, candidates: [] };
+    }
+
+    let candidates;
+    if (
+        Array.isArray(draft.customer_search_results) &&
+        draft.customer_search_query === q
+    ) {
+        candidates = draft.customer_search_results;
+    } else {
+        const fetched = await fetchCustomersFn({ q });
+        candidates = Array.isArray(fetched) ? fetched : [];
+        draft.customer_search_query = q;
+        draft.customer_search_results = candidates;
+    }
+
+    if (candidates.length === 0) {
+        return { status: 'not_found', customer: null, candidates: [] };
+    }
+
+    if (candidates.length === 1) {
+        draft.selected_customer = candidates[0];
+        return { status: 'selected', customer: candidates[0], candidates };
+    }
+
+    const normalizedQueryDigits = normalizeCustomerSearchDigits(q);
+    if (normalizedQueryDigits.length >= 6) {
+        const exactPhoneMatches = candidates.filter(
+            (c) => normalizeCustomerSearchDigits(c.phone_number) === normalizedQueryDigits
+        );
+        if (exactPhoneMatches.length === 1) {
+            draft.selected_customer = exactPhoneMatches[0];
+            return { status: 'selected', customer: exactPhoneMatches[0], candidates };
+        }
+    }
+
+    const lowered = q.toLowerCase();
+    const exactNameMatches = candidates.filter((c) => {
+        const fwd = `${c.first_name || ''} ${c.last_name || ''}`.trim().toLowerCase();
+        const rev = `${c.last_name || ''} ${c.first_name || ''}`.trim().toLowerCase();
+        return (fwd && fwd === lowered) || (rev && rev === lowered);
+    });
+    if (exactNameMatches.length === 1) {
+        draft.selected_customer = exactNameMatches[0];
+        return { status: 'selected', customer: exactNameMatches[0], candidates };
+    }
+
+    return { status: 'ambiguous', customer: null, candidates };
 }
 
 function getLogicalColCount(tableEl) {
@@ -452,66 +523,136 @@ function renderOrphanCustomerLinker(td, sale) {
     actions.appendChild(btnCancel);
 
     let searchTimer = null;
+    let searchSeq = 0;
+    let activeAbort = null;
+    let lastQuery = '';
+    let lastMatches = [];
+
+    const linkCustomer = async (customerId) => {
+        try {
+            await api.createTransactionFromExcelSales({
+                excel_sale_ids: [sale.id],
+                customer_id: customerId,
+            });
+            state.linkingOrphanSaleId = null;
+            showSalesToast('Cliente associato • Finestra sconto aperta!');
+            await fetchDailySales(dom.datePicker.value, true);
+        } catch (err) {
+            showSalesToast(err.message || 'Errore associazione cliente.', 'error');
+        }
+    };
+
+    const renderOrphanDropdown = (matches, q) => {
+        dropdown.innerHTML = '';
+        matches.slice(0, 5).forEach((c) => {
+            const opt = document.createElement('button');
+            opt.type = 'button';
+            opt.className = 'inline-cust-option';
+            const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
+            opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
+            opt.addEventListener('click', async (ev) => {
+                ev.stopPropagation();
+                await linkCustomer(c.id);
+            });
+            dropdown.appendChild(opt);
+        });
+        const digitsOnly = q.replace(/[\s\-().+]/g, '');
+        if (matches.length === 0 && /^\d{9,15}$/.test(digitsOnly)) {
+            const newBtn = document.createElement('button');
+            newBtn.type = 'button';
+            newBtn.className = 'inline-cust-option';
+            newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
+            newBtn.addEventListener('click', async (ev) => {
+                ev.stopPropagation();
+                try {
+                    const onb = await api.startCustomerOnboarding(q);
+                    await api.createTransactionFromExcelSales({
+                        excel_sale_ids: [sale.id],
+                        customer_id: onb.customer.id,
+                    });
+                    state.linkingOrphanSaleId = null;
+                    showSalesToast('Modulo WhatsApp inviato e riga associata!');
+                    await fetchDailySales(dom.datePicker.value, true);
+                } catch (err) {
+                    showSalesToast(err.message || 'Errore onboarding cliente.', 'error');
+                }
+            });
+            dropdown.appendChild(newBtn);
+        }
+        dropdown.style.display = dropdown.children.length ? 'flex' : 'none';
+    };
+
     input.addEventListener('input', () => {
         clearTimeout(searchTimer);
+        if (activeAbort) {
+            activeAbort.abort();
+            activeAbort = null;
+        }
         const q = input.value.trim();
+        lastQuery = '';
+        lastMatches = [];
+        dropdown.style.display = 'none';
+        dropdown.innerHTML = '';
         if (!q) {
-            dropdown.style.display = 'none';
-            dropdown.innerHTML = '';
             return;
         }
+        const seq = ++searchSeq;
         searchTimer = setTimeout(async () => {
+            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            activeAbort = controller;
             try {
-                const matches = await api.getCustomers({ q });
-                dropdown.innerHTML = '';
-                matches.slice(0, 5).forEach((c) => {
-                    const opt = document.createElement('button');
-                    opt.type = 'button';
-                    opt.className = 'inline-cust-option';
-                    const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
-                    opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
-                    opt.addEventListener('click', async (ev) => {
-                        ev.stopPropagation();
-                        try {
-                            await api.createTransactionFromExcelSales({
-                                excel_sale_ids: [sale.id],
-                                customer_id: c.id,
-                            });
-                            state.linkingOrphanSaleId = null;
-                            showSalesToast('Cliente associato • Finestra sconto aperta!');
-                            await fetchDailySales(dom.datePicker.value, true);
-                        } catch (err) {
-                            showSalesToast(err.message || 'Errore associazione cliente.', 'error');
-                        }
-                    });
-                    dropdown.appendChild(opt);
-                });
-                const digitsOnly = q.replace(/[\s\-().+]/g, '');
-                if (matches.length === 0 && /^\d{9,15}$/.test(digitsOnly)) {
-                    const newBtn = document.createElement('button');
-                    newBtn.type = 'button';
-                    newBtn.className = 'inline-cust-option';
-                    newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
-                    newBtn.addEventListener('click', async (ev) => {
-                        ev.stopPropagation();
-                        try {
-                            const onb = await api.startCustomerOnboarding(q);
-                            await api.createTransactionFromExcelSales({
-                                excel_sale_ids: [sale.id],
-                                customer_id: onb.customer.id,
-                            });
-                            state.linkingOrphanSaleId = null;
-                            showSalesToast('Modulo WhatsApp inviato e riga associata!');
-                            await fetchDailySales(dom.datePicker.value, true);
-                        } catch (err) {
-                            showSalesToast(err.message || 'Errore onboarding cliente.', 'error');
-                        }
-                    });
-                    dropdown.appendChild(newBtn);
-                }
-                dropdown.style.display = dropdown.children.length ? 'flex' : 'none';
-            } catch (_) {}
+                const matches = await api.getCustomers({ q, signal: controller ? controller.signal : undefined });
+                if (seq !== searchSeq || input.value.trim() !== q) return;
+                lastQuery = q;
+                lastMatches = Array.isArray(matches) ? matches : [];
+                renderOrphanDropdown(lastMatches, q);
+            } catch (err) {
+                if (err && err.name === 'AbortError') return;
+            } finally {
+                if (activeAbort === controller) activeAbort = null;
+            }
         }, 200);
+    });
+
+    input.addEventListener('keydown', async (ev) => {
+        if (ev.key === 'Escape') {
+            ev.preventDefault();
+            state.linkingOrphanSaleId = null;
+            renderTable();
+            return;
+        }
+        if (ev.key !== 'Enter') return;
+        ev.preventDefault();
+        const q = input.value.trim();
+        if (!q) return;
+        clearTimeout(searchTimer);
+        if (activeAbort) {
+            activeAbort.abort();
+            activeAbort = null;
+        }
+        const tempDraft = {
+            customer_query: q,
+            customer_search_query: lastQuery,
+            customer_search_results: lastMatches,
+            selected_customer: null,
+        };
+        try {
+            const resolution = await resolveInlineCustomerForSubmit(tempDraft, api.getCustomers);
+            lastQuery = tempDraft.customer_search_query;
+            lastMatches = tempDraft.customer_search_results;
+            if (resolution.status === 'selected' && resolution.customer) {
+                await linkCustomer(resolution.customer.id);
+            } else {
+                renderOrphanDropdown(resolution.candidates || [], q);
+                if (resolution.status === 'ambiguous') {
+                    showSalesToast(`Più clienti trovati per "${q}": seleziona il cliente dalla lista.`, 'error');
+                } else {
+                    showSalesToast(`Nessun cliente trovato per "${q}".`, 'error');
+                }
+            }
+        } catch (err) {
+            showSalesToast(err.message || 'Errore ricerca cliente.', 'error');
+        }
     });
 
     wrap.appendChild(input);
@@ -1002,6 +1143,8 @@ function resetInlineDraft() {
         selling_price: '',
         raw_article_code: '',
         customer_query: '',
+        customer_search_query: '',
+        customer_search_results: [],
         selected_customer: null,
         target_open_tx_id: '',
         pendingFocusCol: 1,
@@ -1050,7 +1193,14 @@ function openInlineExcelRow(focusCol = 1) {
     });
 }
 
+function getActiveInlineEditorRow() {
+    const isMobile = isMobileLayout();
+    const targetTbody = isMobile ? dom.tbodyMobile : dom.tbody;
+    return targetTbody ? targetTbody.querySelector('.sales-inline-editor-row') : null;
+}
+
 async function submitInlineSaleDraft() {
+    if (state.inlineSubmitting) return;
     const draft = state.inlineDraft;
     const rawSell = String(draft.selling_price || '').replace(',', '.').trim();
     const rawStart = String(draft.starting_price || '').replace(',', '.').trim();
@@ -1075,6 +1225,7 @@ async function submitInlineSaleDraft() {
         raw_article_code: (draft.raw_article_code || '').trim() || null,
     };
 
+    state.inlineSubmitting = true;
     try {
         if (draft.target_open_tx_id) {
             const existingTx = await api.getTransaction(draft.target_open_tx_id);
@@ -1091,7 +1242,36 @@ async function submitInlineSaleDraft() {
             await api.updateTransaction(draft.target_open_tx_id, { items: preservedItems });
             showSalesToast(isExch ? 'Reso aggiunto alla transazione aperta!' : 'Riga aggiunta alla transazione aperta!');
         } else {
-            const customerId = draft.selected_customer ? draft.selected_customer.id : null;
+            const activeRow = getActiveInlineEditorRow();
+            if (activeRow && typeof activeRow._cancelPendingCustomerSearch === 'function') {
+                activeRow._cancelPendingCustomerSearch();
+            }
+            const resolution = await resolveInlineCustomerForSubmit(draft, api.getCustomers);
+            if (resolution.status === 'ambiguous') {
+                const q = String(draft.customer_query || '').trim();
+                if (activeRow && typeof activeRow._renderCustomerDropdown === 'function') {
+                    activeRow._renderCustomerDropdown(resolution.candidates || [], q);
+                }
+                const custIn = activeRow ? activeRow.querySelector('.js-inline-cust-input') : null;
+                if (custIn) custIn.focus();
+                showSalesToast(`Più clienti trovati per "${q}": seleziona il cliente desiderato dalla lista.`, 'error');
+                return;
+            }
+            if (resolution.status === 'not_found') {
+                const q = String(draft.customer_query || '').trim();
+                if (activeRow && typeof activeRow._renderCustomerDropdown === 'function') {
+                    activeRow._renderCustomerDropdown([], q);
+                }
+                const custIn = activeRow ? activeRow.querySelector('.js-inline-cust-input') : null;
+                if (custIn) custIn.focus();
+                showSalesToast(
+                    `Nessun cliente trovato per "${q}". Seleziona un cliente, avvia l'onboarding WhatsApp o svuota il campo per una vendita anonima.`,
+                    'error'
+                );
+                return;
+            }
+
+            const customerId = resolution.customer ? resolution.customer.id : null;
             await api.createTransaction({
                 date: dom.datePicker.value,
                 customer_id: customerId,
@@ -1110,6 +1290,8 @@ async function submitInlineSaleDraft() {
         await fetchDailySales(dom.datePicker.value, true);
     } catch (err) {
         showSalesToast(err.message || 'Errore durante il salvataggio della vendita.', 'error');
+    } finally {
+        state.inlineSubmitting = false;
     }
 }
 
@@ -1136,6 +1318,22 @@ function bindInlineCustomerAutocomplete(containerEl) {
     const custInput = containerEl.querySelector('.js-inline-cust-input');
     const custSelectedChip = containerEl.querySelector('.js-inline-cust-chip');
     const custDropdown = containerEl.querySelector('.js-inline-cust-dropdown');
+    const saveBtn = containerEl.querySelector('.js-inline-save') || containerEl.querySelector('.js-mob-save');
+
+    let timer = null;
+    let searchSeq = 0;
+    let activeAbort = null;
+
+    const cancelPendingSearch = () => {
+        clearTimeout(timer);
+        timer = null;
+        searchSeq += 1;
+        if (activeAbort) {
+            activeAbort.abort();
+            activeAbort = null;
+        }
+    };
+    containerEl._cancelPendingCustomerSearch = cancelPendingSearch;
 
     const syncVisibility = () => {
         if (!custSearchWrap) return;
@@ -1177,67 +1375,101 @@ function bindInlineCustomerAutocomplete(containerEl) {
         if (clearBtn) {
             clearBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
+                cancelPendingSearch();
                 state.inlineDraft.selected_customer = null;
                 state.inlineDraft.customer_query = '';
+                state.inlineDraft.customer_search_query = '';
+                state.inlineDraft.customer_search_results = [];
+                if (custInput) custInput.value = '';
+                if (custDropdown) {
+                    custDropdown.style.display = 'none';
+                    custDropdown.innerHTML = '';
+                }
                 renderChip();
+                if (custInput) custInput.focus();
             });
         }
     };
+
+    const renderDropdownOptions = (list, q) => {
+        if (!custDropdown) return;
+        custDropdown.innerHTML = '';
+        (list || []).slice(0, 5).forEach((c) => {
+            const opt = document.createElement('button');
+            opt.type = 'button';
+            opt.className = 'inline-cust-option';
+            const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
+            opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
+            opt.addEventListener('click', (ev) => {
+                ev.stopPropagation();
+                cancelPendingSearch();
+                state.inlineDraft.selected_customer = c;
+                custDropdown.style.display = 'none';
+                renderChip();
+                if (saveBtn) saveBtn.focus();
+            });
+            custDropdown.appendChild(opt);
+        });
+        const digitsOnly = String(q || '').replace(/[\s\-().+]/g, '');
+        if ((!list || list.length === 0) && /^\d{9,15}$/.test(digitsOnly)) {
+            const newBtn = document.createElement('button');
+            newBtn.type = 'button';
+            newBtn.className = 'inline-cust-option';
+            newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
+            newBtn.addEventListener('click', async (ev) => {
+                ev.stopPropagation();
+                cancelPendingSearch();
+                try {
+                    const onb = await api.startCustomerOnboarding(q);
+                    state.inlineDraft.selected_customer = onb.customer;
+                    custDropdown.style.display = 'none';
+                    showSalesToast('Modulo WhatsApp onboarding inviato!');
+                    renderChip();
+                    if (saveBtn) saveBtn.focus();
+                } catch (err) {
+                    showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
+                }
+            });
+            custDropdown.appendChild(newBtn);
+        }
+        custDropdown.style.display = custDropdown.children.length ? 'flex' : 'none';
+    };
+    containerEl._renderCustomerDropdown = renderDropdownOptions;
 
     renderChip();
     syncVisibility();
 
     if (custInput && custDropdown) {
-        let timer = null;
         custInput.addEventListener('input', () => {
             state.inlineDraft.customer_query = custInput.value;
-            clearTimeout(timer);
+            state.inlineDraft.selected_customer = null;
+            state.inlineDraft.customer_search_query = '';
+            state.inlineDraft.customer_search_results = [];
+            cancelPendingSearch();
+            custDropdown.style.display = 'none';
+            custDropdown.innerHTML = '';
             const q = custInput.value.trim();
             if (!q) {
-                custDropdown.style.display = 'none';
-                custDropdown.innerHTML = '';
                 return;
             }
+            const seq = ++searchSeq;
             timer = setTimeout(async () => {
+                const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                activeAbort = controller;
                 try {
-                    const list = await api.getCustomers({ q });
-                    custDropdown.innerHTML = '';
-                    list.slice(0, 5).forEach((c) => {
-                        const opt = document.createElement('button');
-                        opt.type = 'button';
-                        opt.className = 'inline-cust-option';
-                        const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
-                        opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
-                        opt.addEventListener('click', (ev) => {
-                            ev.stopPropagation();
-                            state.inlineDraft.selected_customer = c;
-                            custDropdown.style.display = 'none';
-                            renderChip();
-                        });
-                        custDropdown.appendChild(opt);
-                    });
-                    const digitsOnly = q.replace(/[\s\-().+]/g, '');
-                    if (list.length === 0 && /^\d{9,15}$/.test(digitsOnly)) {
-                        const newBtn = document.createElement('button');
-                        newBtn.type = 'button';
-                        newBtn.className = 'inline-cust-option';
-                        newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
-                        newBtn.addEventListener('click', async (ev) => {
-                            ev.stopPropagation();
-                            try {
-                                const onb = await api.startCustomerOnboarding(q);
-                                state.inlineDraft.selected_customer = onb.customer;
-                                custDropdown.style.display = 'none';
-                                showSalesToast('Modulo WhatsApp onboarding inviato!');
-                                renderChip();
-                            } catch (err) {
-                                showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
-                            }
-                        });
-                        custDropdown.appendChild(newBtn);
+                    const list = await api.getCustomers({ q, signal: controller ? controller.signal : undefined });
+                    if (seq !== searchSeq || custInput.value.trim() !== q || state.inlineDraft.selected_customer) {
+                        return;
                     }
-                    custDropdown.style.display = custDropdown.children.length ? 'flex' : 'none';
-                } catch (_) {}
+                    const safeList = Array.isArray(list) ? list : [];
+                    state.inlineDraft.customer_search_query = q;
+                    state.inlineDraft.customer_search_results = safeList;
+                    renderDropdownOptions(safeList, q);
+                } catch (err) {
+                    if (err && err.name === 'AbortError') return;
+                } finally {
+                    if (activeAbort === controller) activeAbort = null;
+                }
             }, 200);
         });
     }
@@ -1268,7 +1500,8 @@ function bindExcelGridKeyNav(inputEl, colIdx) {
                 setActiveCell(state.sales.length - 1, colIdx, false, true);
             }
         } else if (ev.key === 'Enter') {
-            // If customer autocomplete dropdown is open, let user click or Enter first option
+            // If customer autocomplete dropdown is open with a match, select it (focusing Save for quick 2nd Enter);
+            // otherwise submitInlineSaleDraft() will safely resolve pending queries or warn if ambiguous/not found.
             if (colIdx === 11) {
                 const dropdown = inputEl.closest('td')?.querySelector('.js-inline-cust-dropdown');
                 if (dropdown && dropdown.style.display !== 'none' && dropdown.firstElementChild) {

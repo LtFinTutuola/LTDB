@@ -541,3 +541,175 @@ class TestFrontendJsModulesAndPartitionLogic:
         assert "dom.editConsentProf.disabled = true;" in js_src
         assert "if (!discounts.length && !isMock) return;" not in js_src
         assert "Sconti pre-attivati (WhatsApp):" in js_src
+
+    def test_inline_customer_resolution_and_phone_normalization_in_node(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            pytest.skip("Node.js is not installed on system")
+
+        node_script = """
+        const dummyEl = {
+            addEventListener() {},
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            style: {},
+            classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+            dataset: {},
+        };
+        globalThis.window = {
+            location: { pathname: '/vendite', search: '', href: 'http://localhost/vendite', replace() {} },
+            innerWidth: 1280,
+            history: { replaceState() {} },
+        };
+        globalThis.document = {
+            getElementById() { return dummyEl; },
+            querySelector() { return dummyEl; },
+            querySelectorAll() { return []; },
+            addEventListener() {},
+            createElement() { return dummyEl; },
+            body: { appendChild() {}, style: {} },
+        };
+        globalThis.IntersectionObserver = class { observe() {} unobserve() {} };
+
+        const {
+            normalizeCustomerSearchDigits,
+            resolveInlineCustomerForSubmit,
+        } = await import('./src/static/js/sales_page.js');
+
+        // 1. normalizeCustomerSearchDigits
+        if (normalizeCustomerSearchDigits('3801464068') !== '3801464068') throw new Error('Plain phone failed');
+        if (normalizeCustomerSearchDigits('380 146 4068') !== '3801464068') throw new Error('Spaced phone failed');
+        if (normalizeCustomerSearchDigits('+39 380 146 4068') !== '3801464068') throw new Error('+39 phone failed');
+        if (normalizeCustomerSearchDigits('0039 3801464068') !== '3801464068') throw new Error('0039 phone failed');
+        if (normalizeCustomerSearchDigits('393801464068') !== '3801464068') throw new Error('12-digit 39 phone failed');
+        if (normalizeCustomerSearchDigits('3921234567') !== '3921234567') throw new Error('10-digit 392 mobile must not be stripped');
+
+        const luca = { id: 'cust-luca', first_name: 'Luca', last_name: 'Sarti', phone_number: '3801464068' };
+        const luca2 = { id: 'cust-luca2', first_name: 'Luca', last_name: 'Sartini', phone_number: '38014640689' };
+        const giulia1 = { id: 'cust-g1', first_name: 'Giulia', last_name: 'Verdi', phone_number: '3408880001' };
+        const giulia2 = { id: 'cust-g2', first_name: 'Giulia', last_name: 'Verdi', phone_number: '3408880002' };
+
+        // 2. Empty query -> anonymous sale ('none')
+        let fetchCount = 0;
+        const mockFetch = (list) => async () => { fetchCount += 1; return list; };
+        const resNone = await resolveInlineCustomerForSubmit(
+            { customer_query: '   ', selected_customer: null, customer_search_query: '', customer_search_results: [] },
+            mockFetch([luca])
+        );
+        if (resNone.status !== 'none' || resNone.customer !== null || fetchCount !== 0) {
+            throw new Error('Empty query should return none without fetching');
+        }
+
+        // 3. Cached single match (user typed phone, saw dropdown, clicked Save directly)
+        const draftCached = {
+            customer_query: '3801464068',
+            customer_search_query: '3801464068',
+            customer_search_results: [luca],
+            selected_customer: null,
+        };
+        const resCached = await resolveInlineCustomerForSubmit(draftCached, mockFetch([]));
+        if (resCached.status !== 'selected' || resCached.customer.id !== 'cust-luca' || draftCached.selected_customer.id !== 'cust-luca' || fetchCount !== 0) {
+            throw new Error('Cached single match should auto-select without re-fetching');
+        }
+
+        // 4. Unfetched query (user pressed Enter / Save before 200ms debounce elapsed)
+        const draftFast = {
+            customer_query: '+39 380 146 4068',
+            customer_search_query: '',
+            customer_search_results: [],
+            selected_customer: null,
+        };
+        const resFast = await resolveInlineCustomerForSubmit(draftFast, mockFetch([luca]));
+        if (resFast.status !== 'selected' || resFast.customer.id !== 'cust-luca' || fetchCount !== 1) {
+            throw new Error('Fast submit before debounce should fetch and auto-select single match');
+        }
+
+        // 5. Multiple matches with exact normalized phone disambiguation
+        const draftExactPhone = {
+            customer_query: '+39 380 146 4068',
+            customer_search_query: '+39 380 146 4068',
+            customer_search_results: [luca, luca2],
+            selected_customer: null,
+        };
+        const resExactPhone = await resolveInlineCustomerForSubmit(draftExactPhone, mockFetch([]));
+        if (resExactPhone.status !== 'selected' || resExactPhone.customer.id !== 'cust-luca') {
+            throw new Error('Exact phone match among multiple candidates should auto-select');
+        }
+
+        // 6. Multiple matches with exact full name disambiguation
+        const draftExactName = {
+            customer_query: 'luca sarti',
+            customer_search_query: 'luca sarti',
+            customer_search_results: [luca, luca2],
+            selected_customer: null,
+        };
+        const resExactName = await resolveInlineCustomerForSubmit(draftExactName, mockFetch([]));
+        if (resExactName.status !== 'selected' || resExactName.customer.id !== 'cust-luca') {
+            throw new Error('Exact full name match among multiple candidates should auto-select');
+        }
+
+        // 7. Truly ambiguous matches -> must NOT drop customer silently
+        const draftAmb = {
+            customer_query: 'Giulia Verdi',
+            customer_search_query: 'Giulia Verdi',
+            customer_search_results: [giulia1, giulia2],
+            selected_customer: null,
+        };
+        const resAmb = await resolveInlineCustomerForSubmit(draftAmb, mockFetch([]));
+        if (resAmb.status !== 'ambiguous' || resAmb.customer !== null || draftAmb.selected_customer !== null) {
+            throw new Error('Ambiguous matches must return ambiguous');
+        }
+
+        // 8. Not found -> must NOT drop customer silently
+        const draftNotFound = {
+            customer_query: '3499998888',
+            customer_search_query: '',
+            customer_search_results: [],
+            selected_customer: null,
+        };
+        const resNotFound = await resolveInlineCustomerForSubmit(draftNotFound, mockFetch([]));
+        if (resNotFound.status !== 'not_found' || resNotFound.customer !== null) {
+            throw new Error('Unmatched query must return not_found');
+        }
+
+        console.log('INLINE_RESOLUTION_TESTS_OK');
+        """
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"JS resolution test failed: {res.stderr}"
+        assert "INLINE_RESOLUTION_TESTS_OK" in res.stdout
+
+    def test_customer_phone_search_supports_partial_39_and_real_392_prefixes(
+        self, db_session: Session
+    ):
+        client = TestClient(app)
+        c_luca = _create_active_customer(
+            db_session, phone="3801464068", first_name="Luca", last_name="Sarti"
+        )
+        c_wind = _create_active_customer(
+            db_session, phone="3921234567", first_name="Marco", last_name="Neri"
+        )
+
+        # Standard, formatted, +39, 0039, full 39, AND partial 39 without '+' (<=10 digits)
+        for q in [
+            "3801464068",
+            "380 146 4068",
+            "+39 380 146 4068",
+            "00393801464068",
+            "393801464068",
+            "3938014",
+        ]:
+            resp = client.get("/api/v1/customers", params={"q": q})
+            assert resp.status_code == 200
+            ids = [item["id"] for item in resp.json()]
+            assert c_luca.id in ids, f"Expected Luca Sarti to match query '{q}'"
+
+        # Real Italian 392 mobile prefix still matches both partially and fully
+        for q in ["3921234", "3921234567", "+39 392 123 4567"]:
+            resp = client.get("/api/v1/customers", params={"q": q})
+            assert resp.status_code == 200
+            ids = [item["id"] for item in resp.json()]
+            assert c_wind.id in ids, f"Expected Marco Neri (392...) to match query '{q}'"
