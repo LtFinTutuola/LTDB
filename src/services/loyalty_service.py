@@ -1353,6 +1353,7 @@ def update_transaction(
 
     for row in tx.excel_sales:
         row.customer_phone = customer_phone
+        row.pii_cleaned = (tx.closed_at is not None or tx.customer_id is None)
         if row.manual_review:
             row.manual_review = False
         db.add(row)

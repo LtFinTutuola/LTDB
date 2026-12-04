@@ -93,6 +93,7 @@ def vendite_page(
             "whatsapp_provider": settings.WHATSAPP_PROVIDER,
             "redemption_window_seconds": settings.LOYALTY_REDEMPTION_WINDOW_SECONDS,
             "manual_window_max_minutes": settings.LOYALTY_MANUAL_WINDOW_MAX_MINUTES,
+            "excel_start_row": int(settings.EXCEL_START_ROW),
         }
     )
     user_json = json.dumps(

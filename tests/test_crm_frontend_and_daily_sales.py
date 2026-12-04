@@ -713,3 +713,134 @@ class TestFrontendJsModulesAndPartitionLogic:
             assert resp.status_code == 200
             ids = [item["id"] for item in resp.json()]
             assert c_wind.id in ids, f"Expected Marco Neri (392...) to match query '{q}'"
+
+    def test_excel_inline_draft_and_filler_row_helpers_in_node(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            pytest.skip("Node.js is not installed on system")
+
+        node_script = """
+        const dummyEl = {
+            addEventListener() {},
+            querySelector() { return null; },
+            querySelectorAll() { return []; },
+            style: {},
+            classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+            dataset: {},
+        };
+        globalThis.window = {
+            location: { pathname: '/vendite', search: '', href: 'http://localhost/vendite', replace() {} },
+            innerWidth: 1280,
+            history: { replaceState() {} },
+            __LTDB_SALES_CONFIG__: { excel_start_row: 3 },
+        };
+        globalThis.document = {
+            getElementById() { return dummyEl; },
+            querySelector() { return dummyEl; },
+            querySelectorAll() { return []; },
+            addEventListener() {},
+            createElement() { return dummyEl; },
+            body: { appendChild() {}, style: {} },
+        };
+        globalThis.IntersectionObserver = class { observe() {} unobserve() {} };
+
+        const {
+            createEmptyInlineDraftRow,
+            isInlineDraftRowEdited,
+            hasInlineDraftContent,
+            getNextProgressiveRowNumber,
+            computeFillerRowLayout,
+            computeFillerRowCount,
+            removeInlineDraftRowFromList,
+            shouldDeleteDraftRowOnArrowUp,
+        } = await import('./src/static/js/sales_page.js');
+
+        // 1. Empty vs edited row detection
+        const emptyRow = createEmptyInlineDraftRow();
+        if (isInlineDraftRowEdited(emptyRow)) throw new Error('Empty row should not be edited');
+        if (hasInlineDraftContent([emptyRow], { customer_query: '', selected_customer: null })) {
+            throw new Error('Empty draft should not have content');
+        }
+
+        const priceRow = { ...emptyRow, selling_price: '89.50', excel_file_column: 0 };
+        if (!isInlineDraftRowEdited(priceRow)) throw new Error('Row with price should be edited');
+        if (!hasInlineDraftContent([priceRow], { customer_query: '', selected_customer: null })) {
+            throw new Error('Draft with edited row should have content');
+        }
+
+        if (!hasInlineDraftContent([emptyRow], { customer_query: 'Mario', selected_customer: null })) {
+            throw new Error('Draft with customer query should have content');
+        }
+
+        // 2. Progressive row numbering (empty falls back to excel_start_row; non-empty uses max + 1)
+        if (getNextProgressiveRowNumber([]) !== 3) {
+            throw new Error('Empty sales should start at configured excel_start_row=3');
+        }
+        if (getNextProgressiveRowNumber([{ excel_row_index: 2 }, { excel_row_index: 9 }]) !== 10) {
+            throw new Error('Should continue at max(excel_row_index) + 1 = 10');
+        }
+        if (getNextProgressiveRowNumber([{}, {}]) !== 3) {
+            throw new Error('Fallback positional indexing failed');
+        }
+
+        // 3. Filler row layout fills all the way past the bottom of the frame with full 40px rows (scrollable even with 0 sales)
+        const layout700 = computeFillerRowLayout(700, 34, 40);
+        const totalFillerH700 = layout700.fullRows * 40 + layout700.tailHeight;
+        if (layout700.fullRows !== 16 || totalFillerH700 <= (700 - 34 - 40)) {
+            throw new Error('Expected 16 full 40px filler rows (640px > 626px) for 700px container, got ' + JSON.stringify(layout700));
+        }
+        const layoutActive = computeFillerRowLayout(700, 34, 88);
+        if (layoutActive.fullRows !== 15) {
+            throw new Error('Active bar should shrink filler rows to 15, got ' + layoutActive.fullRows);
+        }
+        const fillers700 = computeFillerRowCount(700, 1, false);
+        const fillers1200 = computeFillerRowCount(1200, 1, false);
+        if (fillers1200 <= fillers700) throw new Error('Taller viewport should require more filler rows');
+        const fillersSmall = computeFillerRowCount(200, 1, true);
+        if (fillersSmall !== 2) throw new Error('200px viewport with 88px active block must fit 2 full rows, got ' + fillersSmall);
+
+        // 4. Individual row deletion (including row 0 in a multi-row draft without closing the transaction)
+        const rowA = { ...emptyRow, selling_price: '100', excel_file_column: 0 };
+        const rowB = { ...emptyRow, selling_price: '50', excel_file_column: 2 };
+        const rowC = { ...emptyRow, selling_price: '25', excel_file_column: 1 };
+
+        const delFirst = removeInlineDraftRowFromList([rowA, rowB], 0);
+        if (delFirst.resetAll || delFirst.rows.length !== 1 || delFirst.rows[0].selling_price !== '50' || delFirst.nextFocusRow !== 0) {
+            throw new Error('Deleting row 0 from multi-row draft must keep remaining row(s) open');
+        }
+        const delMid = removeInlineDraftRowFromList([rowA, rowB, rowC], 1);
+        if (delMid.resetAll || delMid.rows.length !== 2 || delMid.rows[0].selling_price !== '100' || delMid.rows[1].selling_price !== '25') {
+            throw new Error('Deleting middle row must remove only that row');
+        }
+        const delSole = removeInlineDraftRowFromList([rowA], 0);
+        if (!delSole.resetAll || delSole.rows.length !== 1 || isInlineDraftRowEdited(delSole.rows[0])) {
+            throw new Error('Deleting the sole draft row must reset to idle empty row');
+        }
+
+        // 5. ArrowUp deletes ONLY completely empty rows in multi-row drafts (never edited rows, never sole row, never col 11)
+        if (!shouldDeleteDraftRowOnArrowUp([rowA, emptyRow], 1, 2)) {
+            throw new Error('ArrowUp on empty row 1 must delete row 1');
+        }
+        if (!shouldDeleteDraftRowOnArrowUp([emptyRow, rowB], 0, 1)) {
+            throw new Error('ArrowUp on empty row 0 in multi-row draft must delete row 0');
+        }
+        if (shouldDeleteDraftRowOnArrowUp([rowA, rowB], 1, 2)) {
+            throw new Error('ArrowUp on edited row must NOT delete it');
+        }
+        if (shouldDeleteDraftRowOnArrowUp([emptyRow], 0, 1)) {
+            throw new Error('ArrowUp on sole row must NOT delete it');
+        }
+        if (shouldDeleteDraftRowOnArrowUp([emptyRow, rowB], 0, 11)) {
+            throw new Error('ArrowUp on shared customer column (11) must NOT delete row 0');
+        }
+
+        console.log('EXCEL_UX_HELPERS_OK');
+        """
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"Excel UX JS helper test failed: {res.stderr}"
+        assert "EXCEL_UX_HELPERS_OK" in res.stdout
+

@@ -123,20 +123,33 @@
 .sales-page__table-container {
     flex: 1;
     width: 100%;
-    overflow-y: auto;
+    overflow-y: scroll;
     overflow-x: auto;
     background: var(--bg-surface);
     border-radius: var(--radius-card);
     border: 1px solid var(--border-color);
     position: relative;
-    scrollbar-width: none;
-    /* Firefox */
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-color, #555) transparent;
 }
 
 .sales-page__table-container::-webkit-scrollbar {
-    width: 0;
-    height: 0;
+    display: block;
+    width: 6px;
+    height: 6px;
+}
+
+.sales-page__table-container::-webkit-scrollbar-track {
     background: transparent;
+}
+
+.sales-page__table-container::-webkit-scrollbar-thumb {
+    background-color: var(--border-color, rgba(160, 160, 160, 0.35));
+    border-radius: 999px;
+}
+
+.sales-page__table-container::-webkit-scrollbar-thumb:hover {
+    background-color: var(--text-secondary, rgba(160, 160, 160, 0.6));
 }
 
 /* Table styling */
@@ -156,9 +169,14 @@
     font-weight: 600;
     color: var(--text-secondary);
     border: 1px solid var(--border-color);
-    z-index: 10;
+    text-align: left;
+    z-index: 20;
     height: 34px;
     box-sizing: border-box;
+}
+
+.sales-table th.col-recon {
+    text-align: left;
 }
 
 .sales-table td {
@@ -235,11 +253,9 @@
 }
 
 /* Transaction Partition & Rowspan Customer Card */
-.sales-table tbody tr.tx-group-single,
-.sales-table tbody tr.tx-group-start,
-.sales-table tbody tr.tx-group-mid,
-.sales-table tbody tr.tx-group-end {
-    background: rgba(168, 199, 250, 0.03);
+/* Only rows associated with a registered/onboarding customer receive the lighter highlight */
+.sales-table tbody tr.tx-row--has-customer {
+    background: rgba(168, 199, 250, 0.045);
 }
 
 .sales-table tbody tr.tx-group-start td {
@@ -362,9 +378,12 @@
 }
 
 .sales-table tbody td.col-customer--spanned {
-    background: rgba(168, 199, 250, 0.06);
     border-left: 2px solid rgba(168, 199, 250, 0.35);
     height: auto !important;
+}
+
+.sales-table tbody tr.tx-row--has-customer td.col-customer--spanned {
+    background: rgba(168, 199, 250, 0.06);
 }
 
 .tx-customer-card {
@@ -563,16 +582,53 @@
 }
 
 .sales-inline-editor-row td {
-    background: rgba(168, 199, 250, 0.045);
+    background: #272a30;
     padding: 0 !important;
-    height: 36px;
+    height: 40px;
     vertical-align: middle !important;
     position: relative;
+}
+
+/* Desktop Excel-like sticky insertion row(s): always editable, slightly lighter opaque background, anchored at top on downward scroll */
+.sales-table--desktop tbody tr.sales-inline-editor-row {
+    height: 40px;
+}
+
+.sales-table--desktop tbody tr.sales-inline-editor-row td {
+    position: sticky;
+    top: var(--inline-sticky-top, 34px);
+    z-index: 12;
+    background: #272a30;
+    height: 40px;
+    box-shadow: inset 0 -1px 0 var(--border-color), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.sales-table--desktop tbody tr.sales-inline-editor-row:hover td {
+    background: #2c3037;
+}
+
+.sales-table--desktop tbody tr.sales-inline-editor-row--active td {
+    background: #252f3d;
+    box-shadow: inset 0 -1px 0 rgba(168, 199, 250, 0.28), inset 0 1px 0 rgba(168, 199, 250, 0.22);
+}
+
+.sales-table--desktop tbody tr.sales-inline-editor-row--active:hover td {
+    background: #293545;
+}
+
+.sales-table--desktop tbody tr.sales-inline-editor-row--active td:first-child {
+    box-shadow: inset 3px 0 0 var(--accent), inset 0 -1px 0 rgba(168, 199, 250, 0.28), inset 0 1px 0 rgba(168, 199, 250, 0.22);
 }
 
 .sales-inline-editor-row td.col-status {
     padding: 0 4px !important;
     text-align: center;
+    background: #2f333a;
+    color: var(--text-muted);
+}
+
+.sales-table--desktop tbody tr.sales-inline-editor-row--active td.col-status {
+    background: #283546;
 }
 
 .sales-inline-editor-row td.col-customer {
@@ -581,9 +637,120 @@
     vertical-align: middle !important;
 }
 
+.sales-table--desktop tbody tr.sales-inline-editor-row td.col-customer {
+    z-index: 15;
+    overflow: visible;
+}
+
 .sales-inline-editor-row td:focus-within {
     box-shadow: inset 0 0 0 2px var(--accent);
-    background: rgba(168, 199, 250, 0.1);
+    background: #2c3747 !important;
+}
+
+.sales-inline-editor-row .inline-row-num {
+    font-size: 12px;
+    font-weight: 500;
+    color: rgba(154, 160, 166, 0.65);
+    user-select: none;
+}
+
+.sales-inline-editor-row .excel-grid-cancel-btn {
+    display: none;
+}
+
+.sales-inline-editor-row--active .inline-row-num {
+    display: none;
+}
+
+.sales-inline-editor-row--active .excel-grid-cancel-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+/* Sticky Action Bar for Active Draft Transaction */
+.sales-table--desktop tbody tr.sales-inline-actions-row {
+    display: none;
+    height: auto !important;
+}
+
+.sales-table--desktop tbody tr.sales-inline-actions-row--visible {
+    display: table-row;
+}
+
+.sales-table--desktop tbody tr.sales-inline-actions-row:hover {
+    background: transparent !important;
+}
+
+.sales-table--desktop tbody tr.sales-inline-actions-row td {
+    position: sticky;
+    top: var(--inline-actions-sticky-top, 74px);
+    z-index: 11;
+    height: auto !important;
+    padding: 6px 10px 8px 10px !important;
+    background: #1c242d;
+    border-left: none !important;
+    border-right: none !important;
+    border-top: none !important;
+    border-bottom: 1px solid rgba(168, 199, 250, 0.35);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+.sales-inline-actions-row .tx-open-actions-bar__dot {
+    background: var(--accent);
+    box-shadow: 0 0 6px rgba(168, 199, 250, 0.7);
+}
+
+.sales-inline-actions-row .js-inline-tx-target {
+    width: auto;
+    max-width: 240px;
+    font-size: 11.5px;
+    padding: 3px 8px;
+}
+
+/* Floating customer autocomplete dropdown in sticky desktop editor row */
+.sales-table--desktop .sales-inline-editor-row .inline-cust-dropdown {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    right: 0;
+    margin-top: 0;
+    z-index: 40;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.48);
+}
+
+/* Dummy ("finte") Excel-like Filler Rows */
+.sales-table--desktop tbody tr.sales-filler-row {
+    height: 40px;
+    pointer-events: none;
+    user-select: none;
+}
+
+.sales-table--desktop tbody tr.sales-filler-row:hover {
+    background: transparent;
+}
+
+.sales-table--desktop tbody tr.sales-filler-row td {
+    height: 40px;
+    background: transparent;
+    border-color: rgba(255, 255, 255, 0.05);
+}
+
+.sales-table--desktop tbody tr.sales-filler-row td.col-status {
+    background: rgba(154, 160, 166, 0.14);
+    color: rgba(154, 160, 166, 0.55);
+    font-weight: 500;
+    border: none !important;
+}
+
+.sales-table--desktop tbody tr.sales-filler-row--tail,
+.sales-table--desktop tbody tr.sales-filler-row--tail td {
+    height: auto;
+    min-height: 0;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    overflow: hidden;
+    line-height: 1;
 }
 
 .excel-grid-input {
@@ -596,8 +763,8 @@
     color: var(--text-primary);
     font-size: 12.5px;
     font-family: inherit;
-    text-align: center;
-    padding: 4px 5px;
+    text-align: left;
+    padding: 4px 6px;
     outline: none;
     font-variant-numeric: tabular-nums;
 }

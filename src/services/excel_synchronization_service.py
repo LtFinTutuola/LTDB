@@ -659,6 +659,17 @@ def _process_crm_for_pushed_rows(
         )
         if is_locked_open_confirmed and old_tx is not None and old_customer and old_customer.phone_number:
             if not raw_phone:
+                if item.excel_row_index in changed_prices:
+                    # Cashier modified the sale price in Excel while Col O was blank:
+                    # keep the sale attached to its transaction, recalculate loyalty, and restore Col O.
+                    col_o_mismatch_tx_ids.add(str(old_tx.id))
+                    force_full_state = True
+                    locked_phone = old_customer.phone_number
+                    sale.customer_phone = locked_phone
+                    sale.pii_cleaned = False
+                    db.add(sale)
+                    valid_crm_entries.append((item.excel_row_index, item, sale, locked_phone))
+                    continue
                 old_tx_id_str = str(old_tx.id)
                 updated_open_tx_ids.add(old_tx_id_str)
                 force_full_state = True
@@ -666,7 +677,7 @@ def _process_crm_for_pushed_rows(
                     db=db,
                     sale=sale,
                     old_tx=old_tx,
-                    manual_price_edited=(item.excel_row_index in changed_prices),
+                    manual_price_edited=False,
                 )
                 if still_open_confirmed and old_tx_id_str not in open_confirmed_tx_ids_to_schedule:
                     open_confirmed_tx_ids_to_schedule.append(old_tx_id_str)
@@ -682,9 +693,23 @@ def _process_crm_for_pushed_rows(
             valid_crm_entries.append((item.excel_row_index, item, sale, locked_phone))
             continue
 
+        # Case C0: Row belongs to an anonymous transaction (customer_id is None, closed_at is None).
+        # Preserve the transaction link when Excel edits prices/details without specifying a phone.
+        if old_tx is not None and old_tx.customer_id is None:
+            if not raw_phone:
+                continue
+
         # Case C: Row was linked to an unconfirmed (`IDENTIFICATION_PENDING` or `PENDING_ONBOARDING`) open tx
         if old_tx is not None:
             old_phone = old_customer.phone_number if old_customer else None
+            if not raw_phone and old_customer and old_phone and item.excel_row_index in changed_prices:
+                # Price edit in Excel with blank Col O must not detach the sale from its transaction
+                force_full_state = True
+                sale.customer_phone = old_phone
+                sale.pii_cleaned = False
+                db.add(sale)
+                valid_crm_entries.append((item.excel_row_index, item, sale, old_phone))
+                continue
             if not raw_phone or phone_invalid or parsed_phone != old_phone:
                 old_tx_id_str = str(old_tx.id)
                 updated_open_tx_ids.add(old_tx_id_str)

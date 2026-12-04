@@ -603,3 +603,133 @@ class TestMacroArea2PriceCorrectionOnClosedAndReconciledSales:
         assert len(redemptions) == 1
         assert redemptions[0]["points_delta"] == -500
         assert sorted(corrections) == [-45, 30]
+
+    def test_excel_price_edit_on_ltdb_ui_sales_preserves_transaction_and_links_anonymous_customer(
+        self, db_session: Session
+    ):
+        """
+        Regression tests for two LTDB <-> Excel interaction bugs:
+        1. Editing the price in Excel of an anonymous LTDB_UI transaction (customer_id=None) OR an open
+           customer-linked LTDB_UI transaction (even with blank Col O) must update the price WITHOUT
+           detaching the sale from its Transaction (`sale.transaction_id` preserved).
+        2. Linking a customer later to an anonymous LTDB_UI transaction via PATCH /api/v1/transactions/{id}
+           must set `pii_cleaned = False`, open the redemption window, and emit Col O / Col P in `full_state`.
+        """
+        client = TestClient(app)
+        customer = _create_active_customer(
+            db_session,
+            phone="3406009999",
+            first_name="Giulia",
+            last_name="Bianchi",
+            initial_points=100,
+        )
+
+        # A. Create an anonymous 2-row transaction from LTDB UI
+        res_anon = client.post(
+            "/api/v1/transactions",
+            json={
+                "date": "2026-11-24",
+                "customer_id": None,
+                "items": [
+                    {"starting_price": 50.0, "selling_price": 40.0, "excel_file_column": 0},
+                    {"starting_price": 30.0, "selling_price": 25.0, "excel_file_column": 1},
+                ],
+            },
+        )
+        assert res_anon.status_code == 201
+        anon_tx_id = res_anon.json()["id"]
+
+        anon_sales = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.transaction_id == anon_tx_id)
+            .order_by(ExcelSale.excel_row_index)
+            .all()
+        )
+        assert len(anon_sales) == 2
+        # Mark synced as if forwarder applied full_state to Excel
+        for s in anon_sales:
+            s.excel_synced = True
+            db_session.add(s)
+        db_session.commit()
+
+        # Cashier edits row 1's price in Excel (40 -> 35) with blank Col O
+        res_edit_anon = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-11-24",
+                "rows": [
+                    {
+                        "excel_row_index": anon_sales[0].excel_row_index,
+                        "excel_file_column": 0,
+                        "starting_price": 50.0,
+                        "selling_price": 35.0,
+                        "phone_number": None,
+                    },
+                    {
+                        "excel_row_index": anon_sales[1].excel_row_index,
+                        "excel_file_column": 1,
+                        "starting_price": 30.0,
+                        "selling_price": 25.0,
+                        "phone_number": None,
+                    },
+                ],
+            },
+        )
+        assert res_edit_anon.status_code == 200
+        db_session.refresh(anon_sales[0])
+        db_session.refresh(anon_sales[1])
+        assert float(anon_sales[0].selling_price) == 35.0
+        assert str(anon_sales[0].transaction_id) == anon_tx_id
+        assert str(anon_sales[1].transaction_id) == anon_tx_id
+
+        # Link customer to that anonymous transaction (simulating '+ Cliente' button in LTDB UI)
+        res_link = client.patch(
+            f"/api/v1/transactions/{anon_tx_id}",
+            json={"customer_id": customer.id},
+        )
+        assert res_link.status_code == 200
+        db_session.refresh(anon_sales[0])
+        db_session.refresh(anon_sales[1])
+        assert anon_sales[0].pii_cleaned is False
+        assert anon_sales[1].pii_cleaned is False
+        assert anon_sales[0].customer_phone == "3406009999"
+
+        # B. Now cashier edits row 1's price in Excel (35 -> 45) while Col O is blank:
+        #    MUST preserve transaction link, recalculate points (45 + 25 = 70), and restore Col O in full_state!
+        res_edit_linked = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": "2026-11-24",
+                "rows": [
+                    {
+                        "excel_row_index": anon_sales[0].excel_row_index,
+                        "excel_file_column": 0,
+                        "starting_price": 50.0,
+                        "selling_price": 45.0,
+                        "phone_number": None,
+                    },
+                    {
+                        "excel_row_index": anon_sales[1].excel_row_index,
+                        "excel_file_column": 1,
+                        "starting_price": 30.0,
+                        "selling_price": 25.0,
+                        "phone_number": "3406009999",
+                    },
+                ],
+            },
+        )
+        assert res_edit_linked.status_code == 200
+        db_session.refresh(anon_sales[0])
+        assert float(anon_sales[0].selling_price) == 45.0
+        assert str(anon_sales[0].transaction_id) == anon_tx_id
+        fs_rows = {
+            r["excel_row_index"]: r
+            for r in res_edit_linked.json()["full_state"]["rows"]
+        }
+        assert fs_rows[anon_sales[0].excel_row_index]["col_o_phone"] == "3406009999"
+        # Close transaction and verify final points balance reflects updated price (45 + 25 = 70)
+        res_close = client.post(f"/api/v1/transactions/{anon_tx_id}/close")
+        assert res_close.status_code == 200
+        cust_detail = client.get(f"/api/v1/customers/{customer.id}").json()
+        assert cust_detail["points_balance"] == 170  # 100 initial + 45 + 25
+

@@ -31,13 +31,111 @@ import { initSalesChat } from './sales_chat.js';
 const currentUser = (typeof window !== 'undefined' && window.__LTDB_USER__) || { role: 'base' };
 const canManageSales = currentUser.role === 'cassa' || currentUser.role === 'admin';
 
+export function createEmptyInlineDraftRow() {
+    return {
+        starting_price: '',
+        excel_file_column: null,
+        selling_price: '',
+        raw_article_code: '',
+    };
+}
+
+export function isInlineDraftRowEdited(row) {
+    if (!row) return false;
+    return (
+        String(row.starting_price || '').trim() !== '' ||
+        String(row.selling_price || '').trim() !== '' ||
+        String(row.raw_article_code || '').trim() !== ''
+    );
+}
+
+export function hasInlineDraftContent(rows, draft) {
+    if (Array.isArray(rows) && rows.some((r) => isInlineDraftRowEdited(r))) {
+        return true;
+    }
+    if (draft) {
+        if (String(draft.customer_query || '').trim() !== '') return true;
+        if (draft.selected_customer && draft.selected_customer.id) return true;
+    }
+    return false;
+}
+
+export function getNextProgressiveRowNumber(sales) {
+    if (!Array.isArray(sales) || sales.length === 0) {
+        const startRow =
+            typeof window !== 'undefined' &&
+            window.__LTDB_SALES_CONFIG__ &&
+            Number.isFinite(Number(window.__LTDB_SALES_CONFIG__.excel_start_row))
+                ? Number(window.__LTDB_SALES_CONFIG__.excel_start_row)
+                : 2;
+        return Math.max(1, startRow);
+    }
+    let maxRowIdx = 0;
+    for (let i = 0; i < sales.length; i++) {
+        const s = sales[i];
+        const idxVal =
+            s && s.excel_row_index !== null && s.excel_row_index !== undefined
+                ? parseInt(s.excel_row_index, 10)
+                : i + 1;
+        if (!Number.isNaN(idxVal) && idxVal > maxRowIdx) {
+            maxRowIdx = idxVal;
+        }
+    }
+    return maxRowIdx + 1;
+}
+
+export function computeFillerRowLayout(containerHeight, theadHeight = 34, activeBlockHeight = 40) {
+    const ROW_HEIGHT = 40;
+    const safeContainer = Number(containerHeight) > 0 ? Number(containerHeight) : 0;
+    if (safeContainer <= 0) {
+        return { fullRows: 0, tailHeight: 0 };
+    }
+    const safeThead = Number(theadHeight) > 0 ? Number(theadHeight) : 34;
+    const safeBlock = Math.max(0, Number(activeBlockHeight) || 0);
+    // Always fill past the bottom edge of the frame with full 40px rows so even an empty day fills the frame and scrolls smoothly
+    const remaining = Math.max(0, Math.floor(safeContainer - safeThead - safeBlock));
+    const fullRows = Math.max(1, Math.ceil((remaining + 1) / ROW_HEIGHT));
+    return { fullRows, tailHeight: 0 };
+}
+
+export function computeFillerRowCount(containerHeight, draftRowCount = 1, draftActive = false) {
+    const ROW_HEIGHT = 40;
+    const ACTIONS_HEIGHT = draftActive ? 48 : 0;
+    const activeBlockHeight = Math.max(0, draftRowCount) * ROW_HEIGHT + ACTIONS_HEIGHT;
+    const { fullRows, tailHeight } = computeFillerRowLayout(containerHeight, 34, activeBlockHeight);
+    return fullRows + (tailHeight > 0 ? 1 : 0);
+}
+
+export function removeInlineDraftRowFromList(rows, rowIdx) {
+    if (!Array.isArray(rows) || rows.length <= 1) {
+        return { rows: [createEmptyInlineDraftRow()], resetAll: true, nextFocusRow: 0 };
+    }
+    const nextRows = rows.slice();
+    const clampedIdx = Math.max(0, Math.min(rowIdx, nextRows.length - 1));
+    nextRows.splice(clampedIdx, 1);
+    const nextFocusRow = Math.max(0, Math.min(clampedIdx, nextRows.length - 1));
+    return { rows: nextRows, resetAll: false, nextFocusRow };
+}
+
+export function shouldDeleteDraftRowOnArrowUp(rows, rowIdx, colIdx) {
+    if (!Array.isArray(rows) || rows.length <= 1) return false;
+    if (colIdx === 11) return false; // shared rowspan customer column
+    const row = rows[rowIdx];
+    return Boolean(row) && !isInlineDraftRowEdited(row);
+}
+
 const state = {
     sales: [],
     activeCell: null, // { row: ..., col: ... }
     activeSaleId: null,
     desktopCellMatrix: [],
     mobileCellMatrix: [],
-    inlineEditorOpen: false,
+    inlineEditorOpen: false, // used by mobile compact editor
+    inlineDraftActive: false,
+    inlineDraftTargetManuallyCleared: false,
+    inlineDraftLastFocusedRow: 0,
+    inlineDraftRows: [createEmptyInlineDraftRow()],
+    lastSalesViewHeight: 0,
     inlineSubmitting: false,
     inlineDraft: {
         starting_price: '',
@@ -344,6 +442,9 @@ function init() {
                 if (dom.statsView) dom.statsView.style.display = 'none';
                 if (dom.historyView) dom.historyView.style.display = 'none';
                 dom.salesView.style.display = 'block';
+                if (!isMobileLayout()) {
+                    requestAnimationFrame(() => syncFillerRows());
+                }
             } else if (target === 'stats') {
                 dom.salesView.style.display = 'none';
                 if (dom.historyView) dom.historyView.style.display = 'none';
@@ -411,6 +512,16 @@ function init() {
     }
 
     document.addEventListener('keydown', handleKeyNav);
+
+    // Keep dummy filler rows matched to viewport height on resize
+    if (typeof ResizeObserver !== 'undefined' && dom.salesView) {
+        const ro = new ResizeObserver(() => {
+            if (!isMobileLayout() && dom.tbody) {
+                syncFillerRows();
+            }
+        });
+        ro.observe(dom.salesView);
+    }
 
     // Init collapsible & resizable desktop work panel
     initWorkPanelController();
@@ -482,6 +593,7 @@ async function fetchDailySales(dateStr, silent = false) {
         const res = await fetch(url).then(r => r.json());
 
         if (res.status === 'success') {
+            if (!silent && dom.loading) dom.loading.style.display = 'none';
             const oldLength = state.sales.length;
             const salesChanged = !silent || JSON.stringify(state.sales) !== JSON.stringify(res.data);
             if (salesChanged) {
@@ -490,11 +602,8 @@ async function fetchDailySales(dateStr, silent = false) {
             }
 
             if (silent && state.sales.length > oldLength) {
-                // Scroll to bottom when new records arrive
-                const container = document.querySelector('.sales-page__table-container');
-                if (container) {
-                    container.scrollTop = container.scrollHeight;
-                }
+                // Reveal newly added sales while keeping the insertion row inside the viewport
+                scrollToRevealNewSales();
             }
         } else {
             console.error("API error", res);
@@ -545,10 +654,16 @@ function renderOrphanCustomerLinker(td, sale) {
 
     const linkCustomer = async (customerId) => {
         try {
-            await api.createTransactionFromExcelSales({
-                excel_sale_ids: [sale.id],
-                customer_id: customerId,
-            });
+            if (sale.transaction_id) {
+                await api.updateTransaction(sale.transaction_id, {
+                    customer_id: customerId,
+                });
+            } else {
+                await api.createTransactionFromExcelSales({
+                    excel_sale_ids: [sale.id],
+                    customer_id: customerId,
+                });
+            }
             state.linkingOrphanSaleId = null;
             showSalesToast('Cliente associato • Finestra sconto aperta!');
             await fetchDailySales(dom.datePicker.value, true);
@@ -581,10 +696,16 @@ function renderOrphanCustomerLinker(td, sale) {
                 ev.stopPropagation();
                 try {
                     const onb = await api.startCustomerOnboarding(q);
-                    await api.createTransactionFromExcelSales({
-                        excel_sale_ids: [sale.id],
-                        customer_id: onb.customer.id,
-                    });
+                    if (sale.transaction_id) {
+                        await api.updateTransaction(sale.transaction_id, {
+                            customer_id: onb.customer.id,
+                        });
+                    } else {
+                        await api.createTransactionFromExcelSales({
+                            excel_sale_ids: [sale.id],
+                            customer_id: onb.customer.id,
+                        });
+                    }
                     state.linkingOrphanSaleId = null;
                     showSalesToast('Modulo WhatsApp inviato e riga associata!');
                     await fetchDailySales(dom.datePicker.value, true);
@@ -680,7 +801,8 @@ function renderOrphanCustomerLinker(td, sale) {
 function renderCustomerPartitionCell(td, sale, spanInfo) {
     td.innerHTML = '';
     const tx = sale ? sale.transaction : null;
-    if (!tx) {
+    const txHasCustomer = Boolean(tx && tx.customer && tx.customer.id);
+    if (!tx || (!txHasCustomer && !(sale && sale.customer_phone))) {
         if (canManageSales && sale && state.linkingOrphanSaleId === sale.id) {
             renderOrphanCustomerLinker(td, sale);
             return;
@@ -688,9 +810,13 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
         if (sale && sale.customer_phone) {
             td.innerHTML = `<span style="font-size: 11px; color: var(--text-muted);">${_esc(sale.customer_phone)}</span>`;
         } else if (canManageSales && sale && sale.status !== 'UNPROCESSABLE') {
+            const wrap = document.createElement('div');
+            wrap.className = 'tx-customer-card';
+
             const btnLink = document.createElement('button');
             btnLink.type = 'button';
             btnLink.className = 'btn-link-orphan-customer';
+            btnLink.style.alignSelf = 'flex-start';
             btnLink.title = 'Associa cliente a questa vendita e apri finestra sconto';
             btnLink.textContent = '+ Cliente';
             btnLink.addEventListener('click', (e) => {
@@ -698,7 +824,16 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
                 state.linkingOrphanSaleId = sale.id;
                 renderTable();
             });
-            td.appendChild(btnLink);
+            wrap.appendChild(btnLink);
+
+            const spanCount = spanInfo ? spanInfo.spanCount : 1;
+            if (tx && spanCount > 1) {
+                const caption = document.createElement('div');
+                caption.className = 'tx-group-caption';
+                caption.textContent = `${spanCount} righe · € ${Number(tx.net_payable || 0).toFixed(2)}`;
+                wrap.appendChild(caption);
+            }
+            td.appendChild(wrap);
         } else {
             td.innerHTML = `<span style="color: var(--text-muted); font-size: 12px;">-</span>`;
         }
@@ -888,10 +1023,15 @@ function attachCellClickListener(td, tr) {
 }
 
 function renderTable() {
+    const savedScrollTop = dom.salesView ? dom.salesView.scrollTop : 0;
     const activeEl = document.activeElement;
     const focusedInlineGridCol =
         activeEl && activeEl.dataset && activeEl.dataset.gridCol !== undefined
             ? parseInt(activeEl.dataset.gridCol, 10)
+            : null;
+    const focusedDraftRow =
+        activeEl && activeEl.dataset && activeEl.dataset.draftRow !== undefined
+            ? parseInt(activeEl.dataset.draftRow, 10)
             : null;
     const isExternalInputFocused = activeEl && (
         activeEl.tagName === 'INPUT' ||
@@ -932,7 +1072,8 @@ function renderTable() {
         return;
     }
 
-    dom.empty.style.display = state.sales.length === 0 ? 'block' : 'none';
+    // On desktop with canManageSales, the always-ready edit row + Excel filler rows populate the view cleanly
+    dom.empty.style.display = state.sales.length === 0 && isMobileLayout() ? 'block' : 'none';
     if (dom.table) dom.table.style.display = '';
     if (dom.tableMobile) dom.tableMobile.style.display = '';
 
@@ -948,6 +1089,9 @@ function renderTable() {
 
         // --- 1. Desktop Row (Semantic columns + Transaction rowspan partition) ---
         const isOpenWindowRow = Boolean(sale.transaction && sale.transaction.window_open);
+        const hasLinkedCustomer = Boolean(
+            sale.transaction && sale.transaction.customer && sale.transaction.customer.id
+        );
         if (dom.tbody) {
             const tr = document.createElement('tr');
             tr.dataset.saleId = sale.id;
@@ -957,6 +1101,9 @@ function renderTable() {
             }
             if (spanInfo.groupRole) {
                 tr.classList.add(`tx-group-${spanInfo.groupRole}`);
+            }
+            if (hasLinkedCustomer) {
+                tr.classList.add('tx-row--has-customer');
             }
             if (isOpenWindowRow) {
                 tr.classList.add('tx-row--window-open');
@@ -1035,6 +1182,9 @@ function renderTable() {
             if (spanInfo.groupRole) {
                 trMobile.classList.add(`tx-group-${spanInfo.groupRole}`);
             }
+            if (hasLinkedCustomer) {
+                trMobile.classList.add('tx-row--has-customer');
+            }
             if (isOpenWindowRow) {
                 trMobile.classList.add('tx-row--window-open');
             }
@@ -1112,6 +1262,14 @@ function renderTable() {
         appendInlineSaleEntryRow();
     }
 
+    // Append non-editable grey-numbered Excel filler rows on desktop for free scrolling
+    appendFillerRows();
+
+    // Restore scroll position so re-renders never jump
+    if (dom.salesView && savedScrollTop > 0) {
+        dom.salesView.scrollTop = savedScrollTop;
+    }
+
     // Restore or set initial active cell without stealing focus
     if (prevActiveId) {
         const newIdx = state.sales.findIndex(s => s.id === prevActiveId);
@@ -1124,11 +1282,18 @@ function renderTable() {
         setActiveCell(0, 0, false, false);
     }
 
-    // Restore focus inside Excel-like inline row after silent poll re-render
-    if (focusedInlineGridCol !== null && state.inlineEditorOpen && dom.tbody) {
-        const targetInlineInput = dom.tbody.querySelector(
-            `.sales-inline-editor-row [data-grid-col="${focusedInlineGridCol}"]`
-        );
+    // Restore focus inside Excel-like inline row(s) after silent poll re-render
+    if (focusedInlineGridCol !== null && dom.tbody) {
+        const targetRow = focusedDraftRow !== null && !Number.isNaN(focusedDraftRow)
+            ? Math.min(focusedDraftRow, state.inlineDraftRows.length - 1)
+            : 0;
+        const targetInlineInput =
+            dom.tbody.querySelector(
+                `.sales-inline-editor-row [data-draft-row="${targetRow}"][data-grid-col="${focusedInlineGridCol}"]`
+            ) ||
+            dom.tbody.querySelector(
+                `.sales-inline-editor-row [data-grid-col="${focusedInlineGridCol}"]`
+            );
         if (targetInlineInput) {
             targetInlineInput.focus();
             if (selectionStart !== null && selectionEnd !== null && 'setSelectionRange' in targetInlineInput) {
@@ -1151,6 +1316,10 @@ function renderTable() {
 }
 
 function resetInlineDraft() {
+    state.inlineDraftActive = false;
+    state.inlineDraftTargetManuallyCleared = false;
+    state.inlineDraftLastFocusedRow = 0;
+    state.inlineDraftRows = [createEmptyInlineDraftRow()];
     state.inlineDraft = {
         starting_price: '',
         excel_file_column: null,
@@ -1175,11 +1344,55 @@ function getOpenTransactionsOnScreen() {
     return Array.from(seen.values());
 }
 
-function focusInlineGridColumn(colIndex) {
+function scrollToRevealNewSales() {
+    const container = dom.salesView || document.querySelector('.sales-page__table-container');
+    if (!container) return;
+    if (isMobileLayout()) {
+        container.scrollTop = container.scrollHeight;
+        return;
+    }
+    if (!dom.tbody) return;
+    const realRows = dom.tbody.querySelectorAll('tr[data-sale-id]');
+    const lastRealRow = realRows.length > 0 ? realRows[realRows.length - 1] : null;
+    if (!lastRealRow) return;
+
+    let flowEnd = lastRealRow.offsetTop + lastRealRow.offsetHeight;
+    let sibling = lastRealRow.nextElementSibling;
+    while (sibling && sibling.classList.contains('tx-open-actions-row')) {
+        flowEnd += sibling.offsetHeight;
+        sibling = sibling.nextElementSibling;
+    }
+
+    const draftRows = dom.tbody.querySelectorAll('tr.sales-inline-editor-row');
+    let insertionHeight = 0;
+    draftRows.forEach((r) => {
+        insertionHeight += r.offsetHeight || 40;
+    });
+    const actionsRow = dom.tbody.querySelector('tr.sales-inline-actions-row');
+    if (actionsRow && state.inlineDraftActive) {
+        insertionHeight += actionsRow.offsetHeight || 48;
+    }
+
+    const targetBottom = flowEnd + insertionHeight;
+    // Keep 1 filler row (40px) below the insertion block so new sales & insertion row are both visible
+    const desiredScrollTop = Math.max(0, targetBottom - container.clientHeight + 40);
+    container.scrollTop = desiredScrollTop;
+}
+
+function focusInlineGridCell(rowIdx, colIdx) {
     if (!dom.tbody) return false;
-    const clamped = Math.max(1, Math.min(11, colIndex));
-    const el = dom.tbody.querySelector(`.sales-inline-editor-row [data-grid-col="${clamped}"]`);
+    const safeRow = Math.max(0, Math.min(rowIdx, state.inlineDraftRows.length - 1));
+    const clampedCol = Math.max(1, Math.min(11, colIdx));
+    const lookupRow = clampedCol === 11 ? 0 : safeRow;
+    const el =
+        dom.tbody.querySelector(
+            `.sales-inline-editor-row [data-draft-row="${lookupRow}"][data-grid-col="${clampedCol}"]`
+        ) ||
+        dom.tbody.querySelector(`.sales-inline-editor-row [data-grid-col="${clampedCol}"]`);
     if (el) {
+        if (clampedCol !== 11) {
+            state.inlineDraftLastFocusedRow = safeRow;
+        }
         el.focus();
         if (typeof el.select === 'function' && el.tagName === 'INPUT') {
             el.select();
@@ -1189,7 +1402,105 @@ function focusInlineGridColumn(colIndex) {
     return false;
 }
 
+function focusInlineGridColumn(colIndex) {
+    return focusInlineGridCell(state.inlineDraftLastFocusedRow || 0, colIndex);
+}
+
+function buildInlineDraftSummaryText() {
+    const editedRows = state.inlineDraftRows.filter((r) => isInlineDraftRowEdited(r));
+    const rowCount = Math.max(1, editedRows.length || state.inlineDraftRows.length);
+    let total = 0;
+    editedRows.forEach((r) => {
+        const val = parseFloat(String(r.selling_price || '').replace(',', '.'));
+        if (!Number.isNaN(val)) total += val;
+    });
+    const label = rowCount === 1 ? '1 riga' : `${rowCount} righe`;
+    return `${label} · € ${total.toFixed(2)}`;
+}
+
+function syncInlineDraftActiveState({ fromCustomerInput = false } = {}) {
+    const wasActive = state.inlineDraftActive;
+    const shouldBeActive =
+        state.inlineDraftRows.length > 1 ||
+        hasInlineDraftContent(state.inlineDraftRows, state.inlineDraft);
+
+    if (!wasActive && shouldBeActive && !fromCustomerInput && !state.inlineDraftTargetManuallyCleared) {
+        const openTxs = getOpenTransactionsOnScreen();
+        if (
+            openTxs.length > 0 &&
+            !state.inlineDraft.target_open_tx_id &&
+            !state.inlineDraft.selected_customer &&
+            String(state.inlineDraft.customer_query || '').trim() === ''
+        ) {
+            state.inlineDraft.target_open_tx_id = openTxs[openTxs.length - 1].id;
+            const actionsRow = dom.tbody ? dom.tbody.querySelector('tr.sales-inline-actions-row') : null;
+            const modeSelect = actionsRow ? actionsRow.querySelector('.js-inline-tx-target') : null;
+            if (modeSelect) modeSelect.value = state.inlineDraft.target_open_tx_id;
+            const firstEditorRow = dom.tbody ? dom.tbody.querySelector('tr.sales-inline-editor-row') : null;
+            if (firstEditorRow && typeof firstEditorRow._syncCustomerVisibility === 'function') {
+                firstEditorRow._syncCustomerVisibility();
+            }
+        }
+    }
+
+    state.inlineDraftActive = shouldBeActive;
+
+    if (!dom.tbody) return;
+    const editorRows = dom.tbody.querySelectorAll('tr.sales-inline-editor-row');
+    editorRows.forEach((rowEl) => {
+        rowEl.classList.toggle('sales-inline-editor-row--active', shouldBeActive);
+    });
+
+    const actionsRow = dom.tbody.querySelector('tr.sales-inline-actions-row');
+    if (actionsRow) {
+        actionsRow.classList.toggle('sales-inline-actions-row--visible', shouldBeActive);
+        const metaEl = actionsRow.querySelector('.js-inline-draft-meta');
+        if (metaEl) {
+            metaEl.textContent = buildInlineDraftSummaryText();
+        }
+    }
+
+    // Recompute exact filler height whenever the sticky actions bar appears or disappears
+    if (wasActive !== shouldBeActive) {
+        syncFillerRows();
+    }
+}
+
+function addInlineDraftRowAndFocus(colIdx = 1) {
+    state.inlineDraftRows.push(createEmptyInlineDraftRow());
+    state.inlineDraftActive = true;
+    const newRowIdx = state.inlineDraftRows.length - 1;
+    const targetCol = colIdx === 11 ? 1 : Math.max(1, Math.min(10, colIdx));
+    renderTable();
+    requestAnimationFrame(() => {
+        focusInlineGridCell(newRowIdx, targetCol);
+    });
+}
+
+function removeInlineDraftRow(rowIdx, focusCol = 1) {
+    const result = removeInlineDraftRowFromList(state.inlineDraftRows, rowIdx);
+    if (result.resetAll) {
+        state.inlineEditorOpen = false;
+        resetInlineDraft();
+        renderTable();
+        return;
+    }
+    state.inlineDraftRows = result.rows;
+    state.inlineDraftActive =
+        state.inlineDraftRows.length > 1 ||
+        hasInlineDraftContent(state.inlineDraftRows, state.inlineDraft);
+    const targetCol = Math.max(1, Math.min(10, focusCol));
+    renderTable();
+    requestAnimationFrame(() => {
+        focusInlineGridCell(result.nextFocusRow, targetCol);
+    });
+}
+
 function openInlineExcelRow(focusCol = 1) {
+    if (!isMobileLayout()) {
+        focusInlineGridCell(0, focusCol);
+        return;
+    }
     state.inlineEditorOpen = true;
     state.inlineDraft.pendingFocusCol = Math.max(1, Math.min(11, focusCol));
     // Auto-merge by default into the active open transaction on screen when no customer/target is set yet
@@ -1198,13 +1509,6 @@ function openInlineExcelRow(focusCol = 1) {
         state.inlineDraft.target_open_tx_id = openTxs[openTxs.length - 1].id;
     }
     renderTable();
-    requestAnimationFrame(() => {
-        focusInlineGridColumn(state.inlineDraft.pendingFocusCol ?? 1);
-        const editorRow = dom.tbody ? dom.tbody.querySelector('.sales-inline-editor-row') : null;
-        if (editorRow) {
-            editorRow.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-        }
-    });
 }
 
 function getActiveInlineEditorRow() {
@@ -1213,31 +1517,67 @@ function getActiveInlineEditorRow() {
     return targetTbody ? targetTbody.querySelector('.sales-inline-editor-row') : null;
 }
 
-async function submitInlineSaleDraft() {
-    if (state.inlineSubmitting) return;
-    const draft = state.inlineDraft;
-    const rawSell = String(draft.selling_price || '').replace(',', '.').trim();
-    const rawStart = String(draft.starting_price || '').replace(',', '.').trim();
+function buildPayloadItemFromDraftRow(row) {
+    const rawSell = String(row.selling_price || '').replace(',', '.').trim();
+    const rawStart = String(row.starting_price || '').replace(',', '.').trim();
     const sellNum = parseFloat(rawSell);
     if (rawSell === '' || Number.isNaN(sellNum)) {
-        showSalesToast('Inserisci un importo in una delle colonne categoria (es. B, Sam/AT, V...).', 'error');
-        return;
+        return null;
     }
     const startNum = rawStart !== '' && !Number.isNaN(parseFloat(rawStart)) ? parseFloat(rawStart) : sellNum;
-    const catCol = draft.excel_file_column !== null && draft.excel_file_column !== undefined
-        ? parseInt(draft.excel_file_column, 10)
+    const catCol = row.excel_file_column !== null && row.excel_file_column !== undefined
+        ? parseInt(row.excel_file_column, 10)
         : 0;
     const isExch = sellNum < 0 || startNum < 0;
     const signedSell = isExch ? -Math.abs(sellNum) : sellNum;
     const signedStart = isExch ? -Math.abs(startNum) : startNum;
 
-    const newItemPayload = {
+    return {
         starting_price: signedStart,
         selling_price: signedSell,
         excel_file_column: Number.isNaN(catCol) ? 0 : catCol,
         is_exchange: isExch,
-        raw_article_code: (draft.raw_article_code || '').trim() || null,
+        raw_article_code: (row.raw_article_code || '').trim() || null,
     };
+}
+
+async function submitInlineSaleDraft() {
+    if (state.inlineSubmitting) return;
+    const draft = state.inlineDraft;
+    const newItemsPayload = [];
+
+    if (isMobileLayout()) {
+        const item = buildPayloadItemFromDraftRow(draft);
+        if (!item) {
+            showSalesToast('Inserisci un importo valido per registrare la vendita.', 'error');
+            return;
+        }
+        newItemsPayload.push(item);
+    } else {
+        const editedRows = state.inlineDraftRows
+            .map((row, idx) => ({ row, idx }))
+            .filter(({ row }) => isInlineDraftRowEdited(row));
+        if (editedRows.length === 0) {
+            showSalesToast('Inserisci un importo in una delle colonne categoria (es. B, Sam/AT, V...).', 'error');
+            return;
+        }
+        for (const { row, idx } of editedRows) {
+            const item = buildPayloadItemFromDraftRow(row);
+            if (!item) {
+                showSalesToast(
+                    editedRows.length > 1
+                        ? `Riga ${idx + 1}: inserisci un importo in una delle colonne categoria (es. B, Sam/AT, V...).`
+                        : 'Inserisci un importo in una delle colonne categoria (es. B, Sam/AT, V...).',
+                    'error'
+                );
+                focusInlineGridCell(idx, 2);
+                return;
+            }
+            newItemsPayload.push(item);
+        }
+    }
+
+    const allExchanges = newItemsPayload.every((it) => it.is_exchange);
 
     state.inlineSubmitting = true;
     try {
@@ -1252,9 +1592,15 @@ async function submitInlineSaleDraft() {
                 raw_article_code: it.raw_article_code || null,
                 article_id: it.article_id || null,
             }));
-            preservedItems.push(newItemPayload);
+            preservedItems.push(...newItemsPayload);
             await api.updateTransaction(draft.target_open_tx_id, { items: preservedItems });
-            showSalesToast(isExch ? 'Reso aggiunto alla transazione aperta!' : 'Riga aggiunta alla transazione aperta!');
+            showSalesToast(
+                newItemsPayload.length > 1
+                    ? `${newItemsPayload.length} righe aggiunte alla transazione aperta!`
+                    : allExchanges
+                        ? 'Reso aggiunto alla transazione aperta!'
+                        : 'Riga aggiunta alla transazione aperta!'
+            );
         } else {
             const activeRow = getActiveInlineEditorRow();
             if (activeRow && typeof activeRow._cancelPendingCustomerSearch === 'function') {
@@ -1289,14 +1635,16 @@ async function submitInlineSaleDraft() {
             await api.createTransaction({
                 date: dom.datePicker.value,
                 customer_id: customerId,
-                items: [newItemPayload],
+                items: newItemsPayload,
             });
             showSalesToast(
                 customerId
                     ? 'Vendita registrata • Finestra sconto aperta!'
-                    : isExch
+                    : allExchanges
                         ? 'Reso registrato con successo!'
-                        : 'Vendita registrata con successo!'
+                        : newItemsPayload.length > 1
+                            ? `Transazione da ${newItemsPayload.length} righe registrata!`
+                            : 'Vendita registrata con successo!'
             );
         }
         state.inlineEditorOpen = false;
@@ -1326,13 +1674,14 @@ function buildInlineEditorControls() {
     return { catOptionsHtml, openTxOptionsHtml };
 }
 
-function bindInlineCustomerAutocomplete(containerEl) {
-    const modeSelect = containerEl.querySelector('.js-inline-tx-target');
+function bindInlineCustomerAutocomplete(containerEl, actionsContainerEl = null) {
+    const actionScope = actionsContainerEl || containerEl;
+    const modeSelect = actionScope.querySelector('.js-inline-tx-target');
     const custSearchWrap = containerEl.querySelector('.js-inline-cust-wrap');
     const custInput = containerEl.querySelector('.js-inline-cust-input');
     const custSelectedChip = containerEl.querySelector('.js-inline-cust-chip');
     const custDropdown = containerEl.querySelector('.js-inline-cust-dropdown');
-    const saveBtn = containerEl.querySelector('.js-inline-save') || containerEl.querySelector('.js-mob-save');
+    const saveBtn = actionScope.querySelector('.js-inline-save') || containerEl.querySelector('.js-mob-save');
 
     let timer = null;
     let searchSeq = 0;
@@ -1353,11 +1702,14 @@ function bindInlineCustomerAutocomplete(containerEl) {
         if (!custSearchWrap) return;
         custSearchWrap.style.display = state.inlineDraft.target_open_tx_id ? 'none' : 'block';
     };
+    containerEl._syncCustomerVisibility = syncVisibility;
 
     if (modeSelect) {
         modeSelect.addEventListener('change', () => {
             state.inlineDraft.target_open_tx_id = modeSelect.value;
+            state.inlineDraftTargetManuallyCleared = modeSelect.value === '';
             syncVisibility();
+            syncInlineDraftActiveState({ fromCustomerInput: true });
         });
     }
 
@@ -1400,6 +1752,7 @@ function bindInlineCustomerAutocomplete(containerEl) {
                     custDropdown.innerHTML = '';
                 }
                 renderChip();
+                syncInlineDraftActiveState({ fromCustomerInput: true });
                 if (custInput) custInput.focus();
             });
         }
@@ -1418,8 +1771,11 @@ function bindInlineCustomerAutocomplete(containerEl) {
                 ev.stopPropagation();
                 cancelPendingSearch();
                 state.inlineDraft.selected_customer = c;
+                state.inlineDraft.target_open_tx_id = '';
+                if (modeSelect) modeSelect.value = '';
                 custDropdown.style.display = 'none';
                 renderChip();
+                syncInlineDraftActiveState({ fromCustomerInput: true });
                 if (saveBtn) saveBtn.focus();
             });
             custDropdown.appendChild(opt);
@@ -1436,9 +1792,12 @@ function bindInlineCustomerAutocomplete(containerEl) {
                 try {
                     const onb = await api.startCustomerOnboarding(q);
                     state.inlineDraft.selected_customer = onb.customer;
+                    state.inlineDraft.target_open_tx_id = '';
+                    if (modeSelect) modeSelect.value = '';
                     custDropdown.style.display = 'none';
                     showSalesToast('Modulo WhatsApp onboarding inviato!');
                     renderChip();
+                    syncInlineDraftActiveState({ fromCustomerInput: true });
                     if (saveBtn) saveBtn.focus();
                 } catch (err) {
                     showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
@@ -1459,6 +1818,12 @@ function bindInlineCustomerAutocomplete(containerEl) {
             state.inlineDraft.selected_customer = null;
             state.inlineDraft.customer_search_query = '';
             state.inlineDraft.customer_search_results = [];
+            if (custInput.value.trim() !== '' && state.inlineDraft.target_open_tx_id) {
+                state.inlineDraft.target_open_tx_id = '';
+                state.inlineDraftTargetManuallyCleared = true;
+                if (modeSelect) modeSelect.value = '';
+            }
+            syncInlineDraftActiveState({ fromCustomerInput: true });
             cancelPendingSearch();
             custDropdown.style.display = 'none';
             custDropdown.innerHTML = '';
@@ -1489,7 +1854,12 @@ function bindInlineCustomerAutocomplete(containerEl) {
     }
 }
 
-function bindExcelGridKeyNav(inputEl, colIdx) {
+function bindExcelGridKeyNav(inputEl, rowIdx, colIdx) {
+    inputEl.addEventListener('focus', () => {
+        if (colIdx !== 11) {
+            state.inlineDraftLastFocusedRow = rowIdx;
+        }
+    });
     inputEl.addEventListener('keydown', (ev) => {
         const isText = inputEl.tagName === 'INPUT';
         const valLen = isText ? (inputEl.value || '').length : 0;
@@ -1500,18 +1870,60 @@ function bindExcelGridKeyNav(inputEl, colIdx) {
         if (ev.key === 'ArrowRight') {
             if (!isText || valLen === 0 || allSelected || selEnd === valLen) {
                 ev.preventDefault();
-                focusInlineGridColumn(colIdx + 1);
+                focusInlineGridCell(rowIdx, colIdx + 1);
             }
         } else if (ev.key === 'ArrowLeft') {
             if (!isText || valLen === 0 || allSelected || selStart === 0) {
                 ev.preventDefault();
-                focusInlineGridColumn(colIdx - 1);
+                const targetRow = colIdx === 11 ? (state.inlineDraftLastFocusedRow || 0) : rowIdx;
+                focusInlineGridCell(targetRow, colIdx - 1);
             }
         } else if (ev.key === 'ArrowUp') {
             ev.preventDefault();
-            inputEl.blur();
-            if (state.sales.length > 0) {
-                setActiveCell(state.sales.length - 1, colIdx, false, true);
+            if (shouldDeleteDraftRowOnArrowUp(state.inlineDraftRows, rowIdx, colIdx)) {
+                const result = removeInlineDraftRowFromList(state.inlineDraftRows, rowIdx);
+                state.inlineDraftRows = result.rows;
+                state.inlineDraftActive =
+                    state.inlineDraftRows.length > 1 ||
+                    hasInlineDraftContent(state.inlineDraftRows, state.inlineDraft);
+                renderTable();
+                if (rowIdx > 0) {
+                    const targetUpRow = Math.max(0, Math.min(rowIdx - 1, state.inlineDraftRows.length - 1));
+                    requestAnimationFrame(() => {
+                        focusInlineGridCell(targetUpRow, colIdx);
+                    });
+                } else if (state.sales.length > 0) {
+                    setActiveCell(state.sales.length - 1, colIdx, false, true);
+                } else {
+                    requestAnimationFrame(() => {
+                        focusInlineGridCell(0, colIdx);
+                    });
+                }
+                return;
+            }
+            if (rowIdx > 0) {
+                focusInlineGridCell(rowIdx - 1, colIdx);
+            } else {
+                inputEl.blur();
+                if (state.sales.length > 0) {
+                    setActiveCell(state.sales.length - 1, colIdx, false, true);
+                }
+            }
+        } else if (ev.key === 'ArrowDown') {
+            if (colIdx === 11) {
+                const dropdown = inputEl.closest('td')?.querySelector('.js-inline-cust-dropdown');
+                if (dropdown && dropdown.style.display !== 'none' && dropdown.firstElementChild) {
+                    return;
+                }
+            }
+            ev.preventDefault();
+            if (rowIdx < state.inlineDraftRows.length - 1) {
+                focusInlineGridCell(rowIdx + 1, colIdx);
+            } else if (
+                state.inlineDraftActive &&
+                (isInlineDraftRowEdited(state.inlineDraftRows[rowIdx]) || rowIdx === 0)
+            ) {
+                addInlineDraftRowAndFocus(colIdx);
             }
         } else if (ev.key === 'Enter') {
             // If customer autocomplete dropdown is open with a match, select it (focusing Save for quick 2nd Enter);
@@ -1540,43 +1952,45 @@ function bindExcelGridKeyNav(inputEl, colIdx) {
 
 function appendInlineSaleEntryRow() {
     const draft = state.inlineDraft;
+    const baseRowNumber = getNextProgressiveRowNumber(state.sales);
 
-    // 1. Desktop Table Bottom '+' Row (Native 12-column Excel-like Grid)
+    // 1. Desktop Table: Always-visible Excel-like editable row(s) + Sticky Action Bar when active
     if (dom.tbody) {
-        const tr = document.createElement('tr');
-        if (!state.inlineEditorOpen) {
-            tr.className = 'sales-inline-trigger-row';
-            tr.innerHTML = `
-                <td colspan="12">
-                    <button type="button" id="btn-open-inline-sale-row" class="btn-open-inline-sale" title="Apre una riga editabile stile Excel (oppure premi ↓ dall'ultima riga)">
-                        <span>＋</span>
-                        <span>Aggiungi vendita o reso</span>
-                    </button>
-                </td>
-            `;
-            const btnOpen = tr.querySelector('#btn-open-inline-sale-row');
-            if (btnOpen) {
-                btnOpen.addEventListener('click', () => {
-                    openInlineExcelRow(1);
-                });
-            }
-        } else {
-            const { openTxOptionsHtml } = buildInlineEditorControls();
+        const { openTxOptionsHtml } = buildInlineEditorControls();
+        const isActive = state.inlineDraftActive;
+        const rowCount = state.inlineDraftRows.length;
+        let firstEditorRow = null;
+
+        state.inlineDraftRows.forEach((rowDraft, rowIdx) => {
             const activeCatIdx =
-                draft.excel_file_column !== null && draft.excel_file_column !== undefined
-                    ? parseInt(draft.excel_file_column, 10)
+                rowDraft.excel_file_column !== null && rowDraft.excel_file_column !== undefined
+                    ? parseInt(rowDraft.excel_file_column, 10)
                     : null;
-            const parsedSell = parseFloat(String(draft.selling_price || '').replace(',', '.'));
+            const parsedSell = parseFloat(String(rowDraft.selling_price || '').replace(',', '.'));
             const isNegSell = !Number.isNaN(parsedSell) && parsedSell < 0;
-            const parsedStart = parseFloat(String(draft.starting_price || '').replace(',', '.'));
+            const parsedStart = parseFloat(String(rowDraft.starting_price || '').replace(',', '.'));
             const isNegStart = !Number.isNaN(parsedStart) && parsedStart < 0;
 
-            tr.className = 'sales-inline-editor-row';
+            const tr = document.createElement('tr');
+            tr.className = `sales-inline-editor-row${isActive ? ' sales-inline-editor-row--active' : ''}`;
+            tr.dataset.draftRow = String(rowIdx);
+            tr.style.setProperty('--inline-sticky-top', `${34 + rowIdx * 40}px`);
+            if (rowIdx === 0) firstEditorRow = tr;
 
-            // Col 0: Status / Cancel
+            // Col 0: Progressive row number when idle, '✕' cancel/remove button when active
             const tdStatus = document.createElement('td');
             tdStatus.className = 'col-status';
-            tdStatus.innerHTML = `<button type="button" class="excel-grid-cancel-btn js-inline-cancel" title="Annulla (Esc)">✕</button>`;
+            tdStatus.innerHTML = `
+                <span class="inline-row-num">${baseRowNumber + rowIdx}</span>
+                <button type="button" class="excel-grid-cancel-btn js-inline-cancel" title="${rowCount > 1 ? 'Rimuovi riga dalla transazione' : 'Annulla inserimento (Esc)'}">✕</button>
+            `;
+            const btnCancel = tdStatus.querySelector('.js-inline-cancel');
+            if (btnCancel) {
+                btnCancel.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    removeInlineDraftRow(rowIdx);
+                });
+            }
             tr.appendChild(tdStatus);
 
             // Col 1: PL (starting price)
@@ -1586,16 +2000,18 @@ function appendInlineSaleEntryRow() {
             plInput.type = 'text';
             plInput.inputMode = 'decimal';
             plInput.className = `excel-grid-input js-inline-pl${isNegStart ? ' excel-grid-input--negative' : ''}`;
+            plInput.dataset.draftRow = String(rowIdx);
             plInput.dataset.gridCol = '1';
             plInput.placeholder = 'PL';
             plInput.title = 'Prezzo di listino (opzionale; negativo per reso)';
-            plInput.value = draft.starting_price || '';
+            plInput.value = rowDraft.starting_price || '';
             plInput.addEventListener('input', () => {
-                state.inlineDraft.starting_price = plInput.value;
+                rowDraft.starting_price = plInput.value;
                 const n = parseFloat(plInput.value.replace(',', '.'));
                 plInput.classList.toggle('excel-grid-input--negative', !Number.isNaN(n) && n < 0);
+                syncInlineDraftActiveState();
             });
-            bindExcelGridKeyNav(plInput, 1);
+            bindExcelGridKeyNav(plInput, rowIdx, 1);
             tdPL.appendChild(plInput);
             tr.appendChild(tdPL);
 
@@ -1608,18 +2024,19 @@ function appendInlineSaleEntryRow() {
                 const catInput = document.createElement('input');
                 catInput.type = 'text';
                 catInput.inputMode = 'decimal';
-                const isThisCat = activeCatIdx === cat.index && String(draft.selling_price || '').trim() !== '';
+                const isThisCat = activeCatIdx === cat.index && String(rowDraft.selling_price || '').trim() !== '';
                 catInput.className = `excel-grid-input js-inline-cat-cell${isThisCat ? ' excel-grid-input--active-cat' : ''}${isThisCat && isNegSell ? ' excel-grid-input--negative' : ''}`;
+                catInput.dataset.draftRow = String(rowIdx);
                 catInput.dataset.gridCol = String(gridCol);
                 catInput.dataset.catIndex = String(cat.index);
                 catInput.placeholder = cat.header;
-                catInput.title = `Importo ${cat.header} (inserisci un valore negativo per registrare un reso, poi premi Invio)`;
-                catInput.value = isThisCat ? draft.selling_price : '';
+                catInput.title = `Importo ${cat.header} (valore negativo per reso; ↓ aggiunge riga alla transazione)`;
+                catInput.value = isThisCat ? rowDraft.selling_price : '';
                 catInput.addEventListener('input', () => {
                     const val = catInput.value;
                     if (val.trim() !== '') {
-                        state.inlineDraft.excel_file_column = cat.index;
-                        state.inlineDraft.selling_price = val;
+                        rowDraft.excel_file_column = cat.index;
+                        rowDraft.selling_price = val;
                         // Clear other category cells in this row (1 price per row, like Excel)
                         catInputs.forEach((other) => {
                             if (other !== catInput && other.value !== '') {
@@ -1630,13 +2047,14 @@ function appendInlineSaleEntryRow() {
                         const n = parseFloat(val.replace(',', '.'));
                         catInput.classList.add('excel-grid-input--active-cat');
                         catInput.classList.toggle('excel-grid-input--negative', !Number.isNaN(n) && n < 0);
-                    } else if (state.inlineDraft.excel_file_column === cat.index) {
-                        state.inlineDraft.selling_price = '';
-                        state.inlineDraft.excel_file_column = null;
+                    } else if (rowDraft.excel_file_column === cat.index) {
+                        rowDraft.selling_price = '';
+                        rowDraft.excel_file_column = null;
                         catInput.classList.remove('excel-grid-input--active-cat', 'excel-grid-input--negative');
                     }
+                    syncInlineDraftActiveState();
                 });
-                bindExcelGridKeyNav(catInput, gridCol);
+                bindExcelGridKeyNav(catInput, rowIdx, gridCol);
                 catInputs.push(catInput);
                 tdCat.appendChild(catInput);
                 tr.appendChild(tdCat);
@@ -1648,54 +2066,70 @@ function appendInlineSaleEntryRow() {
             const codeInput = document.createElement('input');
             codeInput.type = 'text';
             codeInput.className = 'excel-grid-input excel-grid-input--text js-inline-code';
+            codeInput.dataset.draftRow = String(rowIdx);
             codeInput.dataset.gridCol = '10';
             codeInput.placeholder = 'Cod. art.';
-            codeInput.value = draft.raw_article_code || '';
+            codeInput.value = rowDraft.raw_article_code || '';
             codeInput.addEventListener('input', () => {
-                state.inlineDraft.raw_article_code = codeInput.value;
+                rowDraft.raw_article_code = codeInput.value;
+                syncInlineDraftActiveState();
             });
-            bindExcelGridKeyNav(codeInput, 10);
+            bindExcelGridKeyNav(codeInput, rowIdx, 10);
             tdCode.appendChild(codeInput);
             tr.appendChild(tdCode);
 
-            // Col 11: Cliente + Open tx target + Save button
-            const tdCust = document.createElement('td');
-            tdCust.className = 'col-customer';
-            tdCust.innerHTML = `
-                <div style="display: flex; flex-direction: column; gap: 4px;">
-                    ${openTxOptionsHtml ? `<select class="inline-sale-select js-inline-tx-target" style="font-size: 11px; padding: 3px 5px;"><option value="">Nuova transazione</option>${openTxOptionsHtml}</select>` : ''}
-                    <div style="display: flex; align-items: center; gap: 4px;">
-                        <div class="js-inline-cust-wrap" style="flex: 1; min-width: 0; position: relative;">
-                            <div class="js-inline-cust-chip" style="display: none;"></div>
-                            <input type="text" class="inline-sale-input js-inline-cust-input" data-grid-col="11" placeholder="Cliente (opz.)..." value="${_esc(draft.customer_query)}">
-                            <div class="inline-cust-dropdown js-inline-cust-dropdown" style="display: none;"></div>
-                        </div>
-                        <button type="button" class="btn-inline-save js-inline-save" title="Salva riga (Invio)" style="padding: 4px 8px; flex-shrink: 0;">✓</button>
+            // Col 11: Cliente (spanned across all draft rows via rowSpan)
+            if (rowIdx === 0) {
+                const tdCust = document.createElement('td');
+                tdCust.className = 'col-customer';
+                if (rowCount > 1) {
+                    tdCust.rowSpan = rowCount;
+                }
+                tdCust.innerHTML = `
+                    <div class="js-inline-cust-wrap" style="position: relative; width: 100%;">
+                        <div class="js-inline-cust-chip" style="display: none;"></div>
+                        <input type="text" class="inline-sale-input js-inline-cust-input" data-draft-row="0" data-grid-col="11" placeholder="Cliente (opz.)..." value="${_esc(draft.customer_query)}">
+                        <div class="inline-cust-dropdown js-inline-cust-dropdown" style="display: none;"></div>
+                    </div>
+                `;
+                const custIn = tdCust.querySelector('.js-inline-cust-input');
+                if (custIn) bindExcelGridKeyNav(custIn, 0, 11);
+                tr.appendChild(tdCust);
+            }
+
+            dom.tbody.appendChild(tr);
+        });
+
+        // Sticky Action Bar row right below the draft block (visible when active)
+        const trActions = document.createElement('tr');
+        trActions.className = `sales-inline-actions-row${isActive ? ' sales-inline-actions-row--visible' : ''}`;
+        trActions.style.setProperty('--inline-actions-sticky-top', `${34 + rowCount * 40}px`);
+        trActions.innerHTML = `
+            <td colspan="12">
+                <div class="tx-open-actions-bar">
+                    <div class="tx-open-actions-bar__info">
+                        <span class="tx-open-actions-bar__dot"></span>
+                        <span>Inserimento in corso</span>
+                        <span class="tx-open-actions-bar__meta js-inline-draft-meta">${_esc(buildInlineDraftSummaryText())}</span>
+                        ${openTxOptionsHtml ? `<select class="inline-sale-select js-inline-tx-target" title="Scegli se creare una nuova transazione o aggiungere a una aperta"><option value="">Nuova transazione</option>${openTxOptionsHtml}</select>` : ''}
+                    </div>
+                    <div class="tx-open-actions-bar__buttons">
+                        <button type="button" class="btn-close-tx-window js-inline-save" title="Salva l'inserimento e chiudi la transazione (Invio)">✓ Chiudi transazione</button>
                     </div>
                 </div>
-            `;
-            tr.appendChild(tdCust);
+            </td>
+        `;
+        dom.tbody.appendChild(trActions);
 
-            const custIn = tdCust.querySelector('.js-inline-cust-input');
-            if (custIn) bindExcelGridKeyNav(custIn, 11);
-
-            bindInlineCustomerAutocomplete(tr);
-
-            const btnSave = tr.querySelector('.js-inline-save');
-            const btnCancel = tr.querySelector('.js-inline-cancel');
-            if (btnSave) btnSave.addEventListener('click', submitInlineSaleDraft);
-            if (btnCancel) {
-                btnCancel.addEventListener('click', () => {
-                    state.inlineEditorOpen = false;
-                    resetInlineDraft();
-                    renderTable();
-                });
-            }
+        if (firstEditorRow) {
+            bindInlineCustomerAutocomplete(firstEditorRow, trActions);
         }
-        dom.tbody.appendChild(tr);
+
+        const btnSave = trActions.querySelector('.js-inline-save');
+        if (btnSave) btnSave.addEventListener('click', submitInlineSaleDraft);
     }
 
-    // 2. Mobile Table Bottom '+' Row (negative price = automatic return, no checkbox)
+    // 2. Mobile Table Bottom '+' Row (compact 5-col card form preserved)
     if (dom.tbodyMobile) {
         const trMob = document.createElement('tr');
         if (!state.inlineEditorOpen) {
@@ -1768,6 +2202,103 @@ function appendInlineSaleEntryRow() {
         }
         dom.tbodyMobile.appendChild(trMob);
     }
+}
+
+function measureInsertionBlockHeight() {
+    if (!dom.tbody || !canManageSales) return 0;
+    let total = 0;
+    const draftRows = dom.tbody.querySelectorAll('tr.sales-inline-editor-row');
+    draftRows.forEach((r) => {
+        total += r.offsetHeight || 40;
+    });
+    const actionsRow = dom.tbody.querySelector('tr.sales-inline-actions-row--visible');
+    if (actionsRow) {
+        total += actionsRow.offsetHeight || 48;
+    }
+    return total;
+}
+
+function buildFillerTr(rowNumberText, customHeightPx = null) {
+    const tr = document.createElement('tr');
+    tr.className = customHeightPx !== null ? 'sales-filler-row sales-filler-row--tail' : 'sales-filler-row';
+    tr.setAttribute('aria-hidden', 'true');
+    if (customHeightPx !== null) {
+        tr.style.height = `${customHeightPx}px`;
+    }
+
+    const applyCellHeight = (td) => {
+        if (customHeightPx !== null) {
+            td.style.height = `${customHeightPx}px`;
+            if (customHeightPx < 20) {
+                td.style.fontSize = '0';
+                td.style.lineHeight = '0';
+            }
+        }
+    };
+
+    const tdStatus = document.createElement('td');
+    tdStatus.className = 'col-status';
+    tdStatus.textContent = rowNumberText;
+    applyCellHeight(tdStatus);
+    tr.appendChild(tdStatus);
+
+    const tdPL = document.createElement('td');
+    tdPL.className = 'col-price';
+    applyCellHeight(tdPL);
+    tr.appendChild(tdPL);
+
+    for (let c = 0; c < CATEGORY_COLUMNS.length; c++) {
+        const tdCat = document.createElement('td');
+        tdCat.className = 'col-cat';
+        applyCellHeight(tdCat);
+        tr.appendChild(tdCat);
+    }
+
+    const tdRecon = document.createElement('td');
+    tdRecon.className = 'col-recon';
+    applyCellHeight(tdRecon);
+    tr.appendChild(tdRecon);
+
+    const tdCust = document.createElement('td');
+    tdCust.className = 'col-customer';
+    applyCellHeight(tdCust);
+    tr.appendChild(tdCust);
+
+    return tr;
+}
+
+function appendFillerRows() {
+    if (!dom.tbody) return;
+    const liveHeight = dom.salesView ? dom.salesView.clientHeight : 0;
+    if (liveHeight > 0) {
+        state.lastSalesViewHeight = liveHeight;
+    }
+    const viewportHeight = liveHeight > 0 ? liveHeight : (state.lastSalesViewHeight || 700);
+    const theadHeight =
+        dom.table && dom.table.tHead && dom.table.tHead.offsetHeight > 0
+            ? dom.table.tHead.offsetHeight
+            : 34;
+    const activeBlockHeight = measureInsertionBlockHeight();
+    const { fullRows, tailHeight } = computeFillerRowLayout(viewportHeight, theadHeight, activeBlockHeight);
+    const draftCount = canManageSales ? state.inlineDraftRows.length : 0;
+    const startNumber = getNextProgressiveRowNumber(state.sales) + draftCount;
+
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < fullRows; i++) {
+        fragment.appendChild(buildFillerTr(String(startNumber + i), null));
+    }
+    if (tailHeight > 0) {
+        const tailLabel = tailHeight >= 20 ? String(startNumber + fullRows) : '';
+        fragment.appendChild(buildFillerTr(tailLabel, tailHeight));
+    }
+    dom.tbody.appendChild(fragment);
+}
+
+function syncFillerRows() {
+    if (!dom.tbody) return;
+    const existing = dom.tbody.querySelectorAll('tr.sales-filler-row');
+    existing.forEach((el) => el.remove());
+    appendFillerRows();
 }
 
 function renderDesktopReconCell(td, sale) {
@@ -2017,19 +2548,6 @@ function handleCandidateConfirm(sale, cand) {
     }
 
     closeContextTab();
-
-    // 4. Auto-scroll to next orphan dynamically resolving the article column
-    const nextOrphanIdx = state.sales.findIndex(s => s.status === 'ORPHAN');
-    if (nextOrphanIdx !== -1) {
-        const isMobile = isMobileLayout();
-        const targetTable = isMobile ? dom.tableMobile : dom.table;
-        const targetTbody = isMobile ? dom.tbodyMobile : dom.tbody;
-        const targetCol = getLogicalColIndexByKey(targetTable, 'article');
-        if (targetTbody && targetTbody.children[nextOrphanIdx]) {
-            targetTbody.children[nextOrphanIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
-            setActiveCell(nextOrphanIdx, targetCol, true, true);
-        }
-    }
 }
 
 function switchTab(mode) {
@@ -2436,11 +2954,7 @@ function handleKeyNav(e) {
             } else if (!isMobile && canManageSales) {
                 e.preventDefault();
                 const targetCol = Math.max(1, Math.min(11, col));
-                if (!state.inlineEditorOpen) {
-                    openInlineExcelRow(targetCol);
-                } else {
-                    focusInlineGridColumn(targetCol);
-                }
+                focusInlineGridCell(0, targetCol);
                 return;
             }
             break;

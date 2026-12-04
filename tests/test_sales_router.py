@@ -1075,3 +1075,65 @@ def test_vendite_work_panel_collapsible_and_resizable_ui(db_session):
     assert "if (state.workPanelCollapsed)" in js
 
 
+def test_vendite_excel_ux_sticky_inline_entry_filler_rows_and_no_orphan_autoscroll(db_session):
+    """
+    Verify the Excel-like Sales Table UI/UX overhaul:
+    1. No auto-scroll jump to the first ORPHAN row after reconciliation.
+    2. Silent poll uses scrollToRevealNewSales() to keep both new sales and insertion row visible.
+    3. Desktop insertion row is always rendered in edit mode (no desktop '+' button), sticky at top on downward scroll,
+       lighter opaque background, activates in-place showing 'X' and '✓ Chiudi transazione', and supports multi-row via ArrowDown.
+    4. Non-editable dummy filler rows with grey first column & progressive row numbering enable free downward scrolling.
+    """
+    client = TestClient(app)
+
+    # 1. /vendite injects excel_start_row in __LTDB_SALES_CONFIG__
+    page_res = client.get("/vendite")
+    assert page_res.status_code == 200
+    assert '"excel_start_row"' in page_res.text
+
+    # 2. CSS rules for sticky insertion rows, active action bar, and non-editable grey-column filler rows
+    css_res = client.get("/static/css/sales_table.css")
+    assert css_res.status_code == 200
+    css = css_res.text
+    assert ".sales-table--desktop tbody tr.sales-inline-editor-row td" in css
+    assert "top: var(--inline-sticky-top, 34px);" in css
+    assert ".sales-table--desktop tbody tr.sales-inline-editor-row--active td" in css
+    assert ".sales-inline-editor-row .excel-grid-cancel-btn" in css
+    assert ".sales-inline-editor-row--active .excel-grid-cancel-btn" in css
+    assert ".sales-table--desktop tbody tr.sales-inline-actions-row--visible" in css
+    assert "top: var(--inline-actions-sticky-top, 74px);" in css
+    assert ".sales-table--desktop tbody tr.sales-filler-row" in css
+    assert "pointer-events: none;" in css
+    assert ".sales-table--desktop tbody tr.sales-filler-row td.col-status" in css
+    assert ".sales-page__table-container::-webkit-scrollbar-thumb" in css
+    assert "overflow-y: scroll;" in css
+    assert ".sales-table th.col-recon" in css
+    assert ".sales-table tbody tr.tx-row--has-customer" in css
+    assert ".sales-table tbody tr.tx-group-single," not in css
+
+    # 3. JS behavior checks
+    js_res = client.get("/static/js/sales_page.js")
+    assert js_res.status_code == 200
+    js = js_res.text
+    assert "nextOrphanIdx" not in js
+    assert "btn-open-inline-sale-row" not in js
+    assert "scrollToRevealNewSales" in js
+    assert "syncInlineDraftActiveState" in js
+    assert "addInlineDraftRowAndFocus" in js
+    assert "removeInlineDraftRow" in js
+    assert "removeInlineDraftRowFromList" in js
+    assert "shouldDeleteDraftRowOnArrowUp" in js
+    assert "computeFillerRowLayout" in js
+    assert "measureInsertionBlockHeight" in js
+    assert "appendFillerRows" in js
+    assert "syncFillerRows" in js
+    assert "✓ Chiudi transazione" in js
+    assert "getNextProgressiveRowNumber" in js
+    assert "computeFillerRowCount" in js
+    # Anonymous UI sales show '+ Cliente' and link via updateTransaction when transaction_id already exists
+    assert "const txHasCustomer = Boolean(tx && tx.customer && tx.customer.id);" in js
+    assert "if (!tx || (!txHasCustomer && !(sale && sale.customer_phone)))" in js
+    assert "api.updateTransaction(sale.transaction_id" in js
+
+
+
