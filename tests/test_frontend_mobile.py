@@ -510,7 +510,7 @@ def test_vendite_four_columns_and_gemini_article_card(db_session):
     assert "sales-tbody-mobile" in js
     assert "renderDesktopReconCell" in js
     assert "renderMobileReconCard" in js
-    assert "btn-add-recon--disabled" in js
+    assert "btn-add-recon-card--disabled" in js
     assert "btn.disabled = true" in js
 
 

@@ -1145,6 +1145,15 @@ def test_vendite_excel_ux_sticky_inline_entry_filler_rows_and_no_orphan_autoscro
     assert "addEventListener('dblclick'" in js
     assert "Math.max(Math.abs(startNum), absSell)" in js
     assert "e.target.closest('.sales-existing-editor-row')" in js
+    # Desktop Articolo column: no '+' button, plain editable text cell with red alert dot,
+    # widened .col-recon and narrowed .col-customer
+    assert "recon-cell--desktop" in js
+    assert "recon-code-text" in js
+    assert "recon-alert-dot" in js
+    assert "btn-add-recon'" not in js
+    assert ".recon-alert-dot" in css
+    assert "width: 145px;" in css
+    assert "width: 165px;" in css
 
 
 

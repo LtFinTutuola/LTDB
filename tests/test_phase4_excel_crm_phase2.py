@@ -813,7 +813,8 @@ class TestMacroArea2PriceCorrectionOnClosedAndReconciledSales:
         row2_fs = next(r for r in fs1["rows"] if r["excel_row_index"] == 2)
         assert row2_fs["selling_price"] == 65.0
         assert row2_fs["excel_file_column"] == 2
-        assert row2_fs["raw_article_code"] == "NEW-CODE"
+        # One-way Article sync: UI edit to NEW-CODE is persisted in DB but NOT transmitted back to Excel
+        assert row2_fs["raw_article_code"] == "OLD-CODE"
 
         # 2. Create an open customer transaction (row 3: 100 EUR)
         res_tx = client.post(
@@ -903,5 +904,267 @@ class TestMacroArea2PriceCorrectionOnClosedAndReconciledSales:
             json={"starting_price": 10.0, "selling_price": 10.0, "excel_file_column": 0},
         )
         assert res_404.status_code == 404
+
+    def test_auto_reconciliation_excel_ui_and_one_way_article_sync(self, db_session):
+        """
+        Verifies the new immediate automatic article reconciliation (skipping HITL) and
+        one-way Article column sync (Excel -> LTDB only, forwarder unchanged):
+        1. Excel push with matching EAN/supplier_code immediately reconciles -> RECONCILED + SOLD.
+        2. Excel push with unknown code remains ORPHAN with raw_article_code preserved.
+        3. Excel push of an exchange with matching SOLD article immediately reconciles -> AVAILABLE.
+        4. LTDB UI transaction creation auto-reconciles matching codes at save time and never
+           transmits LTDB_UI raw_article_code back to Excel in full_state.
+        5. LTDB UI inline edit of an ORPHAN Excel sale auto-reconciles when matched, persists
+           raw_article_code in DB, and does NOT overwrite Excel's Col N in full_state.
+        6. Subsequent Excel push updating Col N on an ORPHAN UI sale IS received by LTDB and
+           immediately auto-reconciled, while blank Excel Col N never wipes a UI-entered code.
+        """
+        from src.models.pim import ArticleBlueprint, Brand, Category
+        from src.models.wms import Article, ArticleStatus, Batch, Supplier
+
+        client = TestClient(app)
+        target_date = "2026-11-26"
+        target_date_obj = date(2026, 11, 26)
+
+        cat = Category(name="AutoReconCat", description="AutoRecon test category")
+        brand = Brand(name="AutoReconBrand")
+        supplier = Supplier(company_name="AutoReconSupplier")
+        db_session.add_all([cat, brand, supplier])
+        db_session.flush()
+        bp = ArticleBlueprint(
+            article_name="Zaino AutoRecon",
+            description="AutoRecon test blueprint",
+            extended_description="AutoRecon extended",
+            brand_id=brand.id,
+            category_id=cat.id,
+        )
+        batch = Batch(
+            supplier_id=str(supplier.id),
+            delivery_note_number="DDT-AUTO-RECON",
+            document_date=date(2026, 11, 1),
+        )
+        db_session.add_all([bp, batch])
+        db_session.flush()
+
+        art1 = Article(
+            article_blueprint_id=bp.id,
+            batch_id=str(batch.id),
+            supplier_code="SUP-AUTO-1",
+            ean="8001112223334",
+            status=ArticleStatus.AVAILABLE,
+        )
+        art2 = Article(
+            article_blueprint_id=bp.id,
+            batch_id=str(batch.id),
+            supplier_code="SUP-AUTO-2",
+            ean="8001112223335",
+            status=ArticleStatus.AVAILABLE,
+        )
+        art3 = Article(
+            article_blueprint_id=bp.id,
+            batch_id=str(batch.id),
+            supplier_code="SUP-AUTO-3",
+            ean="8001112223336",
+            status=ArticleStatus.AVAILABLE,
+        )
+        db_session.add_all([art1, art2, art3])
+        db_session.commit()
+
+        # 1 & 2. Excel push: row 2 matches art1 by EAN, row 3 has unknown code
+        res_push1 = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [
+                    {
+                        "excel_row_index": 2,
+                        "excel_file_column": 0,
+                        "starting_price": 100.0,
+                        "selling_price": 100.0,
+                        "raw_article_code": "8001112223334",
+                    },
+                    {
+                        "excel_row_index": 3,
+                        "excel_file_column": 1,
+                        "starting_price": 50.0,
+                        "selling_price": 50.0,
+                        "raw_article_code": "UNKNOWN-999",
+                    },
+                ],
+            },
+        )
+        assert res_push1.status_code == 200
+        db_session.expire_all()
+
+        sale_r2 = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.date == target_date_obj, ExcelSale.excel_row_index == 2)
+            .first()
+        )
+        sale_r3 = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.date == target_date_obj, ExcelSale.excel_row_index == 3)
+            .first()
+        )
+        assert sale_r2.status == ExcelSaleStatus.RECONCILED
+        assert sale_r2.article_id == str(art1.id)
+        db_session.refresh(art1)
+        assert art1.status == ArticleStatus.SOLD
+
+        assert sale_r3.status == ExcelSaleStatus.ORPHAN
+        assert sale_r3.article_id is None
+        assert sale_r3.raw_article_code == "UNKNOWN-999"
+
+        # 3. Excel push of an exchange (return) with SUP-AUTO-1 -> immediately reconciles art1 back to AVAILABLE
+        res_push_exch = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [
+                    {
+                        "excel_row_index": 4,
+                        "excel_file_column": 0,
+                        "starting_price": -100.0,
+                        "selling_price": -100.0,
+                        "is_exchange": True,
+                        "raw_article_code": "SUP-AUTO-1",
+                    }
+                ],
+            },
+        )
+        assert res_push_exch.status_code == 200
+        db_session.expire_all()
+        sale_r4 = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.date == target_date_obj, ExcelSale.excel_row_index == 4)
+            .first()
+        )
+        assert sale_r4.status == ExcelSaleStatus.RECONCILED
+        assert sale_r4.article_id == str(art1.id)
+        db_session.refresh(art1)
+        assert art1.status == ArticleStatus.AVAILABLE
+
+        # 4. LTDB UI transaction creation: item 1 matches art1 (now AVAILABLE), item 2 has unmatched code
+        res_tx = client.post(
+            "/api/v1/transactions",
+            json={
+                "date": target_date,
+                "items": [
+                    {
+                        "starting_price": 90.0,
+                        "selling_price": 90.0,
+                        "excel_file_column": 0,
+                        "raw_article_code": "SUP-AUTO-1",
+                    },
+                    {
+                        "starting_price": 40.0,
+                        "selling_price": 40.0,
+                        "excel_file_column": 1,
+                        "raw_article_code": "NO-MATCH-UI",
+                    },
+                ],
+            },
+        )
+        assert res_tx.status_code == 201
+        db_session.expire_all()
+        ui_sales = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.date == target_date_obj, ExcelSale.transaction_id == res_tx.json()["id"])
+            .order_by(ExcelSale.excel_row_index.asc())
+            .all()
+        )
+        assert len(ui_sales) == 2
+        assert ui_sales[0].status == ExcelSaleStatus.RECONCILED
+        assert ui_sales[0].article_id == str(art1.id)
+        assert ui_sales[1].status == ExcelSaleStatus.ORPHAN
+        assert ui_sales[1].raw_article_code == "NO-MATCH-UI"
+
+        # full_state must NOT transmit LTDB_UI raw_article_code to Excel
+        res_hb = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={"date": target_date, "rows": []},
+        )
+        assert res_hb.status_code == 200
+        fs_by_row = {r["excel_row_index"]: r for r in res_hb.json()["full_state"]["rows"]}
+        assert fs_by_row[ui_sales[0].excel_row_index]["raw_article_code"] is None
+        assert fs_by_row[ui_sales[1].excel_row_index]["raw_article_code"] is None
+        # Excel-origin rows keep their Excel Col N values so forwarder never wipes them
+        assert fs_by_row[2]["raw_article_code"] == "8001112223334"
+        assert fs_by_row[3]["raw_article_code"] == "UNKNOWN-999"
+
+        # 5. LTDB UI inline edit of ORPHAN Excel sale (row 3) -> SUP-AUTO-2 auto-reconciles art2,
+        #    and full_state still echoes Excel's "UNKNOWN-999" (never transmitting UI edits to Excel)
+        res_patch = client.patch(
+            f"/api/v1/excel-synchronization/sales/{sale_r3.id}",
+            json={
+                "starting_price": 50.0,
+                "selling_price": 50.0,
+                "excel_file_column": 1,
+                "raw_article_code": "SUP-AUTO-2",
+            },
+        )
+        assert res_patch.status_code == 200
+        db_session.expire_all()
+        db_session.refresh(sale_r3)
+        db_session.refresh(art2)
+        assert sale_r3.status == ExcelSaleStatus.RECONCILED
+        assert sale_r3.article_id == str(art2.id)
+        assert sale_r3.raw_article_code == "SUP-AUTO-2"
+        assert art2.status == ArticleStatus.SOLD
+
+        res_hb2 = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={"date": target_date, "rows": []},
+        )
+        fs_by_row2 = {r["excel_row_index"]: r for r in res_hb2.json()["full_state"]["rows"]}
+        assert fs_by_row2[3]["raw_article_code"] == "UNKNOWN-999"
+
+        # 6. Excel push with blank Col N does NOT wipe UI-entered code on ui_sales[1],
+        #    while non-empty Excel Col N ("SUP-AUTO-3") IS received and auto-reconciles art3!
+        ui_orphan_idx = ui_sales[1].excel_row_index
+        res_blank = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [
+                    {
+                        "excel_row_index": ui_orphan_idx,
+                        "excel_file_column": 1,
+                        "starting_price": 40.0,
+                        "selling_price": 40.0,
+                        "raw_article_code": None,
+                    }
+                ],
+            },
+        )
+        assert res_blank.status_code == 200
+        db_session.expire_all()
+        refreshed_ui_orphan = db_session.query(ExcelSale).filter(ExcelSale.id == ui_sales[1].id).first()
+        assert refreshed_ui_orphan.raw_article_code == "NO-MATCH-UI"
+
+        res_excel_code = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [
+                    {
+                        "excel_row_index": ui_orphan_idx,
+                        "excel_file_column": 1,
+                        "starting_price": 40.0,
+                        "selling_price": 40.0,
+                        "raw_article_code": "SUP-AUTO-3",
+                    }
+                ],
+            },
+        )
+        assert res_excel_code.status_code == 200
+        db_session.expire_all()
+        refreshed_ui_orphan = db_session.query(ExcelSale).filter(ExcelSale.id == ui_sales[1].id).first()
+        db_session.refresh(art3)
+        assert refreshed_ui_orphan.raw_article_code == "SUP-AUTO-3"
+        assert refreshed_ui_orphan.status == ExcelSaleStatus.RECONCILED
+        assert refreshed_ui_orphan.article_id == str(art3.id)
+        assert art3.status == ArticleStatus.SOLD
+
 
 

@@ -2642,7 +2642,7 @@ function syncFillerRows() {
 function renderDesktopReconCell(td, sale) {
     td.innerHTML = '';
     const container = document.createElement('div');
-    container.className = 'recon-cell';
+    container.className = 'recon-cell recon-cell--desktop';
 
     if (sale.status === 'RECONCILED') {
         const photoHtml = sale.photo_url
@@ -2661,33 +2661,28 @@ function renderDesktopReconCell(td, sale) {
         if (img) lazyLoadObserver.observe(img);
 
     } else if (sale.status === 'UNPROCESSABLE') {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn-add-recon btn-add-recon--disabled';
-        btn.disabled = true;
-        btn.innerHTML = '+';
-        btn.title = 'Non associabile (dati non validi)';
-        container.appendChild(btn);
+        const span = document.createElement('span');
+        span.className = 'recon-code-text recon-code-text--muted';
+        span.textContent = '-';
+        span.title = 'Non associabile (dati non validi)';
+        container.appendChild(span);
     } else {
-        // ORPHAN
-        const defaultVal = sale.raw_article_code || '';
+        // ORPHAN — plain editable text cell; if a code is present but not matched in DB,
+        // display the barcode/article code alongside a small red alert dot.
+        const defaultVal = (sale.raw_article_code || '').trim();
+        if (defaultVal) {
+            const codeSpan = document.createElement('span');
+            codeSpan.className = 'recon-code-text';
+            codeSpan.textContent = defaultVal;
+            codeSpan.title = defaultVal;
+            container.appendChild(codeSpan);
 
-        const btn = document.createElement('button');
-        btn.className = 'btn-add-recon';
-        if (defaultVal) btn.classList.add('has-badge');
-        btn.innerHTML = '+';
-
-        btn.onclick = (e) => {
-            e.stopPropagation();
-            const tr = dom.tbody ? dom.tbody.querySelector(`tr[data-sale-id="${sale.id}"]`) : null;
-            if (tr) {
-                const idx = parseInt(tr.dataset.rowIndex, 10);
-                const articleCol = getLogicalColIndexByKey(dom.table, 'article');
-                if (!isNaN(idx)) setActiveCell(idx, articleCol, true, true);
-            }
-        };
-
-        container.appendChild(btn);
+            const dot = document.createElement('span');
+            dot.className = 'recon-alert-dot';
+            dot.title = 'Articolo non trovato nel database';
+            dot.setAttribute('aria-label', 'Articolo non trovato nel database');
+            container.appendChild(dot);
+        }
     }
     td.appendChild(container);
 }

@@ -1171,6 +1171,11 @@ def create_transaction(
         if item_in.article_id:
             _reconcile_sale_line_with_wms(db, sale_row, item_in.article_id)
             reconciled_any_wms = True
+        elif (sale_row.raw_article_code or "").strip():
+            from src.services.excel_synchronization_service import try_auto_reconcile_sale
+
+            if try_auto_reconcile_sale(db, sale_row):
+                reconciled_any_wms = True
 
     db.refresh(tx)
 
@@ -1309,6 +1314,11 @@ def update_transaction(
                 else:
                     base_sell = incoming_sell
 
+                from src.services.excel_synchronization_service import (
+                    record_excel_article_code_before_ui_edit,
+                )
+
+                record_excel_article_code_before_ui_edit(row)
                 row.selling_price = float(base_sell)
                 row.pre_loyalty_selling_price = None
                 row.is_exchange = bool(item_in.is_exchange)
@@ -1316,6 +1326,16 @@ def update_transaction(
                 row.customer_phone = customer_phone
                 row.manual_review = False
                 db.add(row)
+                db.flush()
+                if (
+                    row.status == ExcelSaleStatus.ORPHAN
+                    and row.article_id is None
+                    and (row.raw_article_code or "").strip()
+                ):
+                    from src.services.excel_synchronization_service import try_auto_reconcile_sale
+
+                    if try_auto_reconcile_sale(db, row):
+                        reconciled_any_wms = True
             else:
                 new_row = ExcelSale(
                     date=tx.date,
@@ -1339,6 +1359,11 @@ def update_transaction(
                 if item_in.article_id:
                     _reconcile_sale_line_with_wms(db, new_row, item_in.article_id)
                     reconciled_any_wms = True
+                elif (new_row.raw_article_code or "").strip():
+                    from src.services.excel_synchronization_service import try_auto_reconcile_sale
+
+                    if try_auto_reconcile_sale(db, new_row):
+                        reconciled_any_wms = True
                 kept_ids.add(str(new_row.id))
 
         for old_id, old_row in list(existing_by_id.items()):

@@ -129,9 +129,10 @@ class TestExcelFullStateAndUiCollisionResolution:
         assert by_idx[10]["raw_article_code"] == "EX-10"
         assert by_idx[11]["raw_article_code"] == "PHYSICAL-11"
         assert by_idx[11]["selling_price"] == 200.0
-        assert by_idx[12]["raw_article_code"] == "UI-A"
+        # One-way Article sync: LTDB_UI rows never transmit raw_article_code back to Excel
+        assert by_idx[12]["raw_article_code"] is None
         assert by_idx[12]["col_o_phone"] == "3809991122"
-        assert by_idx[13]["raw_article_code"] == "UI-B"
+        assert by_idx[13]["raw_article_code"] is None
         assert by_idx[13]["col_o_phone"] == "3809991122"
 
         # 4. Forwarder writes reconciled_fs to Excel and reports applied_state_hash on next poll:

@@ -251,14 +251,11 @@ def reconcile_ui_rows_on_ingest(
         if existing.origin != ExcelSaleOrigin.LTDB_UI or existing.excel_synced:
             continue
 
-        inc_code = (item.raw_article_code or "").strip() or None
-        ex_code = (existing.raw_article_code or "").strip() or None
         same_values = (
             _round_opt_price(existing.starting_price) == _round_opt_price(item.starting_price)
             and _round_opt_price(existing.selling_price) == _round_opt_price(item.selling_price)
             and existing.excel_file_column == item.excel_file_column
             and bool(existing.is_exchange) == bool(item.is_exchange)
-            and ex_code == inc_code
         )
         if same_values:
             existing.excel_synced = True
@@ -294,6 +291,41 @@ def reconcile_ui_rows_on_ingest(
             db.flush()
 
     db.flush()
+
+
+# Tracks the last `raw_article_code` value received from Excel (Col N) per ExcelSale ID.
+# Because `ltdb_forwarder.py` remains untouched and unconditionally syncs Col N to
+# `FullStateRow.raw_article_code`, echoing Excel's own last-known value (and `None` for
+# LTDB_UI rows or Excel rows where Col N was blank) guarantees one-way Excel -> LTDB sync
+# for the Article column: LTDB never writes UI-entered article codes to Excel AND never
+# wipes codes the cashier typed in Excel.
+_excel_last_known_article_code: Dict[str, Optional[str]] = {}
+
+
+def record_excel_article_code_before_ui_edit(sale: Any) -> None:
+    """Snapshots what Excel currently holds in Col N before a UI edit changes `sale.raw_article_code`."""
+    from src.models.excel_sales import ExcelSaleOrigin
+
+    sale_id_str = str(sale.id)
+    if sale_id_str not in _excel_last_known_article_code:
+        _excel_last_known_article_code[sale_id_str] = (
+            sale.raw_article_code if sale.origin == ExcelSaleOrigin.EXCEL else None
+        )
+
+
+def _get_full_state_article_code(sale: Any) -> Optional[str]:
+    """
+    Returns the `raw_article_code` to echo in `FullStateRow` so the untouched forwarder
+    leaves Excel Col N untouched for LTDB UI edits while preserving Excel-entered codes.
+    """
+    from src.models.excel_sales import ExcelSaleOrigin
+
+    sale_id_str = str(sale.id)
+    if sale_id_str in _excel_last_known_article_code:
+        return _excel_last_known_article_code[sale_id_str]
+    if sale.origin == ExcelSaleOrigin.EXCEL:
+        return sale.raw_article_code
+    return None
 
 
 def build_full_state(db: Session, target_date: date) -> FullState:
@@ -409,7 +441,9 @@ def build_full_state(db: Session, target_date: date) -> FullState:
                 starting_price=_round_opt_price(sale.starting_price),
                 selling_price=_round_opt_price(sale.selling_price),
                 is_exchange=bool(sale.is_exchange),
-                raw_article_code=sale.raw_article_code,
+                # One-way Article sync (Excel -> LTDB only): never transmit UI-entered codes to Excel,
+                # while echoing Excel's own last-known Col N value so the untouched forwarder never wipes it.
+                raw_article_code=_get_full_state_article_code(sale),
                 col_o_phone=col_o_phone,
                 col_p_status=col_p_status,
                 col_p_action_hint=col_p_action_hint,
@@ -1177,11 +1211,11 @@ def ingest_pushed_sales(
                 item_changed = True
             old_code_norm = (existing_record.raw_article_code or "").strip() or None
             new_code_norm = (item.raw_article_code or "").strip() or None
-            if existing_record.raw_article_code != item.raw_article_code:
-                existing_record.raw_article_code = item.raw_article_code
+            # Only ingest non-empty article codes from Excel; blank Excel Col N must not wipe UI-entered codes
+            if new_code_norm and old_code_norm != new_code_norm:
+                existing_record.raw_article_code = new_code_norm
                 changed = True
-                if old_code_norm != new_code_norm:
-                    item_changed = True
+                item_changed = True
             if existing_record.excel_file_column != item.excel_file_column:
                 existing_record.excel_file_column = item.excel_file_column
                 changed = True
@@ -1231,6 +1265,21 @@ def ingest_pushed_sales(
 
     db.flush()
 
+    # 4b. Track Excel's last-known Col N value and run automatic article reconciliation (skip HITL)
+    auto_reconciled_any = False
+    for item in rows:
+        sale_obj = existing_by_row.get(item.excel_row_index)
+        if sale_obj is not None:
+            _excel_last_known_article_code[str(sale_obj.id)] = (
+                (item.raw_article_code or "").strip() or None
+            )
+            if (
+                sale_obj.status == ExcelSaleStatus.ORPHAN
+                and (sale_obj.raw_article_code or "").strip()
+            ):
+                if try_auto_reconcile_sale(db, sale_obj):
+                    auto_reconciled_any = True
+
     # 5. CRM Identification, Contiguous Grouping & Loyalty Engine
     crm_res = _process_crm_for_pushed_rows(
         db=db,
@@ -1250,6 +1299,8 @@ def ingest_pushed_sales(
             open_or_extend_transaction_window(db, tx_obj, mode=resolved_mode)
 
     db.commit()
+    if auto_reconciled_any:
+        invalidate_search_cache()
 
     # 6b. Execute explicit manual Excel closures (`Salva` on already-confirmed open tx)
     for close_tx_id in crm_res["manual_close_tx_ids"]:
@@ -1308,13 +1359,11 @@ def ingest_pushed_sales(
                     force_emit = True
                     break
                 inc_phone = (item.phone_number or "").strip()
-                inc_code = (item.raw_article_code or "").strip()
                 if (
                     comp_r.col_o_phone != inc_phone
                     or comp_r.selling_price != _round_opt_price(item.selling_price)
                     or comp_r.starting_price != _round_opt_price(item.starting_price)
                     or bool(comp_r.is_exchange) != bool(item.is_exchange)
-                    or (comp_r.raw_article_code or "").strip() != inc_code
                 ):
                     force_emit = True
                     break
@@ -1480,6 +1529,20 @@ def ingest_daily_sales(db: Session, file_path: str, target_date: date) -> List[s
     created_records = []
     if sales_to_insert:
         created_records = excel_synchronization_repo.bulk_create(db, sales_to_insert)
+
+    # 5b. Auto-reconcile any newly inserted or updated ORPHAN sales with a barcode/article code
+    auto_reconciled_poll = False
+    for rec in list(created_records) + list(sales_to_update):
+        if (
+            rec.status == ExcelSaleStatus.ORPHAN
+            and rec.article_id is None
+            and (rec.raw_article_code or "").strip()
+        ):
+            if try_auto_reconcile_sale(db, rec):
+                auto_reconciled_poll = True
+    if auto_reconciled_poll:
+        db.commit()
+        invalidate_search_cache()
         
     if sales_to_insert or sales_to_update:
         logger.log_execution(
@@ -1881,6 +1944,65 @@ def _get_or_create_reason(db: Session, code: str, sign: int) -> str:
         db.add(reason)
         db.flush()
     return str(reason.id)
+
+
+def try_auto_reconcile_sale(db: Session, sale: Any) -> bool:
+    """
+    Attempts immediate, deterministic automatic reconciliation of an ORPHAN ExcelSale
+    using its `raw_article_code` (matching exact supplier_code, exact EAN/barcode,
+    or separator-sterilized supplier_code via `wms_repo.get_reconciliation_candidates`).
+
+    - Picks the oldest (FIFO) compatible article (`AVAILABLE` for sales, `SOLD` for exchanges).
+    - Performs the dual-write (article status flip + WMS movement + `sale.article_id` /
+      `sale.status = RECONCILED`) within the caller's active DB transaction (no commit).
+    - Returns True if reconciled, False if no matching article was found or the sale
+      is not eligible.
+    """
+    if not sale:
+        return False
+    if sale.status != ExcelSaleStatus.ORPHAN or sale.article_id is not None:
+        return False
+
+    clean_code = (sale.raw_article_code or "").strip()
+    if not clean_code:
+        return False
+
+    candidates = wms_repo.get_reconciliation_candidates(
+        db, clean_code, bool(sale.is_exchange)
+    )
+    if not candidates:
+        return False
+
+    article = candidates[0]
+    if not sale.is_exchange:
+        article.status = ArticleStatus.SOLD
+        reason_id = _get_or_create_reason(db, "EXCEL_SALE", -1)
+    else:
+        article.status = ArticleStatus.AVAILABLE
+        reason_id = _get_or_create_reason(db, "EXCEL_RETURN", 1)
+
+    movement_in = StockUpdate(
+        article_id=str(article.id),
+        reason_id=reason_id,
+        notes=f"Auto-reconciled from ExcelSale {sale.id}",
+    )
+    wms_repo.add_movement(db, movement_in, commit_changes=False)
+
+    sale.article_id = str(article.id)
+    sale.status = ExcelSaleStatus.RECONCILED
+    db.add(article)
+    db.add(sale)
+    db.flush()
+
+    logger.log_execution(
+        "excel_synchronization_service",
+        "try_auto_reconcile_sale",
+        "ok",
+        excel_sale_id=str(sale.id),
+        article_id=str(article.id),
+        raw_article_code=clean_code,
+    )
+    return True
 
 def reconcile_sale(db: Session, excel_sale_id: str, article_id: str) -> Dict[str, Any]:
     """
@@ -2391,6 +2513,7 @@ def update_excel_sale_from_ui(
     else:
         sale.is_exchange = is_exch
 
+    record_excel_article_code_before_ui_edit(sale)
     sale.starting_price = float(signed_start)
     sale.selling_price = float(signed_sell)
     sale.excel_file_column = int(payload.excel_file_column)
@@ -2401,6 +2524,14 @@ def update_excel_sale_from_ui(
         sale.manual_review = False
     db.add(sale)
     db.flush()
+
+    if (
+        sale.status == ExcelSaleStatus.ORPHAN
+        and sale.article_id is None
+        and clean_code
+    ):
+        if try_auto_reconcile_sale(db, sale):
+            wms_touched = True
 
     if sale.transaction_id:
         tx = db.query(Transaction).filter(Transaction.id == sale.transaction_id).first()
