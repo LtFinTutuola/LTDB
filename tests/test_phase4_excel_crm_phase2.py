@@ -1166,5 +1166,129 @@ class TestMacroArea2PriceCorrectionOnClosedAndReconciledSales:
         assert refreshed_ui_orphan.article_id == str(art3.id)
         assert art3.status == ArticleStatus.SOLD
 
+    def test_inline_customer_onboarding_resend_dissociation_and_excel_sync(self, db_session):
+        """
+        Verifies end-to-end backend + bidirectional Excel sync for inline customer management on /vendite:
+        1. Initiating onboarding for a new 10-digit phone and linking it to an existing Excel sale
+           propagates Col O (phone) and Col P ('📱 In attesa registrazione WhatsApp...') in full_state.
+        2. Resending WhatsApp onboarding works via /resend-whatsapp.
+        3. Replacing or dissociating a PENDING_ONBOARDING customer works even if the tx window
+           had expired (Option B), keeping full_state synced (and clearing Col O / Col P on unlink).
+        4. Dissociating an ACTIVE customer from an already-closed transaction is rejected (400, Option B).
+        """
+        from datetime import datetime
+        from src.models.crm import Customer, CustomerStatus, Transaction
+
+        client = TestClient(app)
+        target_date = "2026-11-27"
+        target_date_obj = date(2026, 11, 27)
+
+        # 1. Push a standalone sale from Excel (row 2, no customer)
+        res_push = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={
+                "date": target_date,
+                "rows": [
+                    {
+                        "excel_row_index": 2,
+                        "excel_file_column": 0,
+                        "starting_price": 120.0,
+                        "selling_price": 120.0,
+                    }
+                ],
+            },
+        )
+        assert res_push.status_code == 200
+        sale_r2 = (
+            db_session.query(ExcelSale)
+            .filter(ExcelSale.date == target_date_obj, ExcelSale.excel_row_index == 2)
+            .first()
+        )
+        assert sale_r2 is not None
+
+        # Start WhatsApp onboarding for a new 10-digit number
+        res_onb = client.post(
+            "/api/v1/customers/onboarding",
+            json={"phone_number": "3331234567"},
+        )
+        assert res_onb.status_code == 201
+        onb_cust = res_onb.json()["customer"]
+        assert onb_cust["status"] == "PENDING_ONBOARDING"
+        assert onb_cust["phone_number"] == "3331234567"
+
+        # Link onboarding customer to the existing Excel sale
+        res_link = client.post(
+            "/api/v1/transactions/from-excel-sales",
+            json={
+                "excel_sale_ids": [str(sale_r2.id)],
+                "customer_id": onb_cust["id"],
+            },
+        )
+        assert res_link.status_code == 201
+        tx_id = res_link.json()["id"]
+
+        # Verify bidirectional Excel full_state immediately reflects onboarding in Col O & Col P
+        res_hb1 = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={"date": target_date, "rows": []},
+        )
+        assert res_hb1.status_code == 200
+        row2_fs = next(r for r in res_hb1.json()["full_state"]["rows"] if r["excel_row_index"] == 2)
+        assert row2_fs["col_o_phone"] == "3331234567"
+        assert "WhatsApp" in row2_fs["col_p_status"]
+        assert row2_fs["status_style"] == "onboarding"
+
+        # 2. Resend WhatsApp onboarding message
+        res_resend = client.post(f"/api/v1/customers/{onb_cust['id']}/resend-whatsapp")
+        assert res_resend.status_code == 200
+        assert res_resend.json()["is_resent"] is True
+
+        # 3. Option B: even if tx.closed_at was set while customer is still PENDING_ONBOARDING,
+        #    unlinking succeeds and clears Col O / Col P in full_state
+        tx_obj = db_session.query(Transaction).filter(Transaction.id == tx_id).first()
+        tx_obj.closed_at = datetime(2026, 11, 27, 12, 0, 0)
+        db_session.commit()
+
+        res_unlink_onb = client.post(f"/api/v1/transactions/{tx_id}/unlink-customer")
+        assert res_unlink_onb.status_code == 200
+        assert res_unlink_onb.json()["previous_customer_id"] == onb_cust["id"]
+
+        res_hb2 = client.post(
+            "/api/v1/excel-synchronization/push-batch",
+            json={"date": target_date, "rows": []},
+        )
+        row2_fs_cleared = next(
+            r for r in res_hb2.json()["full_state"]["rows"] if r["excel_row_index"] == 2
+        )
+        assert row2_fs_cleared["col_o_phone"] == ""
+        assert row2_fs_cleared["col_p_status"] == ""
+
+        # 4. Option B: unlinking an ACTIVE customer from an already-closed transaction returns 400
+        active_cust = Customer(
+            first_name="Lucia",
+            last_name="Verdi",
+            phone_number="3479988776",
+            status=CustomerStatus.ACTIVE,
+        )
+        db_session.add(active_cust)
+        db_session.commit()
+
+        res_link_act = client.post(
+            "/api/v1/transactions/from-excel-sales",
+            json={
+                "excel_sale_ids": [str(sale_r2.id)],
+                "customer_id": str(active_cust.id),
+            },
+        )
+        assert res_link_act.status_code == 201
+        tx_act_id = res_link_act.json()["id"]
+
+        res_close = client.post(f"/api/v1/transactions/{tx_act_id}/close")
+        assert res_close.status_code == 200
+
+        res_unlink_closed = client.post(f"/api/v1/transactions/{tx_act_id}/unlink-customer")
+        assert res_unlink_closed.status_code == 400
+
+
 
 

@@ -172,6 +172,8 @@ const state = {
         target_open_tx_id: '',
     },
     linkingOrphanSaleId: null,
+    editingCustomerSaleId: null,
+    customerEditStartedAt: 0,
     workPanelCollapsed: true,
     workPanelWidth: 380,
 };
@@ -491,21 +493,24 @@ function init() {
         });
     }
 
-    dom.btnReconSearch.addEventListener('click', performReconSearch);
-    dom.reconPromptInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            performReconSearch();
-        }
-    });
+    if (dom.btnReconSearch) {
+        dom.btnReconSearch.addEventListener('click', performReconSearch);
+    }
+    if (dom.reconPromptInput) {
+        dom.reconPromptInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                performReconSearch();
+            }
+        });
+    }
 
     // Work Panel Tabs Listeners
     dom.tabChat.addEventListener('click', () => switchTab('chat'));
     dom.tabContext.addEventListener('click', () => {
         const sale = state.sales.find(s => s.id === state.activeSaleId);
         if (sale) {
-            if (sale.status === 'ORPHAN') switchTab('search');
-            else if (sale.status === 'RECONCILED') switchTab('detail');
+            switchTab('detail');
         }
     });
     dom.btnCloseContext.addEventListener('click', (e) => {
@@ -536,18 +541,57 @@ function init() {
     document.addEventListener('keydown', handleKeyNav);
 
     // Clicking anywhere else in the sales table cancels active existing-sale row editing
+    // or inline customer cell editing
     if (dom.salesView) {
         dom.salesView.addEventListener('click', (e) => {
-            if (!state.editingSaleId) return;
-            if (
-                e.target.closest('.sales-existing-editor-row') ||
-                e.target.closest('.sales-edit-actions-row')
-            ) {
-                return;
+            if (state.editingSaleId) {
+                if (
+                    !e.target.closest('.sales-existing-editor-row') &&
+                    !e.target.closest('.sales-edit-actions-row')
+                ) {
+                    cancelEditingExistingSale();
+                }
             }
-            cancelEditingExistingSale();
+            if (state.editingCustomerSaleId || state.linkingOrphanSaleId) {
+                if (Date.now() - (state.customerEditStartedAt || 0) < 180) {
+                    return;
+                }
+                if (
+                    !e.target.closest('.cust-inline-input-wrap') &&
+                    !e.target.closest('.cust-floating-dropdown') &&
+                    !e.target.closest('.btn-link-orphan-customer') &&
+                    !e.target.closest('#cust-dissociate-modal')
+                ) {
+                    cancelCustomerCellEdit();
+                }
+            }
         });
     }
+
+    document.addEventListener('click', (e) => {
+        if (state.editingCustomerSaleId || state.linkingOrphanSaleId) {
+            if (Date.now() - (state.customerEditStartedAt || 0) < 180) {
+                return;
+            }
+            if (
+                !e.target.closest('.cust-inline-input-wrap') &&
+                !e.target.closest('.cust-floating-dropdown') &&
+                !e.target.closest('.btn-link-orphan-customer') &&
+                !e.target.closest('#cust-dissociate-modal')
+            ) {
+                cancelCustomerCellEdit();
+            }
+        }
+        // Close floating dropdown if clicking outside any customer input / dropdown
+        if (
+            activeFloatingCustDropdown &&
+            !e.target.closest('.cust-floating-dropdown') &&
+            !e.target.closest('.cust-inline-input-wrap') &&
+            !e.target.closest('.js-inline-cust-wrap')
+        ) {
+            closeFloatingCustomerDropdown();
+        }
+    });
 
     // Keep dummy filler rows matched to viewport height on resize
     if (typeof ResizeObserver !== 'undefined' && dom.salesView) {
@@ -567,18 +611,75 @@ function init() {
 
     fetchDailySales(dom.datePicker.value);
 
-    // Adaptive auto-refresh: 2s when any transaction on screen has an open redemption window, 5s otherwise
+    // Adaptive auto-refresh: 2s when any transaction has an open window OR a customer is in PENDING_ONBOARDING, 5s otherwise
+    const checkDraftPendingOnboarding = async () => {
+        if (
+            state.inlineDraft.selected_customer &&
+            state.inlineDraft.selected_customer.status === 'PENDING_ONBOARDING' &&
+            state.inlineDraft.selected_customer.id
+        ) {
+            try {
+                const freshCust = await api.getCustomerDetail(state.inlineDraft.selected_customer.id);
+                if (
+                    freshCust &&
+                    state.inlineDraft.selected_customer &&
+                    state.inlineDraft.selected_customer.id === freshCust.id &&
+                    freshCust.status === 'ACTIVE'
+                ) {
+                    state.inlineDraft.selected_customer = freshCust;
+                    const activeRow = getActiveInlineEditorRow();
+                    if (activeRow && typeof activeRow._refreshCustomerChip === 'function') {
+                        activeRow._refreshCustomerChip();
+                    } else {
+                        renderTable();
+                    }
+                    syncInlineDraftActiveState({ fromCustomerInput: true });
+                    const fullName = `${freshCust.first_name || ''} ${freshCust.last_name || ''}`.trim() || freshCust.phone_number || 'Cliente';
+                    showSalesToast(`Onboarding completato • ${fullName} attivato!`);
+                }
+            } catch (_) {
+                // Ignore transient polling errors
+            }
+        }
+    };
+
     let lastSilentPollAt = Date.now();
-    setInterval(() => {
+    setInterval(async () => {
         const hasOpenWindow = state.sales.some((s) => s.transaction && s.transaction.window_open);
-        const intervalMs = hasOpenWindow ? 2000 : 5000;
+        const hasPendingOnbSale = state.sales.some(
+            (s) => s.transaction && s.transaction.customer && s.transaction.customer.status === 'PENDING_ONBOARDING'
+        );
+        const hasPendingOnbDraft = Boolean(
+            state.inlineDraft.selected_customer &&
+            state.inlineDraft.selected_customer.status === 'PENDING_ONBOARDING'
+        );
+        const fastPoll = hasOpenWindow || hasPendingOnbSale || hasPendingOnbDraft;
+        const intervalMs = fastPoll ? 2000 : 5000;
         if (Date.now() - lastSilentPollAt < intervalMs) return;
-        const isToday = dom.datePicker.value === new Date().toISOString().split('T')[0];
-        if (isToday || hasOpenWindow) {
+
+        const nowLocal = new Date();
+        const todayLocalStr = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
+        const isToday = dom.datePicker.value === todayLocalStr;
+
+        if (isToday || fastPoll) {
             lastSilentPollAt = Date.now();
+            if (hasPendingOnbDraft) {
+                await checkDraftPendingOnboarding();
+            }
             fetchDailySales(dom.datePicker.value, true);
         }
     }, 1000);
+
+    window.addEventListener('focus', () => {
+        checkDraftPendingOnboarding();
+        fetchDailySales(dom.datePicker.value, true);
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            checkDraftPendingOnboarding();
+            fetchDailySales(dom.datePicker.value, true);
+        }
+    });
 
     // Poll sync status
     setInterval(updateSyncStatus, 5000);
@@ -619,6 +720,9 @@ async function fetchDailySales(dateStr, silent = false) {
     if (!silent) {
         state.editingSaleId = null;
         state.editingSaleDraft = null;
+        state.editingCustomerSaleId = null;
+        state.linkingOrphanSaleId = null;
+        closeFloatingCustomerDropdown();
         dom.loading.style.display = 'block';
         if (dom.table) dom.table.style.display = 'none';
         if (dom.tableMobile) dom.tableMobile.style.display = 'none';
@@ -635,8 +739,34 @@ async function fetchDailySales(dateStr, silent = false) {
             const oldLength = state.sales.length;
             const salesChanged = !silent || JSON.stringify(state.sales) !== JSON.stringify(res.data);
             if (salesChanged) {
+                const prevPendingIds = new Set(
+                    state.sales
+                        .filter((s) => s.transaction && s.transaction.customer && s.transaction.customer.status === 'PENDING_ONBOARDING')
+                        .map((s) => s.id)
+                );
                 state.sales = res.data;
-                renderTable();
+
+                // If an onboarding customer just completed registration (PENDING_ONBOARDING -> ACTIVE),
+                // always refresh the table immediately (even if that cell was in edit mode).
+                const newlyActivatedSale = state.sales.find(
+                    (s) =>
+                        prevPendingIds.has(s.id) &&
+                        s.transaction &&
+                        s.transaction.customer &&
+                        s.transaction.customer.status === 'ACTIVE'
+                );
+                if (newlyActivatedSale) {
+                    if (state.editingCustomerSaleId === newlyActivatedSale.id) {
+                        state.editingCustomerSaleId = null;
+                        closeFloatingCustomerDropdown();
+                    }
+                    const c = newlyActivatedSale.transaction.customer;
+                    const fullName = c.display_name || `${c.first_name || ''} ${c.last_name || ''}`.trim() || c.phone_number || 'Cliente';
+                    showSalesToast(`Onboarding completato • ${fullName} associato alla transazione!`);
+                    renderTable();
+                } else if (!silent || (!state.editingCustomerSaleId && !state.linkingOrphanSaleId)) {
+                    renderTable();
+                }
             }
 
             if (silent && state.sales.length > oldLength) {
@@ -654,43 +784,337 @@ async function fetchDailySales(dateStr, silent = false) {
     }
 }
 
-function renderOrphanCustomerLinker(td, sale) {
+const WHATSAPP_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.5 0 .16 5.34.16 11.9c0 2.1.55 4.15 1.59 5.95L0 24l6.33-1.66a11.87 11.87 0 0 0 5.73 1.46h.01c6.55 0 11.89-5.34 11.89-11.9 0-3.18-1.24-6.17-3.44-8.42zM12.07 21.8h-.01a9.87 9.87 0 0 1-5.03-1.38l-.36-.21-3.76.99 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.26c0-5.45 4.44-9.89 9.91-9.89 2.64 0 5.13 1.03 7 2.9a9.83 9.83 0 0 1 2.9 7c0 5.46-4.44 9.89-9.9 9.89zm5.43-7.41c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.64.08-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.48-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.61-.92-2.21-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.79.37-.27.3-1.04 1.02-1.04 2.48 0 1.46 1.07 2.88 1.21 3.08.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.69.63.71.23 1.36.2 1.87.12.57-.09 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35z"/></svg>`;
+
+const CONFIRM_CHECK_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+
+function isTenDigitPhone(val) {
+    return /^\d{10}$/.test(String(val || '').trim());
+}
+
+function findMatchedCustomerForInlineConfirm(query, matches, excludeSameCust = null) {
+    const q = String(query || '').trim();
+    const list = Array.isArray(matches) ? matches : [];
+    if (!q || list.length === 0) return null;
+
+    let matched = null;
+    if (list.length === 1) {
+        matched = list[0];
+    } else {
+        const qDigits = q.replace(/\D+/g, '');
+        if (qDigits.length >= 8) {
+            const phoneExact = list.filter((c) => {
+                const cDigits = String(c.phone_number || '').replace(/\D+/g, '');
+                return cDigits === qDigits || (cDigits.length > 10 && cDigits.endsWith(qDigits));
+            });
+            if (phoneExact.length === 1) matched = phoneExact[0];
+        }
+        if (!matched) {
+            const low = q.toLowerCase();
+            const nameExact = list.filter((c) => {
+                const fwd = `${c.first_name || ''} ${c.last_name || ''}`.trim().toLowerCase();
+                const rev = `${c.last_name || ''} ${c.first_name || ''}`.trim().toLowerCase();
+                return (fwd && fwd === low) || (rev && rev === low);
+            });
+            if (nameExact.length === 1) matched = nameExact[0];
+        }
+    }
+
+    if (matched && excludeSameCust && matched.id === excludeSameCust.id) {
+        return null;
+    }
+    return matched;
+}
+
+function hasExactPhoneMatchInList(matches, tenDigitPhone) {
+    const target = String(tenDigitPhone || '').trim();
+    if (!target) return false;
+    return (matches || []).some((c) => {
+        const norm = String(c.phone_number || '').replace(/\D+/g, '');
+        return norm === target || (norm.length > 10 && norm.endsWith(target));
+    });
+}
+
+let activeFloatingCustDropdown = null;
+let activeFloatingCustAnchor = null;
+let activeFloatingCustReposition = null;
+
+function closeFloatingCustomerDropdown() {
+    if (activeFloatingCustReposition) {
+        window.removeEventListener('scroll', activeFloatingCustReposition, true);
+        window.removeEventListener('resize', activeFloatingCustReposition);
+        activeFloatingCustReposition = null;
+    }
+    if (activeFloatingCustDropdown && activeFloatingCustDropdown.parentNode) {
+        activeFloatingCustDropdown.parentNode.removeChild(activeFloatingCustDropdown);
+    }
+    activeFloatingCustDropdown = null;
+    activeFloatingCustAnchor = null;
+}
+
+function positionFloatingCustomerDropdown() {
+    if (!activeFloatingCustDropdown || !activeFloatingCustAnchor) return;
+    if (!document.body.contains(activeFloatingCustAnchor)) {
+        closeFloatingCustomerDropdown();
+        return;
+    }
+    const rect = activeFloatingCustAnchor.getBoundingClientRect();
+    const minWidth = Math.max(rect.width, 240);
+    const maxLeft = Math.max(8, window.innerWidth - minWidth - 12);
+    const left = Math.max(8, Math.min(rect.left, maxLeft));
+
+    activeFloatingCustDropdown.style.width = `${minWidth}px`;
+    activeFloatingCustDropdown.style.left = `${left}px`;
+
+    const estHeight = Math.min(activeFloatingCustDropdown.scrollHeight || 180, 220);
+    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    if (spaceBelow < estHeight && rect.top > estHeight + 10) {
+        activeFloatingCustDropdown.style.top = `${Math.max(8, rect.top - estHeight - 4)}px`;
+    } else {
+        activeFloatingCustDropdown.style.top = `${rect.bottom + 4}px`;
+    }
+}
+
+function openFloatingCustomerDropdown(anchorInput, matches, onSelect) {
+    closeFloatingCustomerDropdown();
+    if (!anchorInput || !Array.isArray(matches) || matches.length === 0) {
+        return;
+    }
+
+    const portal = document.createElement('div');
+    portal.className = 'cust-floating-dropdown';
+    portal.setAttribute('role', 'listbox');
+
+    matches.slice(0, 6).forEach((c) => {
+        const opt = document.createElement('button');
+        opt.type = 'button';
+        opt.className = 'cust-floating-option';
+        opt.setAttribute('role', 'option');
+        const isPending = c.status === 'PENDING_ONBOARDING';
+        const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || (isPending ? 'In onboarding' : 'Cliente');
+        const phoneStr = c.phone_number || '-';
+        const metaStr = isPending
+            ? `<span class="cust-floating-option__tag cust-floating-option__tag--onboarding">Onboarding</span>`
+            : `<span class="cust-floating-option__pts">${c.points_balance || 0} pt</span>`;
+        opt.innerHTML = `
+            <span class="cust-floating-option__main">
+                <span class="cust-floating-option__name">${_esc(cname)}</span>
+                <span class="cust-floating-option__phone">${_esc(phoneStr)}</span>
+            </span>
+            ${metaStr}
+        `;
+        opt.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+        });
+        opt.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeFloatingCustomerDropdown();
+            onSelect(c);
+        });
+        portal.appendChild(opt);
+    });
+
+    document.body.appendChild(portal);
+    activeFloatingCustDropdown = portal;
+    activeFloatingCustAnchor = anchorInput;
+    activeFloatingCustReposition = () => positionFloatingCustomerDropdown();
+    positionFloatingCustomerDropdown();
+    window.addEventListener('scroll', activeFloatingCustReposition, true);
+    window.addEventListener('resize', activeFloatingCustReposition);
+}
+
+function confirmCustomerDissociationModal(customerLabel) {
+    return new Promise((resolve) => {
+        const existing = document.getElementById('cust-dissociate-modal');
+        if (existing) existing.remove();
+
+        const overlay = document.createElement('div');
+        overlay.id = 'cust-dissociate-modal';
+        overlay.className = 'cust-confirm-modal-backdrop';
+        overlay.innerHTML = `
+            <div class="cust-confirm-modal" role="dialog" aria-modal="true" aria-labelledby="cust-dissociate-title">
+                <h4 id="cust-dissociate-title" class="cust-confirm-modal__title">Dissociare cliente dalla vendita?</h4>
+                <p class="cust-confirm-modal__body">
+                    Sei sicuro di voler dissociare <strong>${_esc(customerLabel || 'questo cliente')}</strong> dalla vendita?
+                    Eventuali sconti non ancora chiusi verranno rilasciati e la modifica sarà sincronizzata con Excel.
+                </p>
+                <div class="cust-confirm-modal__actions">
+                    <button type="button" class="cust-confirm-modal__btn cust-confirm-modal__btn--cancel">Annulla</button>
+                    <button type="button" class="cust-confirm-modal__btn cust-confirm-modal__btn--danger">Dissocia cliente</button>
+                </div>
+            </div>
+        `;
+
+        const cleanup = (result) => {
+            document.removeEventListener('keydown', onKeyDown, true);
+            if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+            resolve(result);
+        };
+
+        const onKeyDown = (ev) => {
+            if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                cleanup(false);
+            }
+        };
+
+        overlay.addEventListener('click', (ev) => {
+            if (ev.target === overlay) {
+                ev.stopPropagation();
+                cleanup(false);
+            }
+        });
+        overlay.querySelector('.cust-confirm-modal__btn--cancel').addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            cleanup(false);
+        });
+        overlay.querySelector('.cust-confirm-modal__btn--danger').addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            cleanup(true);
+        });
+
+        document.addEventListener('keydown', onKeyDown, true);
+        document.body.appendChild(overlay);
+        const dangerBtn = overlay.querySelector('.cust-confirm-modal__btn--danger');
+        if (dangerBtn) dangerBtn.focus();
+    });
+}
+
+function canEditSaleCustomer(sale) {
+    if (!canManageSales || isMobileLayout() || !sale || !sale.id) return false;
+    if (sale.status === 'UNPROCESSABLE') return false;
+    const tx = sale.transaction;
+    const cust = tx && tx.customer;
+    if (!tx || !cust || !cust.id) return true;
+    // Option B: allow edit/dissociation ONLY while transaction is open OR customer is PENDING_ONBOARDING
+    if (cust.status === 'PENDING_ONBOARDING') return true;
+    return !tx.closed_at || Boolean(tx.window_open);
+}
+
+function startEditingCustomerCell(sale) {
+    if (!canEditSaleCustomer(sale)) return;
+    closeFloatingCustomerDropdown();
+    state.customerEditStartedAt = Date.now();
+    if (state.editingSaleId) {
+        state.editingSaleId = null;
+        state.editingSaleDraft = null;
+    }
+    const tx = sale.transaction;
+    const txHasCustomer = Boolean(tx && tx.customer && tx.customer.id);
+    if (txHasCustomer) {
+        state.editingCustomerSaleId = sale.id;
+        state.linkingOrphanSaleId = null;
+    } else {
+        state.linkingOrphanSaleId = sale.id;
+        state.editingCustomerSaleId = null;
+    }
+    renderTable();
+}
+
+function cancelCustomerCellEdit() {
+    closeFloatingCustomerDropdown();
+    if (!state.editingCustomerSaleId && !state.linkingOrphanSaleId) return;
+    state.editingCustomerSaleId = null;
+    state.linkingOrphanSaleId = null;
+    renderTable();
+}
+
+function renderInlineCustomerCellEditor(td, sale) {
     td.innerHTML = '';
+    td.classList.add('col-customer--editing');
+
+    const tx = sale ? sale.transaction : null;
+    const existingCust = tx && tx.customer && tx.customer.id ? tx.customer : null;
+    const isExistingPendingOnb = Boolean(existingCust && existingCust.status === 'PENDING_ONBOARDING');
+    if (isExistingPendingOnb) {
+        td.classList.add('col-customer--onboarding');
+    }
+
     const wrap = document.createElement('div');
-    wrap.style.display = 'flex';
-    wrap.style.flexDirection = 'column';
-    wrap.style.gap = '4px';
+    wrap.className = 'cust-inline-input-wrap';
 
     const input = document.createElement('input');
     input.type = 'text';
-    input.className = 'inline-sale-input';
+    input.className = 'cust-inline-input';
     input.placeholder = 'Nome o telefono...';
+    if (existingCust) {
+        input.value = isExistingPendingOnb
+            ? (existingCust.phone_number || '')
+            : (existingCust.display_name || existingCust.phone_number || '');
+    }
 
-    const dropdown = document.createElement('div');
-    dropdown.className = 'inline-cust-dropdown';
-    dropdown.style.display = 'none';
+    const waBtn = document.createElement('button');
+    waBtn.type = 'button';
+    waBtn.className = 'btn-cust-whatsapp';
+    waBtn.innerHTML = WHATSAPP_ICON_SVG;
+    waBtn.style.display = 'none';
 
-    const actions = document.createElement('div');
-    actions.className = 'inline-sale-actions';
-
-    const btnCancel = document.createElement('button');
-    btnCancel.type = 'button';
-    btnCancel.className = 'btn-inline-cancel';
-    btnCancel.textContent = '✕';
-    btnCancel.addEventListener('click', (e) => {
-        e.stopPropagation();
-        state.linkingOrphanSaleId = null;
-        renderTable();
-    });
-    actions.appendChild(btnCancel);
+    const confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.className = 'btn-confirm-tx-customer';
+    confirmBtn.innerHTML = CONFIRM_CHECK_ICON_SVG;
+    confirmBtn.style.display = 'none';
 
     let searchTimer = null;
     let searchSeq = 0;
     let activeAbort = null;
     let lastQuery = '';
     let lastMatches = [];
+    let pendingConfirmCust = null;
+    let isSubmitting = false;
 
-    const linkCustomer = async (customerId) => {
+    const updateActionButtonsState = (q, matches) => {
+        const trimmed = String(q || '').trim();
+        // 1. If a registered/matched customer was explicitly picked or uniquely found -> show inline confirm button (✓)
+        const matched = pendingConfirmCust || findMatchedCustomerForInlineConfirm(trimmed, matches, existingCust);
+        if (matched && matched.status !== 'PENDING_ONBOARDING') {
+            pendingConfirmCust = matched;
+            waBtn.style.display = 'none';
+            waBtn.dataset.waMode = '';
+            const cLabel = `${matched.first_name || ''} ${matched.last_name || ''}`.trim() || matched.phone_number || 'cliente';
+            confirmBtn.style.display = 'inline-flex';
+            confirmBtn.title = `Conferma associazione con ${cLabel} e apri finestra sconto`;
+            confirmBtn.setAttribute('aria-label', `Conferma associazione con ${cLabel}`);
+            return;
+        }
+        confirmBtn.style.display = 'none';
+
+        // 2. Re-send WhatsApp for an existing PENDING_ONBOARDING customer (unchanged phone)
+        if (
+            isExistingPendingOnb &&
+            existingCust.phone_number &&
+            trimmed === String(existingCust.phone_number).trim()
+        ) {
+            waBtn.style.display = 'inline-flex';
+            waBtn.dataset.waMode = 'resend';
+            waBtn.title = 'Reinvia messaggio WhatsApp di onboarding';
+            waBtn.setAttribute('aria-label', 'Reinvia messaggio WhatsApp di onboarding');
+            return;
+        }
+        // 3. New 10-digit numeric phone number NOT present in the system
+        if (isTenDigitPhone(trimmed) && !hasExactPhoneMatchInList(matches, trimmed)) {
+            waBtn.style.display = 'inline-flex';
+            waBtn.dataset.waMode = 'new';
+            waBtn.title = `Invia messaggio WhatsApp di onboarding a ${trimmed}`;
+            waBtn.setAttribute('aria-label', `Invia messaggio WhatsApp di onboarding a ${trimmed}`);
+            return;
+        }
+        waBtn.style.display = 'none';
+        waBtn.dataset.waMode = '';
+    };
+
+    // Show resend WhatsApp button immediately when editing a PENDING_ONBOARDING cell
+    if (isExistingPendingOnb) {
+        updateActionButtonsState(input.value, []);
+    }
+
+    const linkCustomer = async (customerId, toastMsg = 'Cliente associato • Finestra sconto aperta!') => {
+        if (isSubmitting) return;
+        isSubmitting = true;
+        closeFloatingCustomerDropdown();
         try {
             if (sale.transaction_id) {
                 await api.updateTransaction(sale.transaction_id, {
@@ -703,58 +1127,103 @@ function renderOrphanCustomerLinker(td, sale) {
                 });
             }
             state.linkingOrphanSaleId = null;
-            showSalesToast('Cliente associato • Finestra sconto aperta!');
+            state.editingCustomerSaleId = null;
+            showSalesToast(toastMsg);
             await fetchDailySales(dom.datePicker.value, true);
         } catch (err) {
             showSalesToast(err.message || 'Errore associazione cliente.', 'error');
+        } finally {
+            isSubmitting = false;
         }
     };
 
-    const renderOrphanDropdown = (matches, q) => {
-        dropdown.innerHTML = '';
-        matches.slice(0, 5).forEach((c) => {
-            const opt = document.createElement('button');
-            opt.type = 'button';
-            opt.className = 'inline-cust-option';
-            const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'Onboarding';
-            opt.textContent = `${cname} (${c.phone_number || '-'}) · ${c.points_balance || 0} pt`;
-            opt.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                await linkCustomer(c.id);
-            });
-            dropdown.appendChild(opt);
-        });
-        const digitsOnly = q.replace(/[\s\-().+]/g, '');
-        if (matches.length === 0 && /^\d{9,15}$/.test(digitsOnly)) {
-            const newBtn = document.createElement('button');
-            newBtn.type = 'button';
-            newBtn.className = 'inline-cust-option';
-            newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
-            newBtn.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                try {
-                    const onb = await api.startCustomerOnboarding(q);
-                    if (sale.transaction_id) {
-                        await api.updateTransaction(sale.transaction_id, {
-                            customer_id: onb.customer.id,
-                        });
-                    } else {
-                        await api.createTransactionFromExcelSales({
-                            excel_sale_ids: [sale.id],
-                            customer_id: onb.customer.id,
-                        });
-                    }
-                    state.linkingOrphanSaleId = null;
-                    showSalesToast('Modulo WhatsApp inviato e riga associata!');
-                    await fetchDailySales(dom.datePicker.value, true);
-                } catch (err) {
-                    showSalesToast(err.message || 'Errore onboarding cliente.', 'error');
-                }
-            });
-            dropdown.appendChild(newBtn);
+    const triggerDissociationWithConfirm = async () => {
+        if (!existingCust || !tx || isSubmitting) return;
+        closeFloatingCustomerDropdown();
+        const label =
+            existingCust.display_name ||
+            existingCust.short_name ||
+            existingCust.phone_number ||
+            'questo cliente';
+        const confirmed = await confirmCustomerDissociationModal(label);
+        if (!confirmed) {
+            if (document.body.contains(input)) input.focus();
+            return;
         }
-        dropdown.style.display = dropdown.children.length ? 'flex' : 'none';
+        isSubmitting = true;
+        try {
+            await api.unlinkTransactionCustomer(tx.id);
+            state.linkingOrphanSaleId = null;
+            state.editingCustomerSaleId = null;
+            showSalesToast('Cliente dissociato dalla vendita.');
+            await fetchDailySales(dom.datePicker.value, true);
+        } catch (err) {
+            showSalesToast(err.message || 'Impossibile dissociare il cliente.', 'error');
+        } finally {
+            isSubmitting = false;
+        }
     };
+
+    confirmBtn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+    });
+    confirmBtn.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (isSubmitting || !pendingConfirmCust) return;
+        confirmBtn.disabled = true;
+        await linkCustomer(pendingConfirmCust.id);
+        confirmBtn.disabled = false;
+    });
+
+    waBtn.addEventListener('mousedown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+    });
+    waBtn.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (isSubmitting) return;
+        const mode = waBtn.dataset.waMode;
+        const q = input.value.trim();
+
+        if (mode === 'resend' && isExistingPendingOnb && existingCust) {
+            isSubmitting = true;
+            waBtn.disabled = true;
+            try {
+                await api.resendCustomerWhatsapp(existingCust.id);
+                state.linkingOrphanSaleId = null;
+                state.editingCustomerSaleId = null;
+                closeFloatingCustomerDropdown();
+                showSalesToast('Messaggio WhatsApp di onboarding reinviato!');
+                await fetchDailySales(dom.datePicker.value, true);
+            } catch (err) {
+                showSalesToast(err.message || 'Errore reinvio WhatsApp.', 'error');
+                waBtn.disabled = false;
+            } finally {
+                isSubmitting = false;
+            }
+            return;
+        }
+
+        if (mode === 'new' && isTenDigitPhone(q)) {
+            isSubmitting = true;
+            waBtn.disabled = true;
+            try {
+                const onb = await api.startCustomerOnboarding(q);
+                isSubmitting = false;
+                await linkCustomer(
+                    onb.customer.id,
+                    'Messaggio WhatsApp di onboarding inviato e cliente associato!'
+                );
+            } catch (err) {
+                isSubmitting = false;
+                waBtn.disabled = false;
+                showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
+            }
+        }
+    });
 
     input.addEventListener('input', () => {
         clearTimeout(searchTimer);
@@ -765,11 +1234,23 @@ function renderOrphanCustomerLinker(td, sale) {
         const q = input.value.trim();
         lastQuery = '';
         lastMatches = [];
-        dropdown.style.display = 'none';
-        dropdown.innerHTML = '';
+        pendingConfirmCust = null;
+        closeFloatingCustomerDropdown();
+        waBtn.style.display = 'none';
+        waBtn.dataset.waMode = '';
+        confirmBtn.style.display = 'none';
+
         if (!q) {
             return;
         }
+        if (
+            isExistingPendingOnb &&
+            existingCust &&
+            q === String(existingCust.phone_number || '').trim()
+        ) {
+            updateActionButtonsState(q, []);
+        }
+
         const seq = ++searchSeq;
         searchTimer = setTimeout(async () => {
             const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -779,7 +1260,18 @@ function renderOrphanCustomerLinker(td, sale) {
                 if (seq !== searchSeq || input.value.trim() !== q) return;
                 lastQuery = q;
                 lastMatches = Array.isArray(matches) ? matches : [];
-                renderOrphanDropdown(lastMatches, q);
+                updateActionButtonsState(q, lastMatches);
+                if (lastMatches.length > 0) {
+                    openFloatingCustomerDropdown(input, lastMatches, (selectedCust) => {
+                        pendingConfirmCust = selectedCust;
+                        const cname = `${selectedCust.first_name || ''} ${selectedCust.last_name || ''}`.trim() || selectedCust.phone_number || '';
+                        input.value = cname;
+                        updateActionButtonsState(cname, [selectedCust]);
+                        input.focus();
+                    });
+                } else {
+                    closeFloatingCustomerDropdown();
+                }
             } catch (err) {
                 if (err && err.name === 'AbortError') return;
             } finally {
@@ -791,19 +1283,36 @@ function renderOrphanCustomerLinker(td, sale) {
     input.addEventListener('keydown', async (ev) => {
         if (ev.key === 'Escape') {
             ev.preventDefault();
-            state.linkingOrphanSaleId = null;
-            renderTable();
+            ev.stopPropagation();
+            cancelCustomerCellEdit();
             return;
         }
         if (ev.key !== 'Enter') return;
         ev.preventDefault();
+        ev.stopPropagation();
         const q = input.value.trim();
-        if (!q) return;
+
+        // Empty content + Enter on a cell with an existing customer -> confirm dissociation popup
+        if (!q) {
+            if (existingCust) {
+                await triggerDissociationWithConfirm();
+            } else {
+                cancelCustomerCellEdit();
+            }
+            return;
+        }
+
+        if (pendingConfirmCust) {
+            await linkCustomer(pendingConfirmCust.id);
+            return;
+        }
+
         clearTimeout(searchTimer);
         if (activeAbort) {
             activeAbort.abort();
             activeAbort = null;
         }
+
         const tempDraft = {
             customer_query: q,
             customer_search_query: lastQuery,
@@ -814,12 +1323,26 @@ function renderOrphanCustomerLinker(td, sale) {
             const resolution = await resolveInlineCustomerForSubmit(tempDraft, api.getCustomers);
             lastQuery = tempDraft.customer_search_query;
             lastMatches = tempDraft.customer_search_results;
+            updateActionButtonsState(q, lastMatches);
             if (resolution.status === 'selected' && resolution.customer) {
+                if (existingCust && resolution.customer.id === existingCust.id) {
+                    cancelCustomerCellEdit();
+                    return;
+                }
                 await linkCustomer(resolution.customer.id);
+            } else if (resolution.status === 'ambiguous') {
+                openFloatingCustomerDropdown(input, resolution.candidates || [], (selectedCust) => {
+                    pendingConfirmCust = selectedCust;
+                    const cname = `${selectedCust.first_name || ''} ${selectedCust.last_name || ''}`.trim() || selectedCust.phone_number || '';
+                    input.value = cname;
+                    updateActionButtonsState(cname, [selectedCust]);
+                    input.focus();
+                });
+                showSalesToast(`Più clienti trovati per "${q}": seleziona il cliente dalla lista.`, 'error');
             } else {
-                renderOrphanDropdown(resolution.candidates || [], q);
-                if (resolution.status === 'ambiguous') {
-                    showSalesToast(`Più clienti trovati per "${q}": seleziona il cliente dalla lista.`, 'error');
+                closeFloatingCustomerDropdown();
+                if (isTenDigitPhone(q)) {
+                    showSalesToast('Numero non registrato: clicca l\'icona WhatsApp sulla destra per inviare l\'onboarding.');
                 } else {
                     showSalesToast(`Nessun cliente trovato per "${q}".`, 'error');
                 }
@@ -830,21 +1353,34 @@ function renderOrphanCustomerLinker(td, sale) {
     });
 
     wrap.appendChild(input);
-    wrap.appendChild(dropdown);
-    wrap.appendChild(actions);
+    wrap.appendChild(confirmBtn);
+    wrap.appendChild(waBtn);
     td.appendChild(wrap);
-    setTimeout(() => input.focus(), 20);
+    setTimeout(() => {
+        if (document.body.contains(input)) {
+            input.focus();
+            input.select();
+        }
+    }, 20);
 }
 
 function renderCustomerPartitionCell(td, sale, spanInfo) {
     td.innerHTML = '';
+    td.classList.remove('col-customer--onboarding', 'col-customer--editing');
+
     const tx = sale ? sale.transaction : null;
     const txHasCustomer = Boolean(tx && tx.customer && tx.customer.id);
+
+    if (
+        canManageSales &&
+        sale &&
+        (state.editingCustomerSaleId === sale.id || state.linkingOrphanSaleId === sale.id)
+    ) {
+        renderInlineCustomerCellEditor(td, sale);
+        return;
+    }
+
     if (!tx || (!txHasCustomer && !(sale && sale.customer_phone))) {
-        if (canManageSales && sale && state.linkingOrphanSaleId === sale.id) {
-            renderOrphanCustomerLinker(td, sale);
-            return;
-        }
         if (sale && sale.customer_phone) {
             td.innerHTML = `<span style="font-size: 11px; color: var(--text-muted);">${_esc(sale.customer_phone)}</span>`;
         } else if (canManageSales && sale && sale.status !== 'UNPROCESSABLE') {
@@ -859,8 +1395,7 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
             btnLink.textContent = '+ Cliente';
             btnLink.addEventListener('click', (e) => {
                 e.stopPropagation();
-                state.linkingOrphanSaleId = sale.id;
-                renderTable();
+                startEditingCustomerCell(sale);
             });
             wrap.appendChild(btnLink);
 
@@ -880,26 +1415,38 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
 
     const cust = tx.customer;
     const isPendingId = tx.identification_status === 'IDENTIFICATION_PENDING';
-    const isPendingOnb = cust && cust.status === 'PENDING_ONBOARDING';
+    const isPendingOnb = Boolean(cust && cust.status === 'PENDING_ONBOARDING');
     const isWindowOpen = Boolean(tx.window_open);
+
+    if (isPendingOnb) {
+        td.classList.add('col-customer--onboarding');
+    }
 
     let customerHeaderHtml = '';
     if (cust && cust.id) {
         let label = cust.display_name || cust.short_name || cust.phone_number || 'Cliente';
-        if (isPendingOnb && !cust.first_name && !cust.last_name) {
-            label = `${cust.phone_number || ''} · Onboarding`.trim();
+        if (isPendingOnb) {
+            const phoneDisplay = cust.phone_number || label;
+            customerHeaderHtml = `
+                <span class="tx-customer-link tx-customer-link--pending"
+                      title="Cliente in onboarding (${_esc(phoneDisplay)}) — Doppio click per modificare o reinviare WhatsApp">
+                    <span class="tx-onboarding-dot" aria-hidden="true"></span>
+                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${_esc(phoneDisplay)}</span>
+                </span>
+            `;
+        } else {
+            const bdayHtml = cust.is_birthday_window_active
+                ? '<span title="Finestra compleanno attiva (Punti x2)" style="flex-shrink:0;">🎂</span>'
+                : '';
+            customerHeaderHtml = `
+                <a href="/clienti?id=${encodeURIComponent(cust.id)}"
+                   class="tx-customer-link"
+                   title="${_esc(label)} — Apri scheda cliente">
+                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${_esc(label)}</span>
+                    ${bdayHtml}
+                </a>
+            `;
         }
-        const bdayHtml = cust.is_birthday_window_active
-            ? '<span title="Finestra compleanno attiva (Punti x2)" style="flex-shrink:0;">🎂</span>'
-            : '';
-        customerHeaderHtml = `
-            <a href="/clienti?id=${encodeURIComponent(cust.id)}"
-               class="tx-customer-link ${isPendingOnb ? 'tx-customer-link--pending' : ''}"
-               title="${_esc(label)} — Apri scheda cliente">
-                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${_esc(label)}</span>
-                ${bdayHtml}
-            </a>
-        `;
     } else if (sale && sale.customer_phone) {
         customerHeaderHtml = `<span class="tx-customer-link" style="color: var(--text-primary); cursor: default;">${_esc(sale.customer_phone)}</span>`;
     } else {
@@ -917,24 +1464,33 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
             : '';
 
     const usaScontiChipHtml =
-        !isPendingId && isWindowOpen
+        !isPendingId && isWindowOpen && !isPendingOnb
             ? `<span class="tx-mini-badge tx-mini-badge--window-open" title="Finestra di utilizzo sconto WhatsApp attiva">🟢 Usa sconti</span>`
             : '';
 
+    const confirmPendingBtnHtml =
+        canManageSales && isPendingId && cust && cust.id
+            ? `<button type="button" class="btn-confirm-tx-customer" data-confirm-pending-tx-id="${_esc(tx.id)}" title="Conferma associazione cliente e apri finestra sconto" aria-label="Conferma associazione cliente">${CONFIRM_CHECK_ICON_SVG}</button>`
+            : '';
+
+    const onboardingPillHtml = isPendingOnb
+        ? `<span class="tx-onboarding-pill" title="In attesa di completamento registrazione WhatsApp">Onboarding</span>`
+        : '';
+
     const unlinkBtnHtml =
-        canManageSales && isWindowOpen && cust && cust.id
-            ? `<button type="button" class="btn-unlink-tx-customer" data-unlink-tx-id="${_esc(tx.id)}" title="Scollega cliente e separa le righe in vendite singole">✕</button>`
+        canManageSales && (isWindowOpen || isPendingOnb || isPendingId) && cust && cust.id
+            ? `<button type="button" class="btn-unlink-tx-customer" data-unlink-tx-id="${_esc(tx.id)}" title="Dissocia cliente dalla vendita">✕</button>`
             : '';
 
     const headerRightHtml =
-        usaScontiChipHtml || discountChipHtml || unlinkBtnHtml
-            ? `<div class="tx-customer-header-right">${usaScontiChipHtml}${discountChipHtml}${unlinkBtnHtml}</div>`
+        onboardingPillHtml || usaScontiChipHtml || discountChipHtml || confirmPendingBtnHtml || unlinkBtnHtml
+            ? `<div class="tx-customer-header-right">${onboardingPillHtml}${usaScontiChipHtml}${discountChipHtml}${confirmPendingBtnHtml}${unlinkBtnHtml}</div>`
             : '';
 
     const badges = [];
     if (isPendingId) {
         badges.push(
-            `<span class="tx-mini-badge tx-mini-badge--pending" title="Salva una seconda volta in Excel per confermare la transazione">⏳ Conferma Excel</span>`
+            `<span class="tx-mini-badge tx-mini-badge--pending" title="Conferma l'associazione per aprire la finestra sconto">⏳ Da confermare</span>`
         );
     }
 
@@ -955,17 +1511,47 @@ function renderCustomerPartitionCell(td, sale, spanInfo) {
         </div>
     `;
 
+    const cardEl = td.querySelector('.tx-customer-card');
+    if (cardEl && canEditSaleCustomer(sale)) {
+        cardEl.addEventListener('dblclick', (e) => {
+            if (e.target.closest('button') || e.target.closest('input')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            startEditingCustomerCell(sale);
+        });
+    }
+
+    const btnConfirmPending = td.querySelector('[data-confirm-pending-tx-id]');
+    if (btnConfirmPending) {
+        btnConfirmPending.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            btnConfirmPending.disabled = true;
+            try {
+                await api.updateTransaction(tx.id, { customer_id: cust.id });
+                showSalesToast('Cliente associato • Finestra sconto aperta!');
+                await fetchDailySales(dom.datePicker.value, true);
+            } catch (err) {
+                showSalesToast(err.message || 'Errore conferma associazione cliente.', 'error');
+                btnConfirmPending.disabled = false;
+            }
+        });
+    }
+
     const btnUnlink = td.querySelector('.btn-unlink-tx-customer');
     if (btnUnlink) {
         btnUnlink.addEventListener('click', async (e) => {
             e.stopPropagation();
+            const custLabel =
+                (cust && (cust.display_name || cust.short_name || cust.phone_number)) || 'questo cliente';
+            const confirmed = await confirmCustomerDissociationModal(custLabel);
+            if (!confirmed) return;
             btnUnlink.disabled = true;
             try {
                 await api.unlinkTransactionCustomer(tx.id);
-                showSalesToast('Cliente scollegato • Righe separate in vendite singole.');
+                showSalesToast('Cliente dissociato • Righe separate in vendite singole.');
                 await fetchDailySales(dom.datePicker.value, true);
             } catch (err) {
-                showSalesToast(err.message || 'Impossibile scollegare il cliente.', 'error');
+                showSalesToast(err.message || 'Impossibile dissociare il cliente.', 'error');
                 btnUnlink.disabled = false;
             }
         });
@@ -1291,8 +1877,11 @@ function attachCellClickListener(td, tr) {
         const targetCol = parseInt(td.dataset.logicalCol, 10);
         const targetSale = state.sales[targetRow];
         if (!isNaN(targetRow) && !isNaN(targetCol) && targetSale) {
+            const hasArticleOrCode =
+                targetSale.status === 'RECONCILED' ||
+                Boolean((targetSale.raw_article_code || '').trim());
             const shouldTriggerContext =
-                targetSale.status === 'RECONCILED' && td.dataset.colKey !== 'customer';
+                hasArticleOrCode && td.dataset.colKey !== 'customer';
             setActiveCell(targetRow, targetCol, shouldTriggerContext, true);
         }
     });
@@ -1300,16 +1889,23 @@ function attachCellClickListener(td, tr) {
     td.addEventListener('dblclick', (e) => {
         if (!canManageSales || isMobileLayout()) return;
         if (
-            e.target.closest('a') ||
             e.target.closest('button') ||
             e.target.closest('input')
         ) {
             return;
         }
-        if (td.dataset.colKey === 'customer') return;
-        const targetRow = parseInt(tr.dataset.rowIndex, 10);
+        const targetRow = parseInt(td.dataset.spanStartRow ?? tr.dataset.rowIndex, 10);
         const targetCol = parseInt(td.dataset.logicalCol, 10);
         const targetSale = state.sales[targetRow];
+        if (td.dataset.colKey === 'customer') {
+            if (!isNaN(targetRow) && targetSale && canEditSaleCustomer(targetSale)) {
+                e.preventDefault();
+                e.stopPropagation();
+                startEditingCustomerCell(targetSale);
+            }
+            return;
+        }
+        if (e.target.closest('a')) return;
         if (!isNaN(targetRow) && targetSale) {
             e.preventDefault();
             e.stopPropagation();
@@ -1320,6 +1916,7 @@ function attachCellClickListener(td, tr) {
 }
 
 function renderTable() {
+    closeFloatingCustomerDropdown();
     const savedScrollTop = dom.salesView ? dom.salesView.scrollTop : 0;
     const activeEl = document.activeElement;
     const focusedInlineGridCol =
@@ -1484,7 +2081,12 @@ function renderTable() {
                 }
             }
 
-            if (canManageSales && isOpenWindowRow && idx === spanInfo.groupEndRow) {
+            const isPendingOnbRow = Boolean(
+                sale.transaction &&
+                sale.transaction.customer &&
+                sale.transaction.customer.status === 'PENDING_ONBOARDING'
+            );
+            if (canManageSales && isOpenWindowRow && !isPendingOnbRow && idx === spanInfo.groupEndRow) {
                 const startSpan = txSpans[spanInfo.groupStartRow] || spanInfo;
                 dom.tbody.appendChild(buildOpenTransactionActionRow(sale, startSpan, 12));
             }
@@ -1786,8 +2388,13 @@ function syncInlineDraftActiveState({ fromCustomerInput = false } = {}) {
     });
 
     const actionsRow = dom.tbody.querySelector('tr.sales-inline-actions-row');
+    const hasDraftCustomer = Boolean(
+        !state.inlineDraft.target_open_tx_id &&
+        (state.inlineDraft.selected_customer || String(state.inlineDraft.customer_query || '').trim() !== '')
+    );
+    const shouldShowActionsRow = shouldBeActive && !hasDraftCustomer;
     if (actionsRow) {
-        actionsRow.classList.toggle('sales-inline-actions-row--visible', shouldBeActive);
+        actionsRow.classList.toggle('sales-inline-actions-row--visible', shouldShowActionsRow);
         const metaEl = actionsRow.querySelector('.js-inline-draft-meta');
         if (metaEl) {
             metaEl.textContent = buildInlineDraftSummaryText();
@@ -1795,9 +2402,7 @@ function syncInlineDraftActiveState({ fromCustomerInput = false } = {}) {
     }
 
     // Recompute exact filler height whenever the sticky actions bar appears or disappears
-    if (wasActive !== shouldBeActive) {
-        syncFillerRows();
-    }
+    syncFillerRows();
 }
 
 function addInlineDraftRowAndFocus(colIdx = 1) {
@@ -2051,40 +2656,106 @@ function bindInlineCustomerAutocomplete(containerEl, actionsContainerEl = null) 
         });
     }
 
+    let pendingDraftConfirmCust = null;
+
+    const draftHasValidPriceRow = () =>
+        state.inlineDraftRows.some((r) => buildPayloadItemFromDraftRow(r) !== null);
+
     const renderChip = () => {
         if (!custSelectedChip) return;
         const sel = state.inlineDraft.selected_customer;
+        const tdCust = custSearchWrap ? custSearchWrap.closest('td.col-customer') : null;
+        const waBtn = containerEl.querySelector('.js-inline-cust-wa');
+        const confirmBtn = containerEl.querySelector('.js-inline-cust-confirm');
+        const inputWrap = containerEl.querySelector('.js-inline-cust-input-wrap');
         if (!sel) {
             custSelectedChip.style.display = 'none';
             custSelectedChip.innerHTML = '';
-            if (custInput) custInput.style.display = 'block';
+            if (tdCust) tdCust.classList.remove('col-customer--onboarding');
+            if (inputWrap) inputWrap.style.display = 'flex';
+            else if (custInput) custInput.style.display = 'block';
             return;
         }
-        if (custInput) custInput.style.display = 'none';
-        const cname = `${sel.first_name || ''} ${sel.last_name || ''}`.trim() || sel.phone_number || 'Cliente';
+        const isPendingOnb = sel.status === 'PENDING_ONBOARDING';
+        if (tdCust) tdCust.classList.toggle('col-customer--onboarding', isPendingOnb);
+        if (inputWrap) inputWrap.style.display = 'none';
+        else if (custInput) custInput.style.display = 'none';
+        if (waBtn) waBtn.style.display = 'none';
+        if (confirmBtn) confirmBtn.style.display = 'none';
+        closeFloatingCustomerDropdown();
+
+        const cname = isPendingOnb
+            ? `${sel.phone_number || 'Cliente'} · Onboarding`
+            : (`${sel.first_name || ''} ${sel.last_name || ''}`.trim() || sel.phone_number || 'Cliente');
+        const confirmChipBtnHtml = !isPendingOnb
+            ? `<button type="button" class="btn-confirm-tx-customer js-confirm-inline-cust" title="Conferma associazione cliente e apri finestra sconto" aria-label="Conferma associazione cliente">${CONFIRM_CHECK_ICON_SVG}</button>`
+            : '';
         custSelectedChip.style.display = 'flex';
         custSelectedChip.style.alignItems = 'center';
         custSelectedChip.style.justifyContent = 'space-between';
         custSelectedChip.style.gap = '6px';
         custSelectedChip.style.fontSize = '11.5px';
-        custSelectedChip.style.padding = '3px 7px';
+        custSelectedChip.style.padding = '3px 6px';
         custSelectedChip.style.borderRadius = '5px';
-        custSelectedChip.style.background = 'rgba(168,199,250,0.14)';
-        custSelectedChip.style.color = 'var(--accent)';
+        custSelectedChip.style.background = isPendingOnb
+            ? 'rgba(227, 179, 65, 0.18)'
+            : 'rgba(168,199,250,0.14)';
+        custSelectedChip.style.color = isPendingOnb ? '#e3b341' : 'var(--accent)';
         custSelectedChip.innerHTML = `
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${_esc(cname)}</span>
-            <button type="button" class="js-clear-inline-cust" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:12px;">✕</button>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto;">${_esc(cname)}</span>
+            <span style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0;">
+                ${confirmChipBtnHtml}
+                <button type="button" class="js-clear-inline-cust" style="background:none;border:none;color:var(--text-secondary);cursor:pointer;font-size:12px;">✕</button>
+            </span>
         `;
+        custSelectedChip.title = isPendingOnb
+            ? 'Doppio click per modificare il numero o reinviare il messaggio WhatsApp'
+            : 'Doppio click per modificare il cliente';
+        custSelectedChip.ondblclick = (e) => {
+            if (e.target.closest('button')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (!custInput) return;
+            custSelectedChip.style.display = 'none';
+            if (inputWrap) inputWrap.style.display = 'flex';
+            else custInput.style.display = 'block';
+            custInput.value = isPendingOnb
+                ? (sel.phone_number || '')
+                : (`${sel.first_name || ''} ${sel.last_name || ''}`.trim() || sel.phone_number || '');
+            custInput.dataset.editingDraftCustId = sel.id || '';
+            if (isPendingOnb && waBtn) {
+                waBtn.style.display = 'inline-flex';
+                waBtn.dataset.waMode = 'resend';
+                waBtn.title = 'Reinvia messaggio WhatsApp di onboarding';
+                waBtn.setAttribute('aria-label', 'Reinvia messaggio WhatsApp di onboarding');
+            }
+            custInput.focus();
+            custInput.select();
+        };
+        const confirmChipBtn = custSelectedChip.querySelector('.js-confirm-inline-cust');
+        if (confirmChipBtn) {
+            confirmChipBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                submitInlineSaleDraft();
+            });
+        }
         const clearBtn = custSelectedChip.querySelector('.js-clear-inline-cust');
         if (clearBtn) {
-            clearBtn.addEventListener('click', (e) => {
+            clearBtn.addEventListener('click', async (e) => {
                 e.stopPropagation();
+                const confirmed = await confirmCustomerDissociationModal(cname);
+                if (!confirmed) return;
                 cancelPendingSearch();
+                closeFloatingCustomerDropdown();
+                pendingDraftConfirmCust = null;
                 state.inlineDraft.selected_customer = null;
                 state.inlineDraft.customer_query = '';
                 state.inlineDraft.customer_search_query = '';
                 state.inlineDraft.customer_search_results = [];
-                if (custInput) custInput.value = '';
+                if (custInput) {
+                    custInput.value = '';
+                    delete custInput.dataset.editingDraftCustId;
+                }
                 if (custDropdown) {
                     custDropdown.style.display = 'none';
                     custDropdown.innerHTML = '';
@@ -2095,11 +2766,157 @@ function bindInlineCustomerAutocomplete(containerEl, actionsContainerEl = null) 
             });
         }
     };
+    containerEl._refreshCustomerChip = renderChip;
+
+    const waBtn = containerEl.querySelector('.js-inline-cust-wa');
+    const confirmBtn = containerEl.querySelector('.js-inline-cust-confirm');
+    const updateInlineActionBtns = (list, q) => {
+        const trimmed = String(q || '').trim();
+        const sel = state.inlineDraft.selected_customer;
+        const matched = pendingDraftConfirmCust || findMatchedCustomerForInlineConfirm(trimmed, list);
+        if (matched && matched.status !== 'PENDING_ONBOARDING') {
+            pendingDraftConfirmCust = matched;
+            if (waBtn) {
+                waBtn.style.display = 'none';
+                waBtn.dataset.waMode = '';
+            }
+            if (confirmBtn) {
+                const cLabel = `${matched.first_name || ''} ${matched.last_name || ''}`.trim() || matched.phone_number || 'cliente';
+                confirmBtn.style.display = 'inline-flex';
+                confirmBtn.title = `Conferma associazione con ${cLabel} e apri finestra sconto`;
+                confirmBtn.setAttribute('aria-label', `Conferma associazione con ${cLabel}`);
+            }
+            return;
+        }
+        if (confirmBtn) confirmBtn.style.display = 'none';
+
+        if (!waBtn) return;
+        if (
+            sel &&
+            sel.status === 'PENDING_ONBOARDING' &&
+            sel.phone_number &&
+            trimmed === String(sel.phone_number).trim()
+        ) {
+            waBtn.style.display = 'inline-flex';
+            waBtn.dataset.waMode = 'resend';
+            waBtn.title = 'Reinvia messaggio WhatsApp di onboarding';
+            waBtn.setAttribute('aria-label', 'Reinvia messaggio WhatsApp di onboarding');
+            return;
+        }
+        if (isTenDigitPhone(trimmed) && !hasExactPhoneMatchInList(list, trimmed)) {
+            waBtn.style.display = 'inline-flex';
+            waBtn.dataset.waMode = 'new';
+            waBtn.title = `Invia messaggio WhatsApp di onboarding a ${trimmed}`;
+            waBtn.setAttribute('aria-label', `Invia messaggio WhatsApp di onboarding a ${trimmed}`);
+        } else {
+            waBtn.style.display = 'none';
+            waBtn.dataset.waMode = '';
+        }
+    };
+
+    if (confirmBtn) {
+        confirmBtn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+        });
+        confirmBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!pendingDraftConfirmCust) return;
+            cancelPendingSearch();
+            closeFloatingCustomerDropdown();
+            state.inlineDraft.selected_customer = pendingDraftConfirmCust;
+            state.inlineDraft.target_open_tx_id = '';
+            if (modeSelect) modeSelect.value = '';
+            if (draftHasValidPriceRow()) {
+                submitInlineSaleDraft();
+            } else {
+                renderChip();
+                syncInlineDraftActiveState({ fromCustomerInput: true });
+            }
+        });
+    }
+
+    if (waBtn) {
+        waBtn.addEventListener('mousedown', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+        });
+        waBtn.addEventListener('click', async (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const q = custInput ? custInput.value.trim() : '';
+            const sel = state.inlineDraft.selected_customer;
+            if (waBtn.dataset.waMode === 'resend' && sel && sel.status === 'PENDING_ONBOARDING') {
+                cancelPendingSearch();
+                closeFloatingCustomerDropdown();
+                waBtn.disabled = true;
+                try {
+                    await api.resendCustomerWhatsapp(sel.id);
+                    if (custInput) delete custInput.dataset.editingDraftCustId;
+                    showSalesToast('Messaggio WhatsApp di onboarding reinviato!');
+                    renderChip();
+                } catch (err) {
+                    showSalesToast(err.message || 'Errore reinvio WhatsApp.', 'error');
+                } finally {
+                    waBtn.disabled = false;
+                }
+                return;
+            }
+            if (!isTenDigitPhone(q)) return;
+            cancelPendingSearch();
+            closeFloatingCustomerDropdown();
+            waBtn.disabled = true;
+            try {
+                const onb = await api.startCustomerOnboarding(q);
+                state.inlineDraft.selected_customer = onb.customer;
+                state.inlineDraft.customer_query = onb.customer.phone_number || q;
+                state.inlineDraft.target_open_tx_id = '';
+                if (custInput) delete custInput.dataset.editingDraftCustId;
+                if (modeSelect) modeSelect.value = '';
+                if (draftHasValidPriceRow()) {
+                    await submitInlineSaleDraft();
+                } else {
+                    showSalesToast('Messaggio WhatsApp di onboarding inviato!');
+                    renderChip();
+                    syncInlineDraftActiveState({ fromCustomerInput: true });
+                }
+            } catch (err) {
+                showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
+            } finally {
+                waBtn.disabled = false;
+            }
+        });
+    }
 
     const renderDropdownOptions = (list, q) => {
+        const safeList = Array.isArray(list) ? list : [];
+        updateInlineActionBtns(safeList, q);
+        if (custInput && !isMobileLayout()) {
+            if (safeList.length > 0) {
+                openFloatingCustomerDropdown(custInput, safeList, (c) => {
+                    cancelPendingSearch();
+                    pendingDraftConfirmCust = c;
+                    state.inlineDraft.target_open_tx_id = '';
+                    if (modeSelect) modeSelect.value = '';
+                    const cname = `${c.first_name || ''} ${c.last_name || ''}`.trim() || c.phone_number || '';
+                    custInput.value = cname;
+                    state.inlineDraft.customer_query = cname;
+                    state.inlineDraft.customer_search_query = cname;
+                    state.inlineDraft.customer_search_results = [c];
+                    updateInlineActionBtns([c], cname);
+                    syncInlineDraftActiveState({ fromCustomerInput: true });
+                    custInput.focus();
+                });
+            } else {
+                closeFloatingCustomerDropdown();
+            }
+            return;
+        }
+        // Mobile fallback inside inline card
         if (!custDropdown) return;
         custDropdown.innerHTML = '';
-        (list || []).slice(0, 5).forEach((c) => {
+        safeList.slice(0, 5).forEach((c) => {
             const opt = document.createElement('button');
             opt.type = 'button';
             opt.className = 'inline-cust-option';
@@ -2118,31 +2935,6 @@ function bindInlineCustomerAutocomplete(containerEl, actionsContainerEl = null) 
             });
             custDropdown.appendChild(opt);
         });
-        const digitsOnly = String(q || '').replace(/[\s\-().+]/g, '');
-        if ((!list || list.length === 0) && /^\d{9,15}$/.test(digitsOnly)) {
-            const newBtn = document.createElement('button');
-            newBtn.type = 'button';
-            newBtn.className = 'inline-cust-option';
-            newBtn.textContent = `📲 Nuovo cliente WhatsApp (${q})`;
-            newBtn.addEventListener('click', async (ev) => {
-                ev.stopPropagation();
-                cancelPendingSearch();
-                try {
-                    const onb = await api.startCustomerOnboarding(q);
-                    state.inlineDraft.selected_customer = onb.customer;
-                    state.inlineDraft.target_open_tx_id = '';
-                    if (modeSelect) modeSelect.value = '';
-                    custDropdown.style.display = 'none';
-                    showSalesToast('Modulo WhatsApp onboarding inviato!');
-                    renderChip();
-                    syncInlineDraftActiveState({ fromCustomerInput: true });
-                    if (saveBtn) saveBtn.focus();
-                } catch (err) {
-                    showSalesToast(err.message || 'Errore invio onboarding WhatsApp.', 'error');
-                }
-            });
-            custDropdown.appendChild(newBtn);
-        }
         custDropdown.style.display = custDropdown.children.length ? 'flex' : 'none';
     };
     containerEl._renderCustomerDropdown = renderDropdownOptions;
@@ -2150,8 +2942,35 @@ function bindInlineCustomerAutocomplete(containerEl, actionsContainerEl = null) 
     renderChip();
     syncVisibility();
 
-    if (custInput && custDropdown) {
+    if (custInput) {
+        custInput.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape' && custInput.dataset.editingDraftCustId && state.inlineDraft.selected_customer) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                delete custInput.dataset.editingDraftCustId;
+                closeFloatingCustomerDropdown();
+                renderChip();
+            }
+        });
+        custInput.addEventListener('blur', () => {
+            if (custInput.dataset.editingDraftCustId && state.inlineDraft.selected_customer) {
+                setTimeout(() => {
+                    if (
+                        custInput.dataset.editingDraftCustId &&
+                        state.inlineDraft.selected_customer &&
+                        document.activeElement !== custInput &&
+                        document.activeElement !== waBtn
+                    ) {
+                        delete custInput.dataset.editingDraftCustId;
+                        closeFloatingCustomerDropdown();
+                        renderChip();
+                    }
+                }, 140);
+            }
+        });
         custInput.addEventListener('input', () => {
+            delete custInput.dataset.editingDraftCustId;
+            pendingDraftConfirmCust = null;
             state.inlineDraft.customer_query = custInput.value;
             state.inlineDraft.selected_customer = null;
             state.inlineDraft.customer_search_query = '';
@@ -2163,8 +2982,13 @@ function bindInlineCustomerAutocomplete(containerEl, actionsContainerEl = null) 
             }
             syncInlineDraftActiveState({ fromCustomerInput: true });
             cancelPendingSearch();
-            custDropdown.style.display = 'none';
-            custDropdown.innerHTML = '';
+            closeFloatingCustomerDropdown();
+            if (waBtn) waBtn.style.display = 'none';
+            if (confirmBtn) confirmBtn.style.display = 'none';
+            if (custDropdown) {
+                custDropdown.style.display = 'none';
+                custDropdown.innerHTML = '';
+            }
             const q = custInput.value.trim();
             if (!q) {
                 return;
@@ -2426,7 +3250,11 @@ function appendInlineSaleEntryRow() {
                 tdCust.innerHTML = `
                     <div class="js-inline-cust-wrap" style="position: relative; width: 100%;">
                         <div class="js-inline-cust-chip" style="display: none;"></div>
-                        <input type="text" class="inline-sale-input js-inline-cust-input" data-draft-row="0" data-grid-col="11" placeholder="Cliente (opz.)..." value="${_esc(draft.customer_query)}">
+                        <div class="cust-inline-input-wrap js-inline-cust-input-wrap">
+                            <input type="text" class="cust-inline-input js-inline-cust-input" data-draft-row="0" data-grid-col="11" placeholder="Cliente (opz.)..." value="${_esc(draft.customer_query)}">
+                            <button type="button" class="btn-confirm-tx-customer js-inline-cust-confirm" style="display: none;" title="Conferma associazione cliente">${CONFIRM_CHECK_ICON_SVG}</button>
+                            <button type="button" class="btn-cust-whatsapp js-inline-cust-wa" style="display: none;" title="Invia messaggio WhatsApp di onboarding">${WHATSAPP_ICON_SVG}</button>
+                        </div>
                         <div class="inline-cust-dropdown js-inline-cust-dropdown" style="display: none;"></div>
                     </div>
                 `;
@@ -2438,9 +3266,13 @@ function appendInlineSaleEntryRow() {
             dom.tbody.appendChild(tr);
         });
 
-        // Sticky Action Bar row right below the draft block (visible when active)
+        // Sticky Action Bar row right below the draft block (visible when active and no pending customer association)
+        const hasDraftCust = Boolean(
+            !draft.target_open_tx_id &&
+            (draft.selected_customer || String(draft.customer_query || '').trim() !== '')
+        );
         const trActions = document.createElement('tr');
-        trActions.className = `sales-inline-actions-row${isActive ? ' sales-inline-actions-row--visible' : ''}`;
+        trActions.className = `sales-inline-actions-row${isActive && !hasDraftCust ? ' sales-inline-actions-row--visible' : ''}`;
         trActions.style.setProperty('--inline-actions-sticky-top', `${34 + rowCount * 40}px`);
         trActions.innerHTML = `
             <td colspan="12">
@@ -2651,12 +3483,6 @@ function renderDesktopReconCell(td, sale) {
 
         container.innerHTML = photoHtml;
 
-        container.onclick = (e) => {
-            if (sale.photo_url) {
-                openImageModal(sale.photo_url);
-            }
-        };
-
         const img = container.querySelector('img');
         if (img) lazyLoadObserver.observe(img);
 
@@ -2667,8 +3493,8 @@ function renderDesktopReconCell(td, sale) {
         span.title = 'Non associabile (dati non validi)';
         container.appendChild(span);
     } else {
-        // ORPHAN — plain editable text cell; if a code is present but not matched in DB,
-        // display the barcode/article code alongside a small red alert dot.
+        // ORPHAN — plain editable text cell; distinguish OUT_OF_STOCK (red dot)
+        // from NOT_FOUND (dedicated small grey icon).
         const defaultVal = (sale.raw_article_code || '').trim();
         if (defaultVal) {
             const codeSpan = document.createElement('span');
@@ -2677,11 +3503,20 @@ function renderDesktopReconCell(td, sale) {
             codeSpan.title = defaultVal;
             container.appendChild(codeSpan);
 
-            const dot = document.createElement('span');
-            dot.className = 'recon-alert-dot';
-            dot.title = 'Articolo non trovato nel database';
-            dot.setAttribute('aria-label', 'Articolo non trovato nel database');
-            container.appendChild(dot);
+            if (sale.article_match_status === 'OUT_OF_STOCK') {
+                const dot = document.createElement('span');
+                dot.className = 'recon-alert-dot recon-alert-dot--out-of-stock';
+                dot.title = 'Articolo presente nel sistema ma esaurito in magazzino';
+                dot.setAttribute('aria-label', 'Articolo esaurito in magazzino');
+                container.appendChild(dot);
+            } else {
+                const icon = document.createElement('span');
+                icon.className = 'recon-not-found-icon';
+                icon.title = 'Articolo non presente in magazzino';
+                icon.setAttribute('aria-label', 'Articolo non presente in magazzino');
+                icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>`;
+                container.appendChild(icon);
+            }
         }
     }
     td.appendChild(container);
@@ -2885,21 +3720,18 @@ function handleCandidateConfirm(sale, cand) {
 
 function switchTab(mode) {
     // Hide all
-    dom.panelChat.classList.remove('active');
-    dom.panelSearch.classList.remove('active');
-    dom.panelDetail.classList.remove('active');
-    dom.tabChat.classList.remove('active');
-    dom.tabContext.classList.remove('active');
+    if (dom.panelChat) dom.panelChat.classList.remove('active');
+    if (dom.panelSearch) dom.panelSearch.classList.remove('active');
+    if (dom.panelDetail) dom.panelDetail.classList.remove('active');
+    if (dom.tabChat) dom.tabChat.classList.remove('active');
+    if (dom.tabContext) dom.tabContext.classList.remove('active');
 
     if (mode === 'chat') {
-        dom.panelChat.classList.add('active');
-        dom.tabChat.classList.add('active');
-    } else if (mode === 'search') {
-        dom.panelSearch.classList.add('active');
-        dom.tabContext.classList.add('active');
+        if (dom.panelChat) dom.panelChat.classList.add('active');
+        if (dom.tabChat) dom.tabChat.classList.add('active');
     } else if (mode === 'detail') {
-        dom.panelDetail.classList.add('active');
-        dom.tabContext.classList.add('active');
+        if (dom.panelDetail) dom.panelDetail.classList.add('active');
+        if (dom.tabContext) dom.tabContext.classList.add('active');
     }
 }
 
@@ -3060,27 +3892,9 @@ function openContextTab(sale) {
     }
     if (dom.page) dom.page.classList.add('mobile-panel-open');
 
-    if (sale.status === 'ORPHAN') {
-        dom.tabContextTitle.textContent = 'Ricerca Articolo';
-        switchTab('search');
-
-        dom.candidatesContainer.innerHTML = '';
-        const defaultVal = sale.raw_article_code || '';
-        dom.reconPromptInput.value = defaultVal;
-        dom.reconPromptInput.focus();
-        if (defaultVal) {
-            performReconSearch();
-        }
-    } else if (sale.status === 'RECONCILED') {
-        dom.tabContextTitle.textContent = 'Dettaglio Vendita';
-        switchTab('detail');
-        fetchAndRenderSaleDetail(sale.id);
-    } else {
-        // UNPROCESSABLE or other
-        dom.tabContextTitle.textContent = 'Dettaglio';
-        switchTab('search');
-        dom.candidatesContainer.innerHTML = 'Riga con errore, impossibile riconciliare.';
-    }
+    dom.tabContextTitle.textContent = 'Dettaglio Articolo';
+    switchTab('detail');
+    fetchAndRenderSaleDetail(sale.id);
 }
 
 function closeContextTab() {
@@ -3091,36 +3905,146 @@ function closeContextTab() {
     switchTab('chat');
 }
 
+function formatMovementDateIt(isoDate) {
+    if (!isoDate || typeof isoDate !== 'string') return '-';
+    const parts = isoDate.split('-');
+    if (parts.length !== 3) return _esc(isoDate);
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+function renderMovementsTimelineHtml(timeline) {
+    if (!Array.isArray(timeline) || timeline.length === 0) {
+        return `
+            <div class="detail-movements-section">
+                <h5 class="detail-movements-title">Storico movimenti</h5>
+                <div class="detail-movements-empty">Nessun movimento registrato per questo articolo.</div>
+            </div>
+        `;
+    }
+
+    const rowsHtml = timeline.map((ev) => {
+        const typeKey = (ev.event_type || 'OTHER').toLowerCase();
+        const pillClass =
+            typeKey === 'inbound'
+                ? 'movement-pill--inbound'
+                : typeKey === 'sale'
+                    ? 'movement-pill--sale'
+                    : typeKey === 'return'
+                        ? 'movement-pill--return'
+                        : 'movement-pill--other';
+        return `
+            <tr>
+                <td class="detail-movements-date">${formatMovementDateIt(ev.date)}</td>
+                <td><span class="movement-pill ${pillClass}">${_esc(ev.label || ev.event_type)}</span></td>
+                <td class="detail-movements-qty">x${Number(ev.quantity) || 1}</td>
+            </tr>
+        `;
+    }).join('');
+
+    return `
+        <div class="detail-movements-section">
+            <h5 class="detail-movements-title">Storico movimenti</h5>
+            <table class="detail-movements-table">
+                <thead>
+                    <tr>
+                        <th>Data</th>
+                        <th>Movimento</th>
+                        <th style="text-align:right;">Q.tà</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${rowsHtml}
+                </tbody>
+            </table>
+        </div>
+    `;
+}
+
 async function fetchAndRenderSaleDetail(saleId) {
     dom.detailContainer.innerHTML = '<span class="spinner"></span> Caricamento dettagli...';
-    dom.substitutesSection.style.display = 'none';
 
     try {
-        const res = await fetch(`/api/v1/excel-synchronization/sale-detail/${saleId}`).then(r => r.json());
+        const response = await fetch(`/api/v1/excel-synchronization/sale-detail/${saleId}`);
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+        const res = await response.json();
+        const detailStatus = res.detail_status || (res.article_name ? 'RECONCILED' : 'NOT_FOUND');
 
+        if (detailStatus === 'NOT_FOUND') {
+            dom.detailContainer.innerHTML = `
+                <div class="detail-not-found-card">
+                    <div class="detail-not-found-card__icon" aria-hidden="true">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+                            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                        </svg>
+                    </div>
+                    <h4 class="detail-not-found-card__title">Articolo non presente</h4>
+                    <p class="detail-not-found-card__desc">
+                        Il codice inserito non corrisponde ad alcun articolo registrato in magazzino.
+                    </p>
+                    ${res.raw_article_code ? `<div class="detail-not-found-card__code">${_esc(res.raw_article_code)}</div>` : ''}
+                </div>
+            `;
+            return;
+        }
+
+        if (detailStatus === 'NO_CODE') {
+            dom.detailContainer.innerHTML = `
+                <div class="detail-not-found-card">
+                    <h4 class="detail-not-found-card__title">Nessun articolo associato</h4>
+                    <p class="detail-not-found-card__desc">
+                        Questa riga di vendita non contiene ancora un codice articolo.
+                    </p>
+                </div>
+            `;
+            return;
+        }
+
+        // Case 1 (RECONCILED) & Case 2 (OUT_OF_STOCK) share the same article stock + timeline layout
         const photoHtml = res.photo_url
-            ? `<img src="${res.photo_url}" class="detail-card__img" alt="Foto" onclick="openImageModal(this.src)">`
-            : `<div class="detail-card__img" style="display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12px;">No Img</div>`;
+            ? `<img src="${_esc(res.photo_url)}" class="detail-card__img" alt="Foto" onclick="openImageModal(this.src)">`
+            : `<div class="detail-card__img detail-card__img--placeholder">No Img</div>`;
 
-        const invBadgeClass = res.inventory > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
-        const invText = res.inventory > 0 ? `In Giacenza (${res.inventory})` : `Esaurito (0)`;
+        const invCount = Number(res.inventory) || 0;
+        const invBadgeClass = invCount > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
+        const invText = invCount > 0
+            ? `Disponibilità residua: ${invCount}`
+            : `Disponibilità residua: 0 (Esaurito)`;
+
+        const alertBannerHtml = detailStatus === 'OUT_OF_STOCK'
+            ? `
+                <div class="detail-alert-banner" role="alert">
+                    <span class="detail-alert-banner__dot" aria-hidden="true"></span>
+                    <span>${_esc(res.not_associated_reason || 'Articolo non associato perché non presente in magazzino')}</span>
+                </div>
+            `
+            : '';
+
+        const colorsLine = Array.isArray(res.colors) && res.colors.length > 0
+            ? `<div class="detail-card__meta">Colori: ${_esc(res.colors.join(', '))}</div>`
+            : '';
+        const codeLine = res.raw_article_code
+            ? `<div class="detail-card__meta">Codice: <code>${_esc(res.raw_article_code)}</code></div>`
+            : '';
 
         dom.detailContainer.innerHTML = `
+            ${alertBannerHtml}
             <div class="detail-card">
                 <div class="detail-card__header">
                     ${photoHtml}
                     <div class="detail-card__info">
-                        <h4 class="detail-card__title">${res.article_name}</h4>
-                        <div style="font-size: 0.85rem; color: var(--text-secondary);">Colori: ${res.colors ? res.colors.join(', ') : '-'}</div>
-                        <div class="inventory-badge ${invBadgeClass}" style="margin-top:auto;">${invText}</div>
+                        <h4 class="detail-card__title">${_esc(res.article_name || '-')}</h4>
+                        ${colorsLine}
+                        ${codeLine}
+                        <div class="inventory-badge ${invBadgeClass}" style="margin-top:8px;">${invText}</div>
                     </div>
                 </div>
             </div>
+            ${renderMovementsTimelineHtml(res.movements_timeline)}
         `;
-
-        if (res.inventory === 0) {
-            fetchSubstitutes(res.blueprint_id);
-        }
 
     } catch (err) {
         dom.detailContainer.innerHTML = `<div style="color:var(--error);">Errore nel caricamento del dettaglio</div>`;

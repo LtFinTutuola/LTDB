@@ -186,4 +186,86 @@ class ArticleRepository(BaseRepository[Article, ArticleCreate, ArticleCreate]):
             .all()
         )
 
+    def get_articles_by_code(self, db: Session, search_code: str) -> List[Article]:
+        """
+        Returns all physical Article rows matching `search_code` (exact supplier_code,
+        exact EAN/barcode, or separator-sterilized supplier_code) regardless of status.
+        """
+        from sqlalchemy import or_, func
+        from src.utils.vendor_code_normalizer import sterilize_separators
+
+        clean_code = (search_code or "").strip()
+        if not clean_code:
+            return []
+
+        code_lower = clean_code.lower()
+        sterilized_lower = sterilize_separators(clean_code).lower()
+
+        return (
+            db.query(self.model)
+            .filter(
+                or_(
+                    func.lower(self.model.supplier_code) == code_lower,
+                    func.lower(self.model.ean) == code_lower,
+                    func.lower(self.model.supplier_code) == sterilized_lower,
+                )
+            )
+            .order_by(self.model.created_at.asc())
+            .all()
+        )
+
+    def find_existing_codes_in_wms(self, db: Session, raw_codes: List[str]) -> set:
+        """
+        Batch-checks which raw article codes exist in the `articles` table (in ANY status).
+        Returns the set of normalized lowercase raw codes that matched at least one Article.
+        """
+        from sqlalchemy import or_, func
+        from src.utils.vendor_code_normalizer import sterilize_separators
+
+        cleaned = []
+        for c in raw_codes:
+            s = (c or "").strip()
+            if s:
+                cleaned.append(s)
+        if not cleaned:
+            return set()
+
+        lookup_variants = set()
+        code_to_variants = {}
+        for s in cleaned:
+            low = s.lower()
+            ster = sterilize_separators(s).lower()
+            variants = {low}
+            if ster:
+                variants.add(ster)
+            code_to_variants[low] = variants
+            lookup_variants.update(variants)
+
+        rows = (
+            db.query(
+                func.lower(self.model.supplier_code),
+                func.lower(self.model.ean),
+            )
+            .filter(
+                or_(
+                    func.lower(self.model.supplier_code).in_(lookup_variants),
+                    func.lower(self.model.ean).in_(lookup_variants),
+                )
+            )
+            .all()
+        )
+
+        db_tokens = set()
+        for sup_low, ean_low in rows:
+            if sup_low:
+                db_tokens.add(sup_low)
+            if ean_low:
+                db_tokens.add(ean_low)
+
+        matched_codes = set()
+        for low, variants in code_to_variants.items():
+            if variants & db_tokens:
+                matched_codes.add(low)
+        return matched_codes
+
 wms_repo = ArticleRepository()

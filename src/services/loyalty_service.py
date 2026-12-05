@@ -1230,6 +1230,7 @@ def update_transaction(
         raise TransactionNotFoundError(f"Transazione '{transaction_id}' non trovata")
 
     previous_customer_id = tx.customer_id
+    previous_customer = crm_customer_repo.get(db, previous_customer_id) if previous_customer_id else None
     fields_set = payload.model_fields_set
 
     # Snapshot each row's current discounted & pre-loyalty selling_price BEFORE restoring,
@@ -1255,6 +1256,16 @@ def update_transaction(
 
     if "customer_id" in fields_set:
         tx.customer_id = payload.customer_id
+        # If replacing a PENDING_ONBOARDING customer on an expired transaction, reopen the window
+        # so the new customer (active or onboarding) is synced back to Excel Col O / Col P.
+        if (
+            tx.closed_at is not None
+            and tx.customer_id is not None
+            and previous_customer is not None
+            and previous_customer.status == CustomerStatus.PENDING_ONBOARDING
+        ):
+            tx.closed_at = None
+            tx.close_reason = None
 
     customer_phone: Optional[str] = None
     if tx.customer_id:
@@ -1599,12 +1610,14 @@ def unlink_customer_and_split_transaction(
     if not tx:
         raise TransactionNotFoundError(f"Transazione '{transaction_id}' non trovata")
 
-    if tx.closed_at is not None:
+    previous_customer_id = tx.customer_id
+    is_pending_onboarding = bool(
+        tx.customer is not None and tx.customer.status == CustomerStatus.PENDING_ONBOARDING
+    )
+    if tx.closed_at is not None and not is_pending_onboarding:
         raise ValueError(
             "Impossibile scollegare e separare una transazione già chiusa"
         )
-
-    previous_customer_id = tx.customer_id
 
     if _to_cents(tx.loyalty_discount_amount) > Decimal("0.00"):
         restore_pre_loyalty_prices(tx)

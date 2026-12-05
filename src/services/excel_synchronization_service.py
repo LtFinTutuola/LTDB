@@ -1834,6 +1834,18 @@ def get_daily_sales(db: Session, target_date: date) -> List[Dict[str, Any]]:
                 "customer": cust_summary,
             }
 
+    # Batch-check which ORPHAN raw_article_codes exist in WMS (out-of-stock vs not-found)
+    orphan_raw_codes = [
+        (r.raw_article_code or "").strip()
+        for r in records
+        if r.status == ExcelSaleStatus.ORPHAN and (r.raw_article_code or "").strip()
+    ]
+    existing_wms_codes = (
+        wms_repo.find_existing_codes_in_wms(db, orphan_raw_codes)
+        if orphan_raw_codes
+        else set()
+    )
+
     results = []
     for r in records:
         photo_url = None
@@ -1861,6 +1873,18 @@ def get_daily_sales(db: Session, target_date: date) -> List[Dict[str, Any]]:
                 
             photo_url = f"/api/v1/ingestion/photos/{photo.id}" if photo else None
 
+        clean_raw_code = (r.raw_article_code or "").strip()
+        if r.status == ExcelSaleStatus.RECONCILED:
+            article_match_status = "RECONCILED"
+        elif r.status == ExcelSaleStatus.ORPHAN and clean_raw_code:
+            article_match_status = (
+                "OUT_OF_STOCK"
+                if clean_raw_code.lower() in existing_wms_codes
+                else "NOT_FOUND"
+            )
+        else:
+            article_match_status = None
+
         tx_id_str = str(r.transaction_id) if r.transaction_id else None
         results.append({
             "id": str(r.id),
@@ -1880,6 +1904,7 @@ def get_daily_sales(db: Session, target_date: date) -> List[Dict[str, Any]]:
             "pii_cleaned": bool(getattr(r, "pii_cleaned", False)),
             "is_exchange": r.is_exchange,
             "raw_article_code": r.raw_article_code,
+            "article_match_status": article_match_status,
             "customer_phone": (
                 None
                 if (r.customer_phone or "").startswith(INVALID_PHONE_PREFIX)
@@ -1896,46 +1921,235 @@ def get_daily_sales(db: Session, target_date: date) -> List[Dict[str, Any]]:
     return results
 
 
-def get_sale_detail(db: Session, sale_id: str) -> Dict[str, Any]:
-    from src.models.wms import ArticleStatus
-    
-    sale = excel_synchronization_repo.get(db, sale_id)
-    if not sale:
-        raise ValueError("Sale not found")
-        
-    if sale.status != ExcelSaleStatus.RECONCILED or not sale.article:
-        raise ValueError("Sale is not reconciled or missing article")
-        
-    blueprint = sale.article.blueprint
-    if not blueprint:
-        raise ValueError("Blueprint not found")
-        
-    colors_list = [c.lower() for c in (sale.article.colors or [])]
+def _resolve_article_photo_url(db: Session, article: Any) -> Optional[str]:
+    if not article or not article.article_blueprint_id:
+        return None
+    colors_list = [c.lower() for c in (article.colors or [])]
     photo = None
     if colors_list:
         photo = db.query(ArticlePhoto).filter(
-            ArticlePhoto.article_blueprint_id == sale.article.article_blueprint_id,
-            func.lower(ArticlePhoto.canonical_color_name).in_(colors_list)
+            ArticlePhoto.article_blueprint_id == article.article_blueprint_id,
+            func.lower(ArticlePhoto.canonical_color_name).in_(colors_list),
         ).first()
     if not photo:
         photo = db.query(ArticlePhoto).filter(
-            ArticlePhoto.article_blueprint_id == sale.article.article_blueprint_id
+            ArticlePhoto.article_blueprint_id == article.article_blueprint_id
         ).first()
-        
-    photo_url = f"/api/v1/ingestion/photos/{photo.id}" if photo else None
-    
-    inventory = db.query(func.count(sale.article.__class__.id)).filter(
-        sale.article.__class__.article_blueprint_id == blueprint.id,
-        sale.article.__class__.status == ArticleStatus.AVAILABLE
-    ).scalar() or 0
+    return f"/api/v1/ingestion/photos/{photo.id}" if photo else None
 
+
+def _resolve_sibling_articles(
+    db: Session,
+    primary_article: Optional[Any],
+    raw_article_code: Optional[str],
+) -> List[Any]:
+    """
+    Finds all physical WMS Article rows representing the exact same product/variant
+    (by barcode/supplier_code when available, falling back to blueprint_id + colors).
+    """
+    from src.models.wms import Article
+
+    clean_code = (raw_article_code or "").strip()
+    siblings: List[Any] = []
+    if clean_code:
+        siblings = wms_repo.get_articles_by_code(db, clean_code)
+
+    if not siblings and primary_article is not None:
+        fallback_code = (primary_article.ean or primary_article.supplier_code or "").strip()
+        if fallback_code:
+            siblings = wms_repo.get_articles_by_code(db, fallback_code)
+
+    if not siblings and primary_article is not None:
+        bp_siblings = (
+            db.query(Article)
+            .filter(Article.article_blueprint_id == primary_article.article_blueprint_id)
+            .order_by(Article.created_at.asc())
+            .all()
+        )
+        primary_colors = sorted(c.lower() for c in (primary_article.colors or []))
+        if primary_colors:
+            siblings = [
+                a for a in bp_siblings
+                if sorted(c.lower() for c in (a.colors or [])) == primary_colors
+            ]
+        else:
+            siblings = bp_siblings
+
+    if primary_article is not None and all(str(a.id) != str(primary_article.id) for a in siblings):
+        siblings.append(primary_article)
+
+    return siblings
+
+
+def _build_article_movements_timeline(db: Session, sibling_articles: List[Any]) -> List[Dict[str, Any]]:
+    """
+    Aggregates inbound/sale/return warehouse movements across all sibling physical units
+    of the same article, grouped by (date, event_type) in chronological order.
+    """
+    from collections import defaultdict
+    from sqlalchemy.orm import joinedload
+    from src.models.wms import ArticleMovement
+
+    if not sibling_articles:
+        return []
+
+    article_ids = [str(a.id) for a in sibling_articles]
+    movements = (
+        db.query(ArticleMovement)
+        .options(joinedload(ArticleMovement.reason))
+        .filter(ArticleMovement.article_id.in_(article_ids))
+        .order_by(ArticleMovement.created_at.asc())
+        .all()
+    )
+
+    counts: Dict[tuple, int] = defaultdict(int)
+    articles_with_inbound = set()
+
+    for mov in movements:
+        reason_code = (mov.reason.code if mov.reason else "").upper()
+        reason_sign = int(mov.reason.sign) if mov.reason else 0
+        mov_date = (
+            mov.created_at.date().isoformat()
+            if getattr(mov, "created_at", None) is not None
+            else date.today().isoformat()
+        )
+
+        if reason_code == "INGESTION" or (reason_sign > 0 and "RETURN" not in reason_code):
+            event_type = "INBOUND"
+            label = "Inserimento"
+            articles_with_inbound.add(str(mov.article_id))
+        elif "RETURN" in reason_code or reason_sign > 0:
+            event_type = "RETURN"
+            label = "Reso"
+        elif reason_sign < 0 or "SALE" in reason_code:
+            event_type = "SALE"
+            label = "Vendita"
+        else:
+            event_type = "OTHER"
+            label = reason_code or "Movimento"
+
+        counts[(mov_date, event_type, label)] += 1
+
+    # Fallback: if a physical unit was seeded/created without an explicit INGESTION movement,
+    # synthesize its inbound event from batch.document_date or article.created_at.
+    for art in sibling_articles:
+        if str(art.id) not in articles_with_inbound:
+            if getattr(art, "batch", None) is not None and getattr(art.batch, "document_date", None):
+                in_date = art.batch.document_date.isoformat()
+            elif getattr(art, "created_at", None) is not None:
+                in_date = art.created_at.date().isoformat()
+            else:
+                in_date = date.today().isoformat()
+            counts[(in_date, "INBOUND", "Inserimento")] += 1
+
+    order_priority = {"INBOUND": 0, "SALE": 1, "RETURN": 2, "OTHER": 3}
+    timeline = [
+        {
+            "date": event_date,
+            "event_type": event_type,
+            "label": label,
+            "quantity": qty,
+        }
+        for (event_date, event_type, label), qty in counts.items()
+    ]
+    timeline.sort(key=lambda item: (item["date"], order_priority.get(item["event_type"], 9)))
+    return timeline
+
+
+def get_sale_detail(db: Session, sale_id: str) -> Dict[str, Any]:
+    """
+    Returns detailed stock & aggregated movement timeline for a sale row in the right panel:
+    - RECONCILED: article found & associated (with residual inventory & sibling timeline)
+    - OUT_OF_STOCK: ORPHAN sale whose barcode exists in WMS but has 0 compatible stock
+    - NOT_FOUND: ORPHAN sale whose barcode does not exist in WMS
+    - NO_CODE: ORPHAN/UNPROCESSABLE sale with no article code
+    """
+    from src.models.wms import ArticleStatus
+
+    sale = excel_synchronization_repo.get(db, sale_id)
+    if not sale:
+        raise ValueError("Sale not found")
+
+    clean_code = (sale.raw_article_code or "").strip() or None
+
+    # Case 1: RECONCILED sale with linked WMS article
+    if sale.status == ExcelSaleStatus.RECONCILED and sale.article:
+        blueprint = sale.article.blueprint
+        if not blueprint:
+            raise ValueError("Blueprint not found")
+
+        siblings = _resolve_sibling_articles(db, sale.article, clean_code)
+        inventory = sum(1 for a in siblings if a.status == ArticleStatus.AVAILABLE)
+        timeline = _build_article_movements_timeline(db, siblings)
+
+        return {
+            "detail_status": "RECONCILED",
+            "article_name": blueprint.article_name,
+            "photo_url": _resolve_article_photo_url(db, sale.article),
+            "inventory": inventory,
+            "total_units": len(siblings),
+            "blueprint_id": blueprint.id,
+            "colors": sale.article.colors or [],
+            "is_exchange": bool(sale.is_exchange),
+            "raw_article_code": clean_code or sale.article.ean or sale.article.supplier_code,
+            "movements_timeline": timeline,
+            "not_associated_reason": None,
+        }
+
+    # Case 2 & 3: ORPHAN sale with a raw_article_code
+    if clean_code:
+        siblings = wms_repo.get_articles_by_code(db, clean_code)
+        if siblings:
+            primary = siblings[0]
+            blueprint = primary.blueprint
+            inventory = sum(1 for a in siblings if a.status == ArticleStatus.AVAILABLE)
+            timeline = _build_article_movements_timeline(db, siblings)
+            reason_msg = (
+                "Articolo non associato: nessun pezzo venduto disponibile per il reso"
+                if sale.is_exchange
+                else "Articolo non associato perché non presente in magazzino (esaurito)"
+            )
+            return {
+                "detail_status": "OUT_OF_STOCK",
+                "article_name": blueprint.article_name if blueprint else clean_code,
+                "photo_url": _resolve_article_photo_url(db, primary),
+                "inventory": inventory,
+                "total_units": len(siblings),
+                "blueprint_id": blueprint.id if blueprint else None,
+                "colors": primary.colors or [],
+                "is_exchange": bool(sale.is_exchange),
+                "raw_article_code": clean_code,
+                "movements_timeline": timeline,
+                "not_associated_reason": reason_msg,
+            }
+
+        return {
+            "detail_status": "NOT_FOUND",
+            "article_name": None,
+            "photo_url": None,
+            "inventory": 0,
+            "total_units": 0,
+            "blueprint_id": None,
+            "colors": [],
+            "is_exchange": bool(sale.is_exchange),
+            "raw_article_code": clean_code,
+            "movements_timeline": [],
+            "not_associated_reason": "Articolo non presente in magazzino",
+        }
+
+    # Case 4: No article & no code
     return {
-        "article_name": blueprint.article_name,
-        "photo_url": photo_url,
-        "inventory": inventory,
-        "blueprint_id": blueprint.id,
-        "colors": sale.article.colors or [],
-        "is_exchange": sale.is_exchange
+        "detail_status": "NO_CODE",
+        "article_name": None,
+        "photo_url": None,
+        "inventory": 0,
+        "total_units": 0,
+        "blueprint_id": None,
+        "colors": [],
+        "is_exchange": bool(sale.is_exchange),
+        "raw_article_code": None,
+        "movements_timeline": [],
+        "not_associated_reason": None,
     }
 def _get_or_create_reason(db: Session, code: str, sign: int) -> str:
     reason = db.query(MovementReason).filter(MovementReason.code == code).first()

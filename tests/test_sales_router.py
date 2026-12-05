@@ -1150,10 +1150,53 @@ def test_vendite_excel_ux_sticky_inline_entry_filler_rows_and_no_orphan_autoscro
     assert "recon-cell--desktop" in js
     assert "recon-code-text" in js
     assert "recon-alert-dot" in js
+    assert "recon-alert-dot--out-of-stock" in js
+    assert "recon-not-found-icon" in js
     assert "btn-add-recon'" not in js
     assert ".recon-alert-dot" in css
+    assert ".recon-not-found-icon" in css
     assert "width: 145px;" in css
     assert "width: 165px;" in css
+    # Right working area: article detail + aggregated movements timeline, no search panel
+    assert 'id="panel-search"' not in page_res.text
+    assert 'id="panel-detail"' in page_res.text
+    assert "Dettaglio Articolo" in js
+    assert "detail-movements-table" in js
+    assert "detail-alert-banner" in js
+    assert "detail-not-found-card" in js
+    assert ".detail-movements-table" in css
+    assert ".detail-alert-banner" in css
+    assert ".detail-not-found-card" in css
+    # Work panel tabs aligned with toggle button & 16px bottom margin; desktop Articolo cell does not open fullscreen modal
+    assert "margin-bottom: 16px;" in css
+    assert ".work-panel-toggle-btn--close" in css
+    desktop_recon_fn = js[js.find("function renderDesktopReconCell"):js.find("function renderMobileReconCard")]
+    assert "openImageModal" not in desktop_recon_fn
+    # Inline customer cell management: floating overlay dropdown (no row expansion),
+    # 10-digit WhatsApp onboarding/resend icon, distinct onboarding style, '+ Cliente' kept,
+    # double-click edit (Option B), Esc/click-outside cancel, and dissociation confirmation modal
+    assert "openFloatingCustomerDropdown" in js
+    assert "closeFloatingCustomerDropdown" in js
+    assert "confirmCustomerDissociationModal" in js
+    assert "canEditSaleCustomer" in js
+    assert "startEditingCustomerCell" in js
+    assert "cancelCustomerCellEdit" in js
+    assert "btn-link-orphan-customer" in js
+    assert "btn-cust-whatsapp" in js
+    assert "isTenDigitPhone" in js
+    assert "col-customer--onboarding" in js
+    assert "resendCustomerWhatsapp" in js
+    assert "getCustomerDetail" in js
+    assert "findMatchedCustomerForInlineConfirm" in js
+    assert "buildOpenTransactionActionRow(sale, startSpan, 12)" in js
+    assert "btn-confirm-tx-customer" in js
+    assert "newlyActivatedSale" in js
+    assert "custSelectedChip.ondblclick" in js
+    assert ".cust-floating-dropdown" in css
+    assert ".btn-cust-whatsapp" in css
+    assert ".btn-confirm-tx-customer" in css
+    assert ".col-customer--onboarding" in css
+    assert ".cust-confirm-modal" in css
 
 
 

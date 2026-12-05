@@ -967,3 +967,191 @@ def test_reconciliation_candidates_endpoint(db_session):
     assert "inventory" in data[0]
 
 
+def test_sale_detail_three_cases_and_aggregated_movements_timeline(db_session):
+    """
+    Verifies the restructured right-panel article detail endpoint and daily sales match status:
+    1. RECONCILED with 5 sibling units (x5 inserted date X, x1 sold date Y, x1 sold date Z)
+       -> inventory == 3, aggregated timeline with exact quantities & chronological order.
+    2. OUT_OF_STOCK (ORPHAN sale whose barcode exists in WMS with 0 AVAILABLE units)
+       -> article_match_status == 'OUT_OF_STOCK', detail_status == 'OUT_OF_STOCK',
+          not_associated_reason populated, full sibling movements timeline included.
+    3. NOT_FOUND (ORPHAN sale whose barcode does not exist in WMS)
+       -> article_match_status == 'NOT_FOUND', detail_status == 'NOT_FOUND'.
+    4. NO_CODE (ORPHAN sale without barcode)
+       -> article_match_status is None, detail_status == 'NO_CODE'.
+    """
+    from datetime import date, datetime
+    from src.models.pim import Brand, ArticleBlueprint, Category
+    from src.models.wms import Article, ArticleMovement, ArticleStatus, Batch, MovementReason, Supplier
+    from src.repositories.excel_synchronization_repo import excel_synchronization_repo
+    from src.schemas.excel_sales import ExcelSaleCreate, ExcelSaleStatus
+    from src.services.excel_synchronization_service import get_daily_sales
+
+    brand = Brand(name="TimelineBrand")
+    cat = Category(name="TimelineCat", description="Test")
+    supplier = Supplier(company_name="TimelineSupplier")
+    db_session.add_all([brand, cat, supplier])
+    db_session.flush()
+
+    bp_bag = ArticleBlueprint(
+        brand_id=str(brand.id),
+        category_id=str(cat.id),
+        article_name="Borsa Pelle x5",
+        description="Desc",
+        extended_description="Ext",
+        tags=[],
+        materials=[],
+    )
+    bp_oos = ArticleBlueprint(
+        brand_id=str(brand.id),
+        category_id=str(cat.id),
+        article_name="Zaino Esaurito",
+        description="Desc",
+        extended_description="Ext",
+        tags=[],
+        materials=[],
+    )
+    batch = Batch(
+        supplier_id=str(supplier.id),
+        delivery_note_number="DDT-TIMELINE",
+        document_date=date(2026, 11, 1),
+    )
+    reason_in = MovementReason(code="INGESTION", sign=1)
+    reason_sale = MovementReason(code="EXCEL_SALE", sign=-1)
+    db_session.add_all([bp_bag, bp_oos, batch, reason_in, reason_sale])
+    db_session.flush()
+
+    # 1. Create 5 sibling units of "Borsa Pelle x5": 3 AVAILABLE, 2 SOLD on different dates
+    bag_units = []
+    for idx in range(5):
+        art = Article(
+            article_blueprint_id=str(bp_bag.id),
+            batch_id=str(batch.id),
+            supplier_code="BORSA-5X",
+            ean="8009990001111",
+            colors=["nero"],
+            status=ArticleStatus.SOLD if idx < 2 else ArticleStatus.AVAILABLE,
+        )
+        db_session.add(art)
+        db_session.flush()
+        bag_units.append(art)
+        m_in = ArticleMovement(article_id=str(art.id), reason_id=str(reason_in.id), notes="In")
+        m_in.created_at = datetime(2026, 11, 1, 9, 0, 0)
+        db_session.add(m_in)
+
+    m_sale_1 = ArticleMovement(article_id=str(bag_units[0].id), reason_id=str(reason_sale.id), notes="Sale 1")
+    m_sale_1.created_at = datetime(2026, 11, 10, 15, 0, 0)
+    m_sale_2 = ArticleMovement(article_id=str(bag_units[1].id), reason_id=str(reason_sale.id), notes="Sale 2")
+    m_sale_2.created_at = datetime(2026, 11, 20, 16, 0, 0)
+    db_session.add_all([m_sale_1, m_sale_2])
+
+    # 2. Create 2 sibling units of "Zaino Esaurito": both SOLD
+    for _ in range(2):
+        art_oos = Article(
+            article_blueprint_id=str(bp_oos.id),
+            batch_id=str(batch.id),
+            supplier_code="ZAINO-OOS",
+            ean="8009990002222",
+            colors=["blu"],
+            status=ArticleStatus.SOLD,
+        )
+        db_session.add(art_oos)
+        db_session.flush()
+        m_in = ArticleMovement(article_id=str(art_oos.id), reason_id=str(reason_in.id), notes="In OOS")
+        m_in.created_at = datetime(2026, 10, 1, 10, 0, 0)
+        m_out = ArticleMovement(article_id=str(art_oos.id), reason_id=str(reason_sale.id), notes="Sold OOS")
+        m_out.created_at = datetime(2026, 10, 15, 11, 0, 0)
+        db_session.add_all([m_in, m_out])
+
+    target_day = date(2026, 11, 20)
+    created_sales = excel_synchronization_repo.bulk_create(
+        db_session,
+        [
+            ExcelSaleCreate(
+                date=target_day,
+                excel_row_index=2,
+                status=ExcelSaleStatus.RECONCILED,
+                is_exchange=False,
+                raw_article_code="8009990001111",
+            ),
+            ExcelSaleCreate(
+                date=target_day,
+                excel_row_index=3,
+                status=ExcelSaleStatus.ORPHAN,
+                is_exchange=False,
+                raw_article_code="8009990002222",
+            ),
+            ExcelSaleCreate(
+                date=target_day,
+                excel_row_index=4,
+                status=ExcelSaleStatus.ORPHAN,
+                is_exchange=False,
+                raw_article_code="NON-ESISTE-999",
+            ),
+            ExcelSaleCreate(
+                date=target_day,
+                excel_row_index=5,
+                status=ExcelSaleStatus.ORPHAN,
+                is_exchange=False,
+                raw_article_code=None,
+            ),
+        ],
+    )
+    created_sales[0].article_id = str(bag_units[1].id)
+    db_session.commit()
+
+    # Check get_daily_sales article_match_status classification
+    daily = get_daily_sales(db_session, target_day)
+    by_row = {s["excel_row_index"]: s for s in daily}
+    assert by_row[2]["article_match_status"] == "RECONCILED"
+    assert by_row[3]["article_match_status"] == "OUT_OF_STOCK"
+    assert by_row[4]["article_match_status"] == "NOT_FOUND"
+    assert by_row[5]["article_match_status"] is None
+
+    client = TestClient(app)
+
+    # Case 1: RECONCILED
+    res1 = client.get(f"/api/v1/excel-synchronization/sale-detail/{created_sales[0].id}")
+    assert res1.status_code == 200
+    d1 = res1.json()
+    assert d1["detail_status"] == "RECONCILED"
+    assert d1["article_name"] == "Borsa Pelle x5"
+    assert d1["inventory"] == 3
+    assert d1["total_units"] == 5
+    assert d1["not_associated_reason"] is None
+    assert d1["movements_timeline"] == [
+        {"date": "2026-11-01", "event_type": "INBOUND", "label": "Inserimento", "quantity": 5},
+        {"date": "2026-11-10", "event_type": "SALE", "label": "Vendita", "quantity": 1},
+        {"date": "2026-11-20", "event_type": "SALE", "label": "Vendita", "quantity": 1},
+    ]
+
+    # Case 2: OUT_OF_STOCK
+    res2 = client.get(f"/api/v1/excel-synchronization/sale-detail/{created_sales[1].id}")
+    assert res2.status_code == 200
+    d2 = res2.json()
+    assert d2["detail_status"] == "OUT_OF_STOCK"
+    assert d2["article_name"] == "Zaino Esaurito"
+    assert d2["inventory"] == 0
+    assert d2["total_units"] == 2
+    assert "non associato" in (d2["not_associated_reason"] or "").lower()
+    assert d2["movements_timeline"] == [
+        {"date": "2026-10-01", "event_type": "INBOUND", "label": "Inserimento", "quantity": 2},
+        {"date": "2026-10-15", "event_type": "SALE", "label": "Vendita", "quantity": 2},
+    ]
+
+    # Case 3: NOT_FOUND
+    res3 = client.get(f"/api/v1/excel-synchronization/sale-detail/{created_sales[2].id}")
+    assert res3.status_code == 200
+    d3 = res3.json()
+    assert d3["detail_status"] == "NOT_FOUND"
+    assert d3["raw_article_code"] == "NON-ESISTE-999"
+    assert d3["article_name"] is None
+    assert d3["movements_timeline"] == []
+
+    # Case 4: NO_CODE
+    res4 = client.get(f"/api/v1/excel-synchronization/sale-detail/{created_sales[3].id}")
+    assert res4.status_code == 200
+    assert res4.json()["detail_status"] == "NO_CODE"
+
+
+
