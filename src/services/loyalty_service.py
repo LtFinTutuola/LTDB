@@ -1971,6 +1971,40 @@ def adjust_customer_points(
     db.flush()
     reevaluate_customer_discounts(db, customer.id)
     db.commit()
+    db.refresh(customer)
+
+    if (
+        customer.phone_number
+        and customer.status in (CustomerStatus.ACTIVE, CustomerStatus.INACTIVE_EXPIRED)
+    ):
+        from src.services.whatsapp_service import get_whatsapp_provider
+
+        points_balance = crm_customer_repo.get_points_balance(db, customer.id)
+        customer_name = (customer.first_name or "").strip() or "Cliente"
+        try:
+            provider = get_whatsapp_provider()
+            provider.send_post_purchase_summary(
+                phone_number=str(customer.phone_number),
+                customer_name=customer_name,
+                points_balance=points_balance,
+            )
+            logger.log_execution(
+                "loyalty_service",
+                "points_adjustment_summary_sent",
+                "ok",
+                customer_id=customer.id,
+                points_delta=points_delta,
+                points_balance=points_balance,
+            )
+        except Exception as exc:
+            logger.log_execution(
+                "loyalty_service",
+                "points_adjustment_summary_error",
+                "err",
+                customer_id=customer.id,
+                points_delta=points_delta,
+                exc=exc,
+            )
 
     logger.log_execution(
         "loyalty_service",

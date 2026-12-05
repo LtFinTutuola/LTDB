@@ -2090,3 +2090,53 @@ def test_a12_3_outside_window_tap_resends_fresh_clickable_discount_menu(
     assert "DISC:TIER_500_5PCT" in button_ids
 
 
+def test_manual_points_adjustment_sends_post_purchase_whatsapp_summary(
+    db_session: Session,
+):
+    """
+    Verifies that a manual points adjustment (`POST /api/v1/customers/{id}/points-adjustment`)
+    sends the exact same `post_purchase_summary` WhatsApp message as a completed purchase
+    with the customer's name and updated points balance.
+    """
+    from src.services.whatsapp_service import mock_whatsapp_provider
+
+    client = TestClient(app)
+    customer = _create_active_customer(
+        db_session,
+        phone="3409988099",
+        first_name="Chiara",
+        last_name="Conti",
+        initial_points=300,
+    )
+    mock_whatsapp_provider.clear_outbox()
+
+    # 1. Positive manual adjustment (+250 -> 550 pt)
+    res_plus = client.post(
+        f"/api/v1/customers/{customer.id}/points-adjustment",
+        json={"points_delta": 250},
+    )
+    assert res_plus.status_code == 200
+    assert res_plus.json()["points_balance"] == 550
+    assert len(mock_whatsapp_provider.outbox) == 1
+    msg1 = mock_whatsapp_provider.outbox[0]
+    assert msg1["template_key"] == "post_purchase_summary"
+    assert msg1["recipient"] == "393409988099"
+    assert msg1["customer_name"] == "Chiara"
+    assert msg1["points_balance"] == 550
+
+    # 2. Negative manual adjustment (-150 -> 400 pt)
+    mock_whatsapp_provider.clear_outbox()
+    res_minus = client.post(
+        f"/api/v1/customers/{customer.id}/points-adjustment",
+        json={"points_delta": -150},
+    )
+    assert res_minus.status_code == 200
+    assert res_minus.json()["points_balance"] == 400
+    assert len(mock_whatsapp_provider.outbox) == 1
+    msg2 = mock_whatsapp_provider.outbox[0]
+    assert msg2["template_key"] == "post_purchase_summary"
+    assert msg2["customer_name"] == "Chiara"
+    assert msg2["points_balance"] == 400
+
+
+
