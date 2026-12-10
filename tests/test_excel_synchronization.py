@@ -1154,4 +1154,108 @@ def test_sale_detail_three_cases_and_aggregated_movements_timeline(db_session):
     assert res4.json()["detail_status"] == "NO_CODE"
 
 
+def test_heartbeat_matching_hash_skips_update_when_no_unsynced_ui_rows(db_session):
+    """
+    Regression test for SQLite 'database is locked' under forwarder heartbeats:
+    when applied_state_hash matches computed_state.state_hash and there are NO unsynced
+    LTDB_UI rows, ingest_pushed_sales must NOT execute any UPDATE on excel_sales.
+    """
+    from sqlalchemy import event
+    from src.models.excel_sales import ExcelSale, ExcelSaleOrigin
+    from src.services.excel_synchronization_service import build_full_state, ingest_pushed_sales
+
+    target_day = date(2026, 12, 10)
+    sale = ExcelSale(
+        date=target_day,
+        excel_row_index=10,
+        origin=ExcelSaleOrigin.EXCEL,
+        excel_synced=True,
+        selling_price=120.0,
+        raw_article_code="ART-HB-1",
+    )
+    db_session.add(sale)
+    db_session.commit()
+
+    initial_state = build_full_state(db_session, target_day)
+    executed_sql: list[str] = []
+
+    def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+        executed_sql.append(statement.strip().upper())
+
+    event.listen(db_session.bind, "before_cursor_execute", _capture_sql)
+    try:
+        res = ingest_pushed_sales(
+            db=db_session,
+            rows=[],
+            target_date=target_day,
+            agent_status={
+                "applied_state_hash": initial_state.state_hash,
+                "file_readable": True,
+            },
+        )
+    finally:
+        event.remove(db_session.bind, "before_cursor_execute", _capture_sql)
+
+    assert res["full_state"] is None
+    update_statements = [s for s in executed_sql if s.startswith("UPDATE EXCEL_SALES")]
+    assert update_statements == []
+
+
+def test_heartbeat_matching_hash_marks_unsynced_ui_rows_once_then_skips_writes(db_session):
+    """
+    Verifies that when unsynced LTDB_UI rows exist and applied_state_hash matches,
+    the first heartbeat marks them excel_synced=True and commits, while subsequent
+    heartbeats perform zero UPDATE statements.
+    """
+    from sqlalchemy import event
+    from src.models.excel_sales import ExcelSale, ExcelSaleOrigin
+    from src.services.excel_synchronization_service import build_full_state, ingest_pushed_sales
+
+    target_day = date(2026, 12, 10)
+    ui_sale = ExcelSale(
+        date=target_day,
+        excel_row_index=11,
+        origin=ExcelSaleOrigin.LTDB_UI,
+        excel_synced=False,
+        selling_price=85.0,
+        raw_article_code="ART-UI-SYNC-1",
+    )
+    db_session.add(ui_sale)
+    db_session.commit()
+
+    state = build_full_state(db_session, target_day)
+
+    # First heartbeat: marks LTDB_UI row as synced and commits
+    res1 = ingest_pushed_sales(
+        db=db_session,
+        rows=[],
+        target_date=target_day,
+        agent_status={"applied_state_hash": state.state_hash, "file_readable": True},
+    )
+    assert res1["full_state"] is None
+    db_session.refresh(ui_sale)
+    assert ui_sale.excel_synced is True
+
+    # Second heartbeat: no unsynced LTDB_UI rows left -> zero UPDATE queries emitted
+    executed_sql: list[str] = []
+
+    def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+        executed_sql.append(statement.strip().upper())
+
+    event.listen(db_session.bind, "before_cursor_execute", _capture_sql)
+    try:
+        res2 = ingest_pushed_sales(
+            db=db_session,
+            rows=[],
+            target_date=target_day,
+            agent_status={"applied_state_hash": state.state_hash, "file_readable": True},
+        )
+    finally:
+        event.remove(db_session.bind, "before_cursor_execute", _capture_sql)
+
+    assert res2["full_state"] is None
+    assert [s for s in executed_sql if s.startswith("UPDATE EXCEL_SALES")] == []
+
+
+
 

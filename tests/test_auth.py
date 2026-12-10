@@ -543,3 +543,95 @@ def test_password_length_policy_4_chars(db_session: Session):
         json={"current_password": "pass", "new_password": "pas"},
     )
     assert res_cp_3.status_code == 422
+
+
+def test_database_nullpool_and_busy_timeout_pragma(db_session: Session):
+    """
+    Verifies that file-backed SQLite uses NullPool (avoiding QueuePool 15-connection deadlocks
+    under HTTP/2 bursts) and that the global connect listener configures busy_timeout=30000ms.
+    """
+    from sqlalchemy import text
+    from sqlalchemy.pool import NullPool
+    import src.core.database as db_module
+
+    assert isinstance(db_module.engine.pool, NullPool)
+    busy_timeout = db_session.execute(text("PRAGMA busy_timeout;")).scalar()
+    assert busy_timeout == 30000
+
+
+def test_get_current_user_threadpool_offload_and_http2_burst(db_session: Session, monkeypatch):
+    """
+    Verifies that get_current_user offloads the synchronous SQLAlchemy User lookup via
+    run_in_threadpool (never blocking the asyncio event loop), preserves current_user_var
+    propagation, and handles >20 concurrent authenticated requests cleanly.
+    """
+    import asyncio
+    import httpx
+    import src.core.auth as auth_module
+    from src.core.request_context import current_user_var
+
+    app.dependency_overrides.pop(get_current_user, None)
+
+    burst_user = User(
+        username="burst_operator",
+        hashed_password=hash_password("BurstPass123"),
+        role=UserRole.ADMIN.value,
+        is_active=True,
+        token_version=1,
+    )
+    db_session.add(burst_user)
+    db_session.commit()
+
+    token = create_access_token(burst_user.id, burst_user.username, burst_user.role, 1)
+
+    threadpool_calls: list[str] = []
+    original_run_in_threadpool = auth_module.run_in_threadpool
+
+    async def tracked_run_in_threadpool(func, *args, **kwargs):
+        threadpool_calls.append(getattr(func, "__name__", str(func)))
+        return await original_run_in_threadpool(func, *args, **kwargs)
+
+    monkeypatch.setattr(auth_module, "run_in_threadpool", tracked_run_in_threadpool)
+
+    observed_ctx_usernames: list[str] = []
+
+    async def _run_burst():
+        transport = httpx.ASGITransport(app=app)
+        cookies = {settings.AUTH_COOKIE_NAME: token}
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", cookies=cookies
+        ) as async_client:
+            responses = await asyncio.gather(
+                *[async_client.get("/api/v1/excel-synchronization/status") for _ in range(25)]
+            )
+            return responses
+
+    responses = asyncio.run(_run_burst())
+    assert len(responses) == 25
+    assert all(r.status_code == 200 for r in responses)
+    assert len(threadpool_calls) == 25
+    assert all(name == "_get_user_by_id" for name in threadpool_calls)
+
+    # Also verify direct coroutine call propagates current_user_var in caller's async context
+    class _DummyURL:
+        path = "/api/v1/excel-synchronization/status"
+
+    class _DummyState:
+        pass
+
+    class _DummyRequest:
+        cookies = {settings.AUTH_COOKIE_NAME: token}
+        headers: dict[str, str] = {}
+        url = _DummyURL()
+        state = _DummyState()
+
+    async def _check_ctx():
+        current_user_var.set(None)
+        auth_u = await auth_module.get_current_user(_DummyRequest(), db=db_session)
+        observed_ctx_usernames.append(current_user_var.get().username if current_user_var.get() else "")
+        return auth_u
+
+    resolved_user = asyncio.run(_check_ctx())
+    assert resolved_user.username == "burst_operator"
+    assert observed_ctx_usernames == ["burst_operator"]
+

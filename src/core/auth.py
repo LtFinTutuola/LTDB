@@ -4,8 +4,9 @@ src/core/auth.py
 Authentication dependencies and bootstrap procedures for LTDB.
 Provides JWT validation, role checks, and database session synchronization.
 """
-from typing import Optional
+from typing import Any, Optional
 from fastapi import Request, Depends, HTTPException, status
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from src.core.database import get_db
@@ -22,6 +23,11 @@ logger = get_logger()
 class LoginRedirect(Exception):
     """Exception raised when an unauthenticated HTML request must be redirected to /login."""
     pass
+
+
+def _get_user_by_id(db: Session, user_id: Any) -> Optional[User]:
+    """Synchronous DB lookup executed inside Starlette's worker threadpool."""
+    return db.query(User).filter(User.id == user_id).first()
 
 
 async def get_current_user(
@@ -62,7 +68,7 @@ async def get_current_user(
             )
         raise LoginRedirect()
 
-    user = db.query(User).filter(User.id == user_id).first()
+    user = await run_in_threadpool(_get_user_by_id, db, user_id)
     if not user or not user.is_active or user.token_version != token_version:
         logger.log_security(
             "auth", "session_revoked", "warning",

@@ -478,20 +478,33 @@ def _mark_ui_rows_synced_if_hash_matches(
     If the forwarder reports `applied_state_hash == computed_state.state_hash`, marks all
     `LTDB_UI` rows on `target_date` as `excel_synced = True` and returns `None` (no rewrite needed).
     Otherwise returns `computed_state`.
+
+    Performs a read-only existence check before issuing an `UPDATE` so idle heartbeats do not
+    acquire unnecessary SQLite write locks or leave uncommitted write transactions open.
     """
     from src.models.excel_sales import ExcelSale, ExcelSaleOrigin
 
     if applied_state_hash and applied_state_hash == computed_state.state_hash:
-        updated = (
-            db.query(ExcelSale)
+        has_unsynced_ui_rows = (
+            db.query(ExcelSale.id)
             .filter(
                 ExcelSale.date == target_date,
                 ExcelSale.origin == ExcelSaleOrigin.LTDB_UI,
                 ExcelSale.excel_synced.is_(False),
             )
-            .update({ExcelSale.excel_synced: True}, synchronize_session=False)
+            .first()
+            is not None
         )
-        if updated:
+        if has_unsynced_ui_rows:
+            (
+                db.query(ExcelSale)
+                .filter(
+                    ExcelSale.date == target_date,
+                    ExcelSale.origin == ExcelSaleOrigin.LTDB_UI,
+                    ExcelSale.excel_synced.is_(False),
+                )
+                .update({ExcelSale.excel_synced: True}, synchronize_session=False)
+            )
             db.commit()
         return None
     return computed_state
