@@ -8,6 +8,24 @@ from pathlib import Path
 
 from src.core.config import settings
 
+_EMBEDDING_KEYS = frozenset({"embedding", "embeddings"})
+
+
+def _strip_embeddings(obj: Any) -> Any:
+    """Return a log-safe copy of obj with raw embedding keys omitted (never mutating obj)."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_embeddings(v)
+            for k, v in obj.items()
+            if k not in _EMBEDDING_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_embeddings(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_strip_embeddings(item) for item in obj)
+    return obj
+
+
 class AppLogger:
     """
     Singleton logger for the LTDB application.
@@ -118,7 +136,7 @@ class AppLogger:
         except Exception:
             pass
 
-        record.update(kwargs)
+        record.update(_strip_embeddings(kwargs))
         
         try:
             # We use default=str to handle non-serializable objects (like datetime, pydantic models if they slip through)

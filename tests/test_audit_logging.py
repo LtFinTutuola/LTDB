@@ -305,3 +305,56 @@ def test_llm_client_initializes_with_v1beta_api_version(db_session):
     assert isinstance(http_options, types.HttpOptions)
     assert http_options.api_version == "v1beta"
 
+
+def test_logger_strips_embeddings_without_mutating_input(db_session, tmp_path):
+    """
+    Verifies that AppLogger omits raw 'embedding' / 'embeddings' vectors when serializing
+    log records (preventing multi-MB log bloat) without mutating the caller's input_data.
+    """
+    import json
+    from src.core.logger import get_logger
+
+    logger = get_logger()
+    original_file_path = logger.file_path
+    original_level = logger.logging_level
+    temp_log = tmp_path / "test_strip_embeddings.txt"
+
+    payload = {
+        "brand_name": "Roncato",
+        "brand_cohort": [
+            {
+                "id": "bp-1",
+                "article_name": "Portafoglio Trial",
+                "embedding": [0.123, -0.456, 0.789],
+            },
+            {
+                "id": "bp-2",
+                "article_name": "Portachiavi Liverpool",
+                "embeddings": [[0.1, 0.2]],
+            },
+        ],
+    }
+
+    try:
+        logger.file_path = temp_log
+        logger.logging_level = "DEBUG"
+        logger.log_agent("ArticleBlueprintsAgent", "agent_started", "ok", input_data=payload)
+    finally:
+        logger.file_path = original_file_path
+        logger.logging_level = original_level
+
+    # Caller's in-memory payload must remain completely intact for cosine similarity
+    assert payload["brand_cohort"][0]["embedding"] == [0.123, -0.456, 0.789]
+    assert payload["brand_cohort"][1]["embeddings"] == [[0.1, 0.2]]
+
+    # Persisted log record must NOT contain raw embedding arrays
+    lines = temp_log.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    logged = json.loads(lines[0])
+    cohort_logged = logged["input_data"]["brand_cohort"]
+    assert len(cohort_logged) == 2
+    assert cohort_logged[0]["article_name"] == "Portafoglio Trial"
+    assert "embedding" not in cohort_logged[0]
+    assert "embeddings" not in cohort_logged[1]
+
+

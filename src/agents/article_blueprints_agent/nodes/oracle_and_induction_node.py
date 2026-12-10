@@ -14,6 +14,7 @@ Il nodo è attivo solo se ``state.brand_id`` è valorizzato.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import uuid
@@ -285,11 +286,11 @@ async def oracle_and_induction_node(state: BlueprintsGraphState) -> dict:
             remaining.append(cluster)
             continue
 
-        # Valuta tutti i candidati selezionati
-        evaluated_cands: list[tuple[Any, dict]] = []
-        for cand in cands:
-            eval_res = await evaluate_pair(client, cluster, cand)
-            evaluated_cands.append((eval_res, cand))
+        # Valuta tutti i candidati selezionati in parallelo
+        eval_results = await asyncio.gather(
+            *(evaluate_pair(client, cluster, cand) for cand in cands)
+        )
+        evaluated_cands: list[tuple[Any, dict]] = list(zip(eval_results, cands))
 
         def _get_score(r: Any) -> float:
             if hasattr(r, "final_score"):

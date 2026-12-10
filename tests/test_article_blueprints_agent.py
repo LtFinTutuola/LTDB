@@ -417,5 +417,85 @@ async def test_web_search_blueprints_node_no_extra_retry_when_not_found_and_no_b
     assert res["new_blueprints"][0].get("web_search_unverified") is True
 
 
+@pytest.mark.asyncio
+async def test_oracle_and_induction_evaluates_db_candidates_in_parallel(db_session):
+    """
+    Verifies that oracle_and_induction_node evaluates all selected DB candidates
+    concurrently via asyncio.gather (max_in_flight == 3 for 3 candidates).
+    """
+    import asyncio
+    from src.agents.article_blueprints_agent.nodes import oracle_and_induction_node as oracle_node
+    from src.agents.article_blueprints_agent.nodes.model_equivalence_oracle import (
+        DIFFERENT_MODEL,
+        OracleEvaluationResult,
+    )
+
+    cohort = [
+        {
+            "id": f"db-bp-{idx}",
+            "normalized_vendor_code": f"4110470{idx}",
+            "article_name": f"Articolo DB {idx}",
+            "description": f"Descrizione DB {idx}",
+            "embedding": [1.0, 0.0],
+        }
+        for idx in range(1, 4)
+    ]
+
+    state = BlueprintsGraphState(
+        new_blueprints=[
+            {
+                "id": "stg-bp-1",
+                "is_new": True,
+                "article_name": "Portachiavi Liverpool",
+                "description": "Portachiavi multiplo",
+                "cluster_items": [
+                    {
+                        "item_id": "item-1",
+                        "vendor_code": "41104783",
+                        "article_name": "Portachiavi Liverpool",
+                        "colors": ["blunavy"],
+                    }
+                ],
+            }
+        ],
+        categories={"Portachiavi": {"description": "desc", "sub_categories": {}}},
+        brand_id="brand-1",
+        brand_name="Roncato",
+        brand_cohort=cohort,
+    )
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def fake_evaluate_pair(client, cluster, cand):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.05)
+            return OracleEvaluationResult(
+                verdict=DIFFERENT_MODEL,
+                final_score=10.0,
+                raw_score=10.0,
+                write_negative_constraint=False,
+                code_verdict="NEUTRAL",
+                color_relation="DIFFERENT",
+                dimensions={},
+                reasoning="different",
+            )
+        finally:
+            in_flight -= 1
+
+    with patch.object(oracle_node, "LLMClient"), \
+         patch.object(oracle_node, "embed_entity", new=AsyncMock(return_value=[1.0, 0.0])), \
+         patch.object(oracle_node, "select_candidates", return_value=cohort), \
+         patch.object(oracle_node, "evaluate_pair", side_effect=fake_evaluate_pair):
+        res = await oracle_node.oracle_and_induction_node(state)
+
+    assert max_in_flight == 3
+    assert len(res["new_blueprints"]) == 1
+
+
+
 
 
