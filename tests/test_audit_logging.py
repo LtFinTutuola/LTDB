@@ -282,3 +282,26 @@ async def test_llm_client_call_with_grounding_applies_thinking_level():
     assert gen_config.thinking_config is not None
     assert gen_config.thinking_config.thinking_level == types.ThinkingLevel.LOW
     assert mock_log_llm.call_args.kwargs["thinking_level"] == "LOW"
+
+
+def test_llm_client_initializes_with_v1beta_api_version(db_session):
+    """
+    Regression test for google-genai >= 3.x where default api_version switched to 'v1',
+    causing 404 NOT_FOUND on preview models like gemini-3-flash-preview.
+    Verifies LLMClient explicitly configures api_version='v1beta'.
+    """
+    from unittest.mock import patch
+    from google.genai import types
+    import src.agents.llm_client as llm_mod
+
+    with patch.object(llm_mod, "_load_gemini_config", return_value={"api_key": "test-key"}), \
+         patch.object(llm_mod.genai, "Client") as mock_genai_client:
+        llm_mod.LLMClient()
+
+    assert mock_genai_client.call_count == 1
+    call_kwargs = mock_genai_client.call_args.kwargs
+    assert call_kwargs["api_key"] == "test-key"
+    http_options = call_kwargs["http_options"]
+    assert isinstance(http_options, types.HttpOptions)
+    assert http_options.api_version == "v1beta"
+

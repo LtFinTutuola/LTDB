@@ -199,7 +199,10 @@ class LLMClient:
             raise ValueError(
                 "Gemini API key is not set. Please update 'api_key' in src/gemini.yaml."
             )
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         self._logs: list[LLMCallRecord] = []
 
     # ------------------------------------------------------------------
