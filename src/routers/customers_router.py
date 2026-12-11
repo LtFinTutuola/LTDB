@@ -20,6 +20,7 @@ from src.models.crm import CustomerStatus
 from src.repositories.crm_repo import crm_customer_repo
 from src.schemas.crm import (
     CustomerDetailOut,
+    CustomerHardDeleteResponse,
     CustomerListItemOut,
     CustomerMergeRequest,
     CustomerOnboardingRequest,
@@ -36,6 +37,7 @@ from src.services.customer_onboarding_service import (
     CustomerAlreadyExistsError,
     CustomerNotFoundError,
 )
+from src.services.loyalty_service import CustomerDeletionBlockedError
 from src.services.whatsapp_service import mock_whatsapp_provider
 
 logger = get_logger()
@@ -235,6 +237,7 @@ def adjust_customer_points(
             db=db,
             customer_id=customer_id,
             points_delta=payload.points_delta,
+            send_notification=payload.send_notification,
         )
     except CustomerNotFoundError as exc:
         db.rollback()
@@ -273,6 +276,37 @@ def anonymize_customer_profile(
     except Exception as exc:
         db.rollback()
         logger.log_execution("customers_router", "anonymize_customer_profile", "err", exc=exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
+
+
+@router.delete(
+    "/{customer_id}",
+    response_model=CustomerHardDeleteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def delete_customer_permanently(
+    customer_id: str,
+    db: Session = Depends(get_db),
+    current_user: AuthUser = Depends(require_cassa_or_admin),
+):
+    """Cassa/Admin permanent hard-delete for profiles with 0 transactions and 0 ledger movements."""
+    try:
+        return loyalty_service.delete_customer_permanently(
+            db=db,
+            customer_id=customer_id,
+        )
+    except CustomerNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except CustomerDeletionBlockedError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except Exception as exc:
+        db.rollback()
+        logger.log_execution("customers_router", "delete_customer_permanently", "err", exc=exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(exc),

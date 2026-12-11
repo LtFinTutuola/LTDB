@@ -196,10 +196,16 @@ const dom = {
 
     advancedOps: document.getElementById('advanced-customer-ops'),
     inputPointsDelta: document.getElementById('input-points-delta'),
+    inputPointsNotify: document.getElementById('input-points-notify'),
+    labelPointsNotify: document.getElementById('label-points-notify'),
+    pointsNotifyHint: document.getElementById('points-notify-hint'),
     btnApplyPointsAdj: document.getElementById('btn-apply-points-adj'),
     inputMergeSearch: document.getElementById('input-merge-search'),
     mergeCandidatesContainer: document.getElementById('merge-candidates-container'),
     btnOpenAnonymizeModal: document.getElementById('btn-open-anonymize-modal'),
+    cardHardDelete: document.getElementById('card-hard-delete-customer'),
+    btnOpenHardDeleteModal: document.getElementById('btn-open-hard-delete-modal'),
+    hardDeleteBlockHint: document.getElementById('hard-delete-block-hint'),
 
     // Modals
     modalOnboarding: document.getElementById('modal-new-onboarding'),
@@ -1046,6 +1052,7 @@ function renderManageTab(detail) {
             'Modalità consultazione (sola lettura): la modifica dei clienti è riservata agli operatori di cassa e agli amministratori.';
         dom.editProfileActions.style.display = 'none';
         dom.advancedOps.style.display = 'none';
+        if (dom.cardHardDelete) dom.cardHardDelete.style.display = 'none';
     } else if (isAnon) {
         dom.readonlyNotice.style.display = 'block';
         dom.readonlyNotice.textContent =
@@ -1059,6 +1066,41 @@ function renderManageTab(detail) {
         dom.inputPointsDelta.value = '';
         dom.inputMergeSearch.value = '';
         dom.mergeCandidatesContainer.innerHTML = '';
+
+        // CR-02: Reset notification toggle to OFF on every profile load; disable for non-ACTIVE states
+        if (dom.inputPointsNotify) {
+            const isNotifiable = detail.status === 'ACTIVE' && Boolean(detail.phone_number);
+            dom.inputPointsNotify.checked = false;
+            dom.inputPointsNotify.disabled = !isNotifiable;
+            if (dom.labelPointsNotify) {
+                dom.labelPointsNotify.style.opacity = isNotifiable ? '1' : '0.6';
+                dom.labelPointsNotify.style.cursor = isNotifiable ? 'pointer' : 'not-allowed';
+            }
+            if (dom.pointsNotifyHint) {
+                dom.pointsNotifyHint.style.display = isNotifiable ? 'none' : 'block';
+            }
+        }
+    }
+
+    // CR-03: Permanent hard-delete card (cassa & admin; also visible on ANONYMIZED profiles)
+    if (canManageCustomers && dom.cardHardDelete && dom.btnOpenHardDeleteModal) {
+        dom.cardHardDelete.style.display = 'flex';
+        const canDelete = Boolean(detail.can_hard_delete);
+        dom.btnOpenHardDeleteModal.disabled = !canDelete;
+        dom.btnOpenHardDeleteModal.style.opacity = canDelete ? '1' : '0.45';
+        dom.btnOpenHardDeleteModal.style.cursor = canDelete ? 'pointer' : 'not-allowed';
+        dom.btnOpenHardDeleteModal.title = canDelete
+            ? 'Elimina definitivamente questo profilo dal database'
+            : (detail.hard_delete_block_reason || 'Eliminazione non consentita');
+        if (dom.hardDeleteBlockHint) {
+            if (!canDelete && detail.hard_delete_block_reason) {
+                dom.hardDeleteBlockHint.textContent = detail.hard_delete_block_reason;
+                dom.hardDeleteBlockHint.style.display = 'block';
+            } else {
+                dom.hardDeleteBlockHint.textContent = '';
+                dom.hardDeleteBlockHint.style.display = 'none';
+            }
+        }
     }
 }
 
@@ -1222,13 +1264,23 @@ async function handleApplyPointsAdjustment() {
         return;
     }
 
+    const sendNotification = Boolean(
+        dom.inputPointsNotify && !dom.inputPointsNotify.disabled && dom.inputPointsNotify.checked
+    );
+
     dom.btnApplyPointsAdj.disabled = true;
     try {
-        const updated = await api.adjustCustomerPoints(state.selectedCustomerId, delta);
+        const updated = await api.adjustCustomerPoints(
+            state.selectedCustomerId,
+            delta,
+            sendNotification
+        );
         state.selectedDetail = updated;
         renderCustomerDetail(updated);
+        if (dom.inputPointsNotify) dom.inputPointsNotify.checked = false;
         await fetchCustomersList();
-        showToast(`Rettifica punti (${delta > 0 ? `+${delta}` : delta} pt) registrata!`);
+        const notifySuffix = sendNotification ? ' (notifica WhatsApp inviata)' : ' (senza notifica)';
+        showToast(`Rettifica punti (${delta > 0 ? `+${delta}` : delta} pt) registrata${notifySuffix}!`);
     } catch (err) {
         showToast(err.message || 'Errore nella rettifica punti.', 'error');
     } finally {
@@ -1332,6 +1384,36 @@ function openAnonymizeConfirmation() {
     openModal('modal-confirm-irreversible');
 }
 
+function openHardDeleteConfirmation() {
+    if (!state.selectedDetail || !state.selectedDetail.can_hard_delete) return;
+    const detail = state.selectedDetail;
+    const targetLabel = `${getCustomerDisplayName(detail)} (${formatPhone(detail.phone_number)})`;
+    const statusLabel = (STATUS_META[detail.status] && STATUS_META[detail.status].label) || detail.status;
+    const createdLabel = formatItalianDateTime(detail.created_at);
+
+    dom.confirmTitle.textContent = 'Conferma Eliminazione Definitiva Cliente';
+    dom.confirmBody.textContent =
+        `Stai per eliminare DEFINITIVAMENTE e in modo IRREVERSIBILE dal database il profilo "${targetLabel}" ` +
+        `(Stato: ${statusLabel} · Creato il: ${createdLabel}). ` +
+        `Tutti i dati anagrafici e gli eventuali token/sconti accessori verranno rimossi senza possibilità di recupero. Vuoi procedere?`;
+    dom.confirmError.style.display = 'none';
+
+    state.pendingIrreversibleAction = async () => {
+        const deletedId = detail.id;
+        await api.deleteCustomerPermanently(deletedId);
+        state.selectedCustomerId = null;
+        state.selectedDetail = null;
+        dom.detailContent.style.display = 'none';
+        dom.detailEmpty.style.display = 'flex';
+        dom.page.classList.add('customers-page--no-selection');
+        dom.page.classList.remove('mobile-detail-open');
+        await fetchCustomersList();
+        showToast('Profilo cliente eliminato definitivamente dal database.');
+    };
+
+    openModal('modal-confirm-irreversible');
+}
+
 function init() {
     if (canManageCustomers && dom.btnNewCustomer) {
         dom.btnNewCustomer.style.display = 'inline-flex';
@@ -1418,6 +1500,9 @@ function init() {
     dom.btnApplyPointsAdj.addEventListener('click', handleApplyPointsAdjustment);
     dom.inputMergeSearch.addEventListener('input', handleMergeSearchInput);
     dom.btnOpenAnonymizeModal.addEventListener('click', openAnonymizeConfirmation);
+    if (dom.btnOpenHardDeleteModal) {
+        dom.btnOpenHardDeleteModal.addEventListener('click', openHardDeleteConfirmation);
+    }
 
     // Irreversible confirmation modal execution
     dom.btnConfirmIrreversible.addEventListener('click', async () => {

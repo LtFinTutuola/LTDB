@@ -300,10 +300,19 @@ class CustomerDetailOut(CustomerOut):
 
     points_balance: int = 0
     is_birthday_window_active: bool = False
+    can_hard_delete: bool = False
+    hard_delete_block_reason: Optional[str] = None
     kpi: CustomerKpiOut = Field(default_factory=CustomerKpiOut)
     discounts: List[CustomerDiscountOut] = Field(default_factory=list)
     transactions: List[TransactionOut] = Field(default_factory=list)
     loyalty_ledger: List[LoyaltyLedgerEntryOut] = Field(default_factory=list)
+
+
+class CustomerHardDeleteResponse(BaseSchema):
+    """Response returned by DELETE /api/v1/customers/{customer_id}."""
+
+    status: str = "ok"
+    deleted_customer_id: str
 
 
 class CustomerPatchRequest(BaseModel):
@@ -322,6 +331,10 @@ class CustomerPointsAdjustmentRequest(BaseModel):
     """Payload for POST /api/v1/customers/{customer_id}/points-adjustment."""
 
     points_delta: int = Field(..., description="Variazione algebrica intera dei punti (+ / -)")
+    send_notification: bool = Field(
+        False,
+        description="Se True, invia notifica WhatsApp al cliente (solo se in stato ACTIVE)",
+    )
 
 
 class CustomerMergeRequest(BaseModel):

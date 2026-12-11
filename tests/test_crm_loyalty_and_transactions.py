@@ -2110,10 +2110,10 @@ def test_manual_points_adjustment_sends_post_purchase_whatsapp_summary(
     )
     mock_whatsapp_provider.clear_outbox()
 
-    # 1. Positive manual adjustment (+250 -> 550 pt)
+    # 1. Positive manual adjustment (+250 -> 550 pt) with explicit send_notification=True (CR-02)
     res_plus = client.post(
         f"/api/v1/customers/{customer.id}/points-adjustment",
-        json={"points_delta": 250},
+        json={"points_delta": 250, "send_notification": True},
     )
     assert res_plus.status_code == 200
     assert res_plus.json()["points_balance"] == 550
@@ -2124,11 +2124,11 @@ def test_manual_points_adjustment_sends_post_purchase_whatsapp_summary(
     assert msg1["customer_name"] == "Chiara"
     assert msg1["points_balance"] == 550
 
-    # 2. Negative manual adjustment (-150 -> 400 pt)
+    # 2. Negative manual adjustment (-150 -> 400 pt) with explicit send_notification=True (CR-02)
     mock_whatsapp_provider.clear_outbox()
     res_minus = client.post(
         f"/api/v1/customers/{customer.id}/points-adjustment",
-        json={"points_delta": -150},
+        json={"points_delta": -150, "send_notification": True},
     )
     assert res_minus.status_code == 200
     assert res_minus.json()["points_balance"] == 400

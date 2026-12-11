@@ -322,6 +322,7 @@ def get_loyalty_settings(
                 button_label=str(t.get("button_label") or t.get("label") or "")[:20],
                 display_text=str(t.get("display_text") or t.get("label") or ""),
                 active=bool(t.get("active", True)),
+                stackable=bool(t.get("stackable", True)),
             )
             for t in raw_tiers
             if isinstance(t, dict) and t.get("code")
@@ -387,6 +388,7 @@ def update_loyalty_settings(
             tier_dict["button_label"] = t.button_label
             tier_dict["display_text"] = t.display_text
             tier_dict["active"] = bool(t.active)
+            tier_dict["stackable"] = bool(t.stackable)
             serialized_tiers.append(tier_dict)
 
         loyalty_cfg = dict(cfg.get("loyalty") or {})

@@ -123,6 +123,7 @@ const dom = {
     tierBtnCounter: document.getElementById('tier-modal-btn-counter'),
     inputTierDisplay: document.getElementById('tier-modal-display'),
     inputTierActive: document.getElementById('tier-modal-active'),
+    inputTierStackable: document.getElementById('tier-modal-stackable'),
 
     // Users IAM (Admin only)
     createUserForm: document.getElementById('create-user-form'),
@@ -672,6 +673,7 @@ function openLoyaltyTierModal(idx = null) {
         dom.inputTierBtnLabel.value = tier.button_label || '';
         dom.inputTierDisplay.value = tier.display_text || '';
         dom.inputTierActive.checked = tier.active !== false;
+        if (dom.inputTierStackable) dom.inputTierStackable.checked = tier.stackable !== false;
     } else {
         const nextPts = loyaltyTiersDraft.length
             ? Math.max(...loyaltyTiersDraft.map((t) => Number(t.points_required) || 0)) + 500
@@ -684,6 +686,7 @@ function openLoyaltyTierModal(idx = null) {
         dom.inputTierBtnLabel.value = '';
         dom.inputTierDisplay.value = '';
         dom.inputTierActive.checked = true;
+        if (dom.inputTierStackable) dom.inputTierStackable.checked = false;
     }
 
     updateTierBtnCounter();
@@ -702,7 +705,7 @@ function renderLoyaltyTiersTable() {
     if (loyaltyTiersDraft.length === 0) {
         dom.loyaltyTiersTbody.innerHTML = `
             <tr>
-                <td colspan="7" style="padding: 18px; text-align: center; color: var(--text-muted);">
+                <td colspan="8" style="padding: 18px; text-align: center; color: var(--text-muted);">
                     Nessuna soglia di sconto configurata. Clicca "Aggiungi Soglia" per crearne una.
                 </td>
             </tr>
@@ -720,6 +723,10 @@ function renderLoyaltyTiersTable() {
                 t.max_discount_amount === null || t.max_discount_amount === undefined || t.max_discount_amount === ''
                     ? '<span style="color: var(--text-muted);">Nessun limite</span>'
                     : `<strong>${formatTierNumber(t.max_discount_amount)} €</strong>`;
+            const stackablePill =
+                t.stackable !== false
+                    ? `<span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(168,199,250,0.14);color:var(--accent);border:1px solid rgba(168,199,250,0.35);">Cumulabile</span>`
+                    : `<span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(245,158,11,0.14);color:#fbbf24;border:1px solid rgba(245,158,11,0.35);">Non cumulabile</span>`;
             const statusPill =
                 t.active !== false
                     ? `<span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35);">Attiva</span>`
@@ -735,6 +742,7 @@ function renderLoyaltyTiersTable() {
                     <td style="padding: 10px 8px; font-weight: 600; color: var(--accent);">${discLabel}</td>
                     <td style="padding: 10px 8px;">${capLabel}</td>
                     <td style="padding: 10px 8px; font-size: 12px; color: var(--text-secondary);">${escapeHtml(t.button_label || '—')}</td>
+                    <td style="padding: 10px 8px; text-align: center;">${stackablePill}</td>
                     <td style="padding: 10px 8px; text-align: center;">${statusPill}</td>
                     <td style="padding: 10px 8px; text-align: right; white-space: nowrap;">
                         <button type="button" class="js-tier-edit" title="Modifica soglia" style="background: none; border: none; color: var(--accent); cursor: pointer; padding: 4px 6px;">
@@ -790,6 +798,7 @@ async function handleSubmitLoyaltyTierModal(e) {
     const btnLabel = String(dom.inputTierBtnLabel.value || '').trim();
     const dispText = String(dom.inputTierDisplay.value || '').trim();
     const isActive = Boolean(dom.inputTierActive.checked);
+    const isStackable = dom.inputTierStackable ? Boolean(dom.inputTierStackable.checked) : true;
 
     if (!code) {
         showToast('Inserisci un codice soglia valido.', 'error');
@@ -832,6 +841,7 @@ async function handleSubmitLoyaltyTierModal(e) {
         button_label: btnLabel,
         display_text: dispText,
         active: isActive,
+        stackable: isStackable,
     };
 
     const previousSnapshot = JSON.parse(JSON.stringify(loyaltyTiersDraft));
@@ -879,6 +889,7 @@ async function persistLoyaltySettings(successMsg = 'Impostazioni programma fedel
             button_label: String(t.button_label || '').trim(),
             display_text: String(t.display_text || '').trim(),
             active: t.active !== false,
+            stackable: t.stackable !== false,
         })),
     };
 

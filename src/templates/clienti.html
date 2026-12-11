@@ -237,6 +237,15 @@
                   step="1" style="max-width: 190px;">
                 <button type="button" id="btn-apply-points-adj" class="btn-crm-secondary">Applica Rettifica</button>
               </div>
+              <div style="display: flex; flex-direction: column; gap: 4px; margin-top: 6px;">
+                <label class="crm-checkbox-row" id="label-points-notify" style="font-size: 12.5px;">
+                  <input type="checkbox" id="input-points-notify">
+                  <span>Invia notifica WhatsApp al cliente</span>
+                </label>
+                <span id="points-notify-hint" style="display: none; font-size: 11.5px; color: var(--text-muted);">
+                  Notifica non disponibile per lo stato attuale del cliente
+                </span>
+              </div>
             </div>
 
             <!-- Duplicate Profile Merge -->
@@ -270,6 +279,25 @@
                   <span>Anonimizza Profilo</span>
                 </button>
               </div>
+            </div>
+          </div>
+
+          <!-- Permanent Hard Delete (cassa & admin only; shown also on ANONYMIZED profiles) -->
+          <div id="card-hard-delete-customer" class="manage-card manage-card--danger" style="display: none; margin-top: 12px;">
+            <h3 class="manage-card__title" style="color: var(--error);">
+              <span class="material-symbols-rounded" style="font-size: 18px;">delete_forever</span>
+              Elimina Cliente (Cancellazione Definitiva)
+            </h3>
+            <p style="margin: 0; font-size: 12px; color: var(--text-secondary);">
+              Rimuove fisicamente e irreversibilmente il profilo dal database. Consentita esclusivamente per profili
+              privi di transazioni e privi di movimenti nel libro mastro punti (es. profili di test o creati per errore).
+            </p>
+            <div id="hard-delete-block-hint" style="display: none; font-size: 11.5px; color: var(--text-muted); padding: 8px 10px; border-radius: 6px; background: rgba(255,255,255,0.03); border: 1px solid var(--border-color);"></div>
+            <div style="display: flex; justify-content: flex-end;">
+              <button type="button" id="btn-open-hard-delete-modal" class="btn-crm-danger">
+                <span class="material-symbols-rounded" style="font-size: 17px;">delete_forever</span>
+                <span>Elimina Cliente</span>
+              </button>
             </div>
           </div>
         </div>

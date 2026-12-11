@@ -541,6 +541,40 @@ def handle_redeem_discount(
             "followup_menu_delivery": menu_delivery,
         }
 
+    # CR-01: For non-stackable tiers, verify strict better-price advantage BEFORE executing CAS
+    eval_res = loyalty_service.evaluate_discount_applicability(open_tx, tier)
+    if not eval_res["is_applicable"]:
+        delivery = provider.send_text_template(
+            "discount_rejected_not_stackable",
+            norm_phone,
+            discount_text=disc_record.display_text,
+        )
+        menu_delivery = _resend_fresh_discount_menu_if_unlocked(
+            db=db,
+            customer=customer,
+            current_balance=current_balance,
+            norm_phone=norm_phone,
+            trigger_reason="not_stackable_rejected",
+        )
+        logger.log_execution(
+            "customer_discount_service",
+            "discount_rejected_not_stackable",
+            "ok",
+            customer_id=str(customer.id),
+            transaction_id=str(open_tx.id),
+            discount_rule_code=disc_record.discount_rule_code,
+            promo_acq_total=str(eval_res["promo_acq_total"]),
+            current_acq_total=str(eval_res["current_acq_total"]),
+        )
+        return {
+            "action": "rejected_not_stackable",
+            "template_sent": "discount_rejected_not_stackable",
+            "customer_id": str(customer.id),
+            "transaction_id": str(open_tx.id),
+            "whatsapp_delivery": delivery,
+            "followup_menu_delivery": menu_delivery,
+        }
+
     # Atomic Compare-And-Set on CustomerDiscount (protects against concurrent double-tap)
     cas_res = db.execute(
         update(CustomerDiscount)

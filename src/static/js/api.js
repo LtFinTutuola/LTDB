@@ -597,11 +597,14 @@ export async function updateCustomer(customerId, payload) {
     return _handleResponse(res);
 }
 
-export async function adjustCustomerPoints(customerId, pointsDelta) {
+export async function adjustCustomerPoints(customerId, pointsDelta, sendNotification = false) {
     const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}/points-adjustment`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ points_delta: pointsDelta }),
+        body: JSON.stringify({
+            points_delta: pointsDelta,
+            send_notification: Boolean(sendNotification),
+        }),
     });
     return _handleResponse(res);
 }
@@ -609,6 +612,13 @@ export async function adjustCustomerPoints(customerId, pointsDelta) {
 export async function anonymizeCustomer(customerId) {
     const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}/anonymize`, {
         method: 'POST',
+    });
+    return _handleResponse(res);
+}
+
+export async function deleteCustomerPermanently(customerId) {
+    const res = await fetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}`, {
+        method: 'DELETE',
     });
     return _handleResponse(res);
 }

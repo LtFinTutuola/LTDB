@@ -515,6 +515,7 @@ def _detach_sale_from_open_transaction(
     sale: Any,
     old_tx: Any,
     manual_price_edited: bool = False,
+    revoked_discounts_out: Optional[List[Dict[str, Any]]] = None,
 ) -> bool:
     """
     Detaches `sale` from an OPEN Transaction (`old_tx.closed_at is None`), whether provisional
@@ -580,6 +581,7 @@ def _detach_sale_from_open_transaction(
             transaction=old_tx,
             target_discount_rule_code=active_discount_code,
             previous_customer_id=old_tx.customer_id,
+            revoked_discounts_out=revoked_discounts_out,
         )
         db.flush()
         return True
@@ -595,6 +597,7 @@ def _process_crm_for_pushed_rows(
     price_changed_row_indexes: Optional[Set[int]] = None,
     newly_inserted_row_indexes: Optional[Set[int]] = None,
     item_changed_row_indexes: Optional[Set[int]] = None,
+    selling_price_changed_row_indexes: Optional[Set[int]] = None,
 ) -> Dict[str, Any]:
     """
     Processes CRM identification, contiguous receipt grouping, percentage discount automatic
@@ -636,6 +639,11 @@ def _process_crm_for_pushed_rows(
     )
 
     changed_prices = price_changed_row_indexes or set()
+    changed_selling_prices = (
+        selling_price_changed_row_indexes
+        if selling_price_changed_row_indexes is not None
+        else changed_prices
+    )
     inserted_indexes = newly_inserted_row_indexes or set()
     changed_items = (
         item_changed_row_indexes if item_changed_row_indexes is not None else changed_prices
@@ -650,6 +658,7 @@ def _process_crm_for_pushed_rows(
     col_o_mismatch_tx_ids: Set[str] = set()
     candidate_manual_close_tx_ids: List[str] = []
     updated_open_tx_ids: Set[str] = set()
+    revoked_discounts: List[Dict[str, Any]] = []
     force_full_state: bool = False
 
     # 1. Validate phone numbers, preserve closed txs, allow open-tx unlink via clearing Col O,
@@ -725,6 +734,7 @@ def _process_crm_for_pushed_rows(
                     sale=sale,
                     old_tx=old_tx,
                     manual_price_edited=False,
+                    revoked_discounts_out=revoked_discounts,
                 )
                 if still_open_confirmed and old_tx_id_str not in open_confirmed_tx_ids_to_schedule:
                     open_confirmed_tx_ids_to_schedule.append(old_tx_id_str)
@@ -766,6 +776,7 @@ def _process_crm_for_pushed_rows(
                     sale=sale,
                     old_tx=old_tx,
                     manual_price_edited=(item.excel_row_index in changed_prices),
+                    revoked_discounts_out=revoked_discounts,
                 )
                 if still_open_confirmed and old_tx_id_str not in open_confirmed_tx_ids_to_schedule:
                     open_confirmed_tx_ids_to_schedule.append(old_tx_id_str)
@@ -1010,7 +1021,7 @@ def _process_crm_for_pushed_rows(
                 for sale_obj in tx.excel_sales:
                     if (
                         not sale_obj.is_exchange
-                        and sale_obj.excel_row_index in changed_prices
+                        and sale_obj.excel_row_index in changed_selling_prices
                         and sale_obj.selling_price is not None
                     ):
                         sale_obj.pre_loyalty_selling_price = float(sale_obj.selling_price)
@@ -1028,13 +1039,17 @@ def _process_crm_for_pushed_rows(
             db.flush()
             db.refresh(tx)
 
+            revoked_before = len(revoked_discounts)
             _apply_loyalty_engine(
                 db=db,
                 transaction=tx,
                 target_discount_rule_code=tx.discount_rule_code,
                 previous_customer_id=None,
                 preserve_manual_prices=False,
+                revoked_discounts_out=revoked_discounts,
             )
+            if len(revoked_discounts) > revoked_before:
+                force_full_state = True
 
             touched_open_tx_ids.add(str(tx.id))
             if str(tx.id) not in open_confirmed_tx_ids_to_schedule:
@@ -1071,6 +1086,7 @@ def _process_crm_for_pushed_rows(
         "has_new_unlinked_excel_row": has_new_unlinked_excel_row,
         "manual_close_tx_ids": manual_close_tx_ids,
         "force_full_state": force_full_state,
+        "revoked_discounts": revoked_discounts,
     }
 
 
@@ -1162,6 +1178,7 @@ def ingest_pushed_sales(
     sales_to_update = []
     confirmed_row_indexes = []
     price_changed_row_indexes: Set[int] = set()
+    selling_price_changed_row_indexes: Set[int] = set()
     item_changed_row_indexes: Set[int] = set()
     newly_inserted_row_indexes: Set[int] = set()
 
@@ -1217,6 +1234,7 @@ def ingest_pushed_sales(
                 changed = True
                 price_changed = True
                 item_changed = True
+                selling_price_changed_row_indexes.add(row_idx)
             if bool(existing_record.is_exchange) != bool(is_exchange_val):
                 existing_record.is_exchange = is_exchange_val
                 changed = True
@@ -1302,6 +1320,7 @@ def ingest_pushed_sales(
         price_changed_row_indexes=price_changed_row_indexes,
         newly_inserted_row_indexes=newly_inserted_row_indexes,
         item_changed_row_indexes=item_changed_row_indexes,
+        selling_price_changed_row_indexes=selling_price_changed_row_indexes,
     )
 
     # 6. Open / extend timers on confirmed open transactions BEFORE commit
@@ -1312,6 +1331,10 @@ def ingest_pushed_sales(
             open_or_extend_transaction_window(db, tx_obj, mode=resolved_mode)
 
     db.commit()
+    if crm_res.get("revoked_discounts"):
+        from src.services.loyalty_service import dispatch_revoked_discount_notifications
+
+        dispatch_revoked_discount_notifications(crm_res["revoked_discounts"])
     if auto_reconciled_any:
         invalidate_search_cache()
 

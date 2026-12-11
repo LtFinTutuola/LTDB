@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func
+from sqlalchemy import delete, exists, func
 from sqlalchemy.orm import Session
 
 from src.core.config import settings
@@ -41,6 +41,7 @@ from src.repositories.wms_repo import wms_repo
 from src.schemas.crm import (
     CustomerDetailOut,
     CustomerDiscountOut,
+    CustomerHardDeleteResponse,
     CustomerKpiOut,
     CustomerListItemOut,
     CustomerMergeRequest,
@@ -78,6 +79,18 @@ TWO_PLACES = Decimal("0.01")
 
 class TransactionNotFoundError(Exception):
     """Raised when a Transaction ID is not found in the database."""
+
+    pass
+
+
+class DiscountNotAdvantageousError(ValueError):
+    """Raised when a non-stackable discount is equal to or less advantageous than existing cash discounts."""
+
+    pass
+
+
+class CustomerDeletionBlockedError(ValueError):
+    """Raised when permanent customer deletion is blocked by existing transactions or ledger movements."""
 
     pass
 
@@ -369,6 +382,124 @@ def _release_linked_discount_record(db: Session, transaction_id: str) -> Optiona
     return affected_cust_id
 
 
+def evaluate_discount_applicability(
+    transaction: Transaction,
+    tier: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Pure evaluator for CR-01 stackable vs non-stackable discount applicability on pre-loyalty prices.
+    - When `stackable == True`: always applicable (subject to positive net total); discount is
+      calculated from list price (for PERCENTAGE, with optional cap) or fixed value and stacked on
+      top of current cash-discounted selling prices.
+    - When `stackable == False`: computes the promotional total starting from full list prices
+      (`s_list_acq - effective_promo_discount`, respecting `max_discount_amount` and returns) and
+      compares it strictly against the current cash-discounted total (`s_acq`):
+        * `promo_acq_total < s_acq` -> `is_applicable = True` (replaces cash discounts)
+        * `promo_acq_total >= s_acq` -> `is_applicable = False` (reject / revoke)
+    """
+    purchase_rows = [r for r in transaction.excel_sales if not r.is_exchange]
+    return_rows = [r for r in transaction.excel_sales if r.is_exchange]
+
+    row_prices = [_to_cents(r.selling_price) for r in purchase_rows]
+    row_list_prices = [
+        _to_cents(r.starting_price)
+        if (r.starting_price is not None and _to_cents(r.starting_price) > Decimal("0.00"))
+        else row_prices[i]
+        for i, r in enumerate(purchase_rows)
+    ]
+    s_acq = sum(row_prices, Decimal("0.00"))
+    s_resi = sum((abs(_to_cents(r.selling_price)) for r in return_rows), Decimal("0.00"))
+    t_netto = _to_cents(s_acq - s_resi)
+    s_list_acq = sum(row_list_prices, Decimal("0.00"))
+    t_list_netto = _to_cents(s_list_acq - s_resi)
+
+    stackable = bool(tier.get("stackable", True))
+    discount_type = str(tier["discount_type"]).upper()
+    discount_value = Decimal(str(tier["discount_value"]))
+
+    if discount_type == "PERCENTAGE":
+        base_for_pct = t_list_netto if t_list_netto > Decimal("0.00") else t_netto
+        raw_disc = _to_cents(base_for_pct * (discount_value / Decimal("100")))
+        cap_val = tier.get("max_discount_amount")
+        if cap_val is not None:
+            raw_disc = min(raw_disc, _to_cents(Decimal(str(cap_val))))
+    elif discount_type == "FIXED":
+        raw_disc = _to_cents(discount_value)
+    else:
+        raise ValueError(f"Tipo di sconto non supportato: '{discount_type}'")
+
+    if stackable:
+        discount_amount = min(raw_disc, t_netto, s_acq)
+        promo_acq_total = _to_cents(s_acq - discount_amount)
+        is_applicable = True
+    else:
+        max_cap_total = (
+            min(s_list_acq, t_list_netto)
+            if t_list_netto > Decimal("0.00")
+            else s_list_acq
+        )
+        discount_amount = min(raw_disc, max_cap_total)
+        promo_acq_total = _to_cents(s_list_acq - discount_amount)
+        is_applicable = promo_acq_total < s_acq
+
+    return {
+        "stackable": stackable,
+        "is_applicable": is_applicable,
+        "discount_type": discount_type,
+        "discount_amount": discount_amount,
+        "promo_acq_total": promo_acq_total,
+        "current_acq_total": s_acq,
+        "s_list_acq": s_list_acq,
+        "row_prices": row_prices,
+        "row_list_prices": row_list_prices,
+    }
+
+
+def dispatch_revoked_discount_notifications(
+    revoked_items: Optional[List[Dict[str, Any]]],
+) -> None:
+    """
+    Sends WhatsApp `discount_revoked_not_stackable` confirmation messages after DB commit
+    when a cart update on an open transaction invalidates a previously applied non-stackable discount.
+    """
+    if not revoked_items:
+        return
+    from src.services.whatsapp_service import get_whatsapp_provider
+
+    provider = get_whatsapp_provider()
+    for item in revoked_items:
+        phone = (item.get("phone_number") or "").strip()
+        if not phone:
+            continue
+        disp_text = str(
+            item.get("display_text") or item.get("discount_rule_code") or "Sconto"
+        ).strip()
+        try:
+            provider.send_text_template(
+                "discount_revoked_not_stackable",
+                phone,
+                discount_text=disp_text,
+            )
+            logger.log_execution(
+                "loyalty_service",
+                "non_stackable_discount_revoked_notified",
+                "ok",
+                customer_id=item.get("customer_id"),
+                transaction_id=item.get("transaction_id"),
+                discount_rule_code=item.get("discount_rule_code"),
+            )
+        except Exception as exc:
+            logger.log_execution(
+                "loyalty_service",
+                "non_stackable_discount_revoked_notify_error",
+                "err",
+                customer_id=item.get("customer_id"),
+                transaction_id=item.get("transaction_id"),
+                discount_rule_code=item.get("discount_rule_code"),
+                exc=exc,
+            )
+
+
 def _apply_loyalty_engine(
     db: Session,
     transaction: Transaction,
@@ -377,6 +508,7 @@ def _apply_loyalty_engine(
     now: Optional[datetime] = None,
     preserve_manual_prices: bool = False,
     customer_discount_id: Optional[str] = None,
+    revoked_discounts_out: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Executes Steps 1 to 4 of the Loyalty Mathematical Engine inside the current DB transaction:
@@ -488,80 +620,104 @@ def _apply_loyalty_engine(
                 "Impossibile applicare uno sconto punti: il totale scontabile netto (Acquisti - Resi) deve essere maggiore di zero e deve esistere almeno una riga di acquisto"
             )
 
-        discount_type = str(tier["discount_type"]).upper()
-        discount_value = Decimal(str(tier["discount_value"]))
+        eval_res = evaluate_discount_applicability(transaction, tier)
+        stackable = bool(eval_res["stackable"])
+        discount_type = str(eval_res["discount_type"])
+        discount_amount = eval_res["discount_amount"]
+        row_prices = eval_res["row_prices"]
+        row_list_prices = eval_res["row_list_prices"]
+        s_list_acq = eval_res["s_list_acq"]
 
-        row_prices = [_to_cents(r.selling_price) for r in purchase_rows]
-        row_list_prices = [
-            _to_cents(r.starting_price)
-            if (r.starting_price is not None and _to_cents(r.starting_price) > Decimal("0.00"))
-            else row_prices[i]
-            for i, r in enumerate(purchase_rows)
-        ]
-        s_list_acq = sum(row_list_prices, Decimal("0.00"))
-        t_list_netto = _to_cents(s_list_acq - s_resi)
-
-        if discount_type == "PERCENTAGE":
-            # Percentage loyalty discounts are calculated on the full list price (PL / starting_price)
-            # minus returns, then capped by max_discount_amount (if any) and by payable total.
-            base_for_pct = t_list_netto if t_list_netto > Decimal("0.00") else t_netto
-            raw_disc = _to_cents(base_for_pct * (discount_value / Decimal("100")))
-            cap_val = tier.get("max_discount_amount")
-            if cap_val is not None:
-                discount_amount = min(raw_disc, _to_cents(Decimal(str(cap_val))))
+        if not eval_res["is_applicable"]:
+            if is_same_already_redeemed_rule:
+                # Cart update on an already-discounted transaction made the non-stackable promo
+                # equal or less advantageous than existing cash discounts: automatically revoke it,
+                # release CustomerDiscount / restore points, and queue WhatsApp confirmation.
+                linked_disc = (
+                    db.query(CustomerDiscount)
+                    .filter(CustomerDiscount.transaction_id == transaction.id)
+                    .first()
+                )
+                revoked_disp_text = str(
+                    (linked_disc.display_text if linked_disc is not None else None)
+                    or tier.get("display_text")
+                    or tier.get("label")
+                    or tier["code"]
+                ).strip()
+                revoked_cid = _release_linked_discount_record(db, str(transaction.id))
+                if revoked_cid:
+                    released_customer_id = revoked_cid
+                for row in purchase_rows:
+                    row.pre_loyalty_selling_price = None
+                    db.add(row)
+                transaction.loyalty_discount_amount = Decimal("0.00")
+                transaction.discount_rule_code = None
+                if revoked_discounts_out is not None and customer and customer.phone_number:
+                    revoked_discounts_out.append(
+                        {
+                            "customer_id": str(customer.id),
+                            "phone_number": str(customer.phone_number),
+                            "transaction_id": str(transaction.id),
+                            "discount_rule_code": str(tier["code"]),
+                            "display_text": revoked_disp_text,
+                        }
+                    )
             else:
-                discount_amount = raw_disc
-            discount_amount = min(discount_amount, t_netto, s_acq)
-        elif discount_type == "FIXED":
-            discount_amount = min(_to_cents(discount_value), t_netto, s_acq)
+                raise DiscountNotAdvantageousError(
+                    f"Lo sconto non cumulabile '{tier['code']}' non è più conveniente dello sconto già applicato in cassa"
+                )
         else:
-            raise ValueError(f"Tipo di sconto non supportato: '{discount_type}'")
+            # Base prices from which `discounts` are subtracted:
+            # - Stackable: subtract from current cash-discounted selling prices (`row_prices`)
+            # - Non-stackable: replace cash discounts by subtracting from full list prices (`row_list_prices`)
+            base_prices = row_prices if stackable else row_list_prices
 
-        # Proportional spreading weighted by full list prices (for PERCENTAGE) or selling prices (for FIXED)
-        weights = (
-            row_list_prices
-            if (discount_type == "PERCENTAGE" and s_list_acq > Decimal("0.00"))
-            else row_prices
-        )
-        weight_sum = sum(weights, Decimal("0.00"))
-        remainder_idx = max(range(len(purchase_rows)), key=lambda i: (weights[i], i))
-        discounts: List[Decimal] = [Decimal("0.00")] * len(purchase_rows)
-        allocated_discount = Decimal("0.00")
-        for idx in range(len(purchase_rows)):
-            if idx == remainder_idx:
-                continue
-            d_i = _to_cents(discount_amount * (weights[idx] / weight_sum))
-            discounts[idx] = d_i
-            allocated_discount += d_i
-        discounts[remainder_idx] = _to_cents(discount_amount - allocated_discount)
+            # Proportional spreading weighted by full list prices (for PERCENTAGE or non-stackable)
+            # or selling prices (for stackable FIXED)
+            weights = (
+                row_list_prices
+                if ((discount_type == "PERCENTAGE" or not stackable) and s_list_acq > Decimal("0.00"))
+                else row_prices
+            )
+            weight_sum = sum(weights, Decimal("0.00"))
+            remainder_idx = max(range(len(purchase_rows)), key=lambda i: (weights[i], i))
+            discounts: List[Decimal] = [Decimal("0.00")] * len(purchase_rows)
+            allocated_discount = Decimal("0.00")
+            for idx in range(len(purchase_rows)):
+                if idx == remainder_idx:
+                    continue
+                d_i = _to_cents(discount_amount * (weights[idx] / weight_sum))
+                discounts[idx] = d_i
+                allocated_discount += d_i
+            discounts[remainder_idx] = _to_cents(discount_amount - allocated_discount)
 
-        # Safety clamp: ensure no individual row drops below 0.00 EUR, redistributing any overflow
-        overflow = Decimal("0.00")
-        for idx in range(len(purchase_rows)):
-            if discounts[idx] > row_prices[idx]:
-                overflow += _to_cents(discounts[idx] - row_prices[idx])
-                discounts[idx] = row_prices[idx]
-        if overflow > Decimal("0.00"):
-            for idx in sorted(
-                range(len(purchase_rows)),
-                key=lambda i: (row_prices[i] - discounts[i], i),
-                reverse=True,
-            ):
-                if overflow <= Decimal("0.00"):
-                    break
-                headroom = _to_cents(row_prices[idx] - discounts[idx])
-                if headroom > Decimal("0.00"):
-                    take = min(overflow, headroom)
-                    discounts[idx] = _to_cents(discounts[idx] + take)
-                    overflow = _to_cents(overflow - take)
+            # Safety clamp: ensure no individual row drops below 0.00 EUR, redistributing any overflow
+            overflow = Decimal("0.00")
+            for idx in range(len(purchase_rows)):
+                if discounts[idx] > base_prices[idx]:
+                    overflow += _to_cents(discounts[idx] - base_prices[idx])
+                    discounts[idx] = base_prices[idx]
+            if overflow > Decimal("0.00"):
+                for idx in sorted(
+                    range(len(purchase_rows)),
+                    key=lambda i: (base_prices[i] - discounts[i], i),
+                    reverse=True,
+                ):
+                    if overflow <= Decimal("0.00"):
+                        break
+                    headroom = _to_cents(base_prices[idx] - discounts[idx])
+                    if headroom > Decimal("0.00"):
+                        take = min(overflow, headroom)
+                        discounts[idx] = _to_cents(discounts[idx] + take)
+                        overflow = _to_cents(overflow - take)
 
-        for idx, row in enumerate(purchase_rows):
-            row.pre_loyalty_selling_price = float(row_prices[idx])
-            row.selling_price = float(_to_cents(row_prices[idx] - discounts[idx]))
-            db.add(row)
+            for idx, row in enumerate(purchase_rows):
+                row.pre_loyalty_selling_price = float(row_prices[idx])
+                row.selling_price = float(_to_cents(base_prices[idx] - discounts[idx]))
+                db.add(row)
 
-        transaction.loyalty_discount_amount = sum(discounts, Decimal("0.00"))
-        transaction.discount_rule_code = str(tier["code"])
+            transaction.loyalty_discount_amount = sum(discounts, Decimal("0.00"))
+            transaction.discount_rule_code = str(tier["code"])
     else:
         transaction.loyalty_discount_amount = Decimal("0.00")
         transaction.discount_rule_code = None
@@ -1394,12 +1550,14 @@ def update_transaction(
             row.manual_review = False
         db.add(row)
 
+    revoked_discounts: List[Dict[str, Any]] = []
     _apply_loyalty_engine(
         db=db,
         transaction=tx,
         target_discount_rule_code=target_discount_rule_code,
         previous_customer_id=previous_customer_id,
         now=current_dt,
+        revoked_discounts_out=revoked_discounts,
     )
 
     if tx.customer_id and tx.closed_at is None:
@@ -1414,6 +1572,8 @@ def update_transaction(
 
     db.commit()
     db.refresh(tx)
+    if revoked_discounts:
+        dispatch_revoked_discount_notifications(revoked_discounts)
     if reconciled_any_wms:
         invalidate_search_cache()
 
@@ -1515,12 +1675,14 @@ def create_transaction_from_excel_sales(
         db.flush()
         db.refresh(tx)
 
+        revoked_discounts: List[Dict[str, Any]] = []
         _apply_loyalty_engine(
             db=db,
             transaction=tx,
             target_discount_rule_code=tx.discount_rule_code,
             previous_customer_id=tx.customer_id,
             now=current_dt,
+            revoked_discounts_out=revoked_discounts,
         )
 
         open_or_extend_transaction_window(
@@ -1532,6 +1694,8 @@ def create_transaction_from_excel_sales(
 
         db.commit()
         db.refresh(tx)
+        if revoked_discounts:
+            dispatch_revoked_discount_notifications(revoked_discounts)
 
         logger.log_execution(
             "loyalty_service",
@@ -1714,12 +1878,14 @@ def detach_item_from_transaction(
     db.flush()
     db.refresh(tx)
 
+    revoked_discounts: List[Dict[str, Any]] = []
     _apply_loyalty_engine(
         db=db,
         transaction=tx,
         target_discount_rule_code=active_discount_code,
         previous_customer_id=tx.customer_id,
         now=current_dt,
+        revoked_discounts_out=revoked_discounts,
     )
 
     if tx.customer_id and tx.closed_at is None:
@@ -1732,6 +1898,8 @@ def detach_item_from_transaction(
 
     db.commit()
     db.refresh(tx)
+    if revoked_discounts:
+        dispatch_revoked_discount_notifications(revoked_discounts)
 
     logger.log_execution(
         "loyalty_service",
@@ -1847,9 +2015,35 @@ def get_customer_detail(
     ledger_records = crm_customer_repo.get_customer_ledger(db, customer.id)
     ledger_out = [LoyaltyLedgerEntryOut.model_validate(e) for e in ledger_records]
 
+    ledger_count = len(ledger_records)
+    can_hard_delete = tx_count == 0 and ledger_count == 0
+    hard_delete_block_reason: Optional[str] = None
+    if not can_hard_delete:
+        reasons_parts: List[str] = []
+        if tx_count > 0:
+            reasons_parts.append(
+                f"{tx_count} transazion{'e' if tx_count == 1 else 'i'}"
+            )
+        if ledger_count > 0:
+            reasons_parts.append(
+                f"{ledger_count} moviment{'o' if ledger_count == 1 else 'i'} punti"
+            )
+        joined_reasons = " e ".join(reasons_parts)
+        if customer.status == CustomerStatus.ANONYMIZED:
+            hard_delete_block_reason = (
+                f"Impossibile eliminare definitivamente: il profilo è associato a {joined_reasons}."
+            )
+        else:
+            hard_delete_block_reason = (
+                f"Impossibile eliminare definitivamente: il cliente è associato a {joined_reasons}. "
+                "Usa la funzione «Anonimizza Cliente» per la rimozione dei dati personali (GDPR)."
+            )
+
     detail = CustomerDetailOut.model_validate(customer)
     detail.points_balance = points_balance
     detail.is_birthday_window_active = bday_active
+    detail.can_hard_delete = can_hard_delete
+    detail.hard_delete_block_reason = hard_delete_block_reason
     detail.kpi = CustomerKpiOut(
         points_balance=points_balance,
         total_spent=_to_cents(total_spent),
@@ -1943,11 +2137,13 @@ def adjust_customer_points(
     db: Session,
     customer_id: str,
     points_delta: int,
+    send_notification: bool = False,
     now: Optional[datetime] = None,
 ) -> CustomerDetailOut:
     """
     Admin/Cassa operation: appends an immutable `ADMIN_ADJUSTMENT` movement to `loyalty_point_ledger`
     and re-evaluates open `customer_discounts`.
+    Sends a WhatsApp notification ONLY when `send_notification=True` AND the customer is `ACTIVE`.
     """
     current_dt = now or _utc_now_naive()
     if points_delta == 0:
@@ -1973,9 +2169,11 @@ def adjust_customer_points(
     db.commit()
     db.refresh(customer)
 
+    notified = False
     if (
-        customer.phone_number
-        and customer.status in (CustomerStatus.ACTIVE, CustomerStatus.INACTIVE_EXPIRED)
+        send_notification
+        and customer.phone_number
+        and customer.status == CustomerStatus.ACTIVE
     ):
         from src.services.whatsapp_service import get_whatsapp_provider
 
@@ -1988,6 +2186,7 @@ def adjust_customer_points(
                 customer_name=customer_name,
                 points_balance=points_balance,
             )
+            notified = True
             logger.log_execution(
                 "loyalty_service",
                 "points_adjustment_summary_sent",
@@ -2012,8 +2211,78 @@ def adjust_customer_points(
         "ok",
         customer_id=customer.id,
         points_delta=points_delta,
+        send_notification=bool(send_notification),
+        notified=notified,
     )
     return get_customer_detail(db, customer.id, today=current_dt.date())
+
+
+def delete_customer_permanently(
+    db: Session,
+    customer_id: str,
+) -> CustomerHardDeleteResponse:
+    """
+    Cassa/Admin permanent hard-delete operation (CR-03):
+    Allowed ONLY for customer profiles (including ANONYMIZED) with 0 associated transactions
+    AND 0 loyalty_point_ledger movements.
+    Uses an atomic conditional DELETE (`NOT EXISTS`) so concurrent transaction associations
+    cannot be silently unlinked via `ON DELETE SET NULL`.
+    Logs only technical `customer_id` (zero PII).
+    """
+    customer = crm_customer_repo.get(db, customer_id)
+    if not customer:
+        raise CustomerNotFoundError(f"Cliente '{customer_id}' non trovato")
+
+    tx_count = (
+        db.query(func.count(Transaction.id))
+        .filter(Transaction.customer_id == customer.id)
+        .scalar()
+        or 0
+    )
+    ledger_count = (
+        db.query(func.count(LoyaltyPointLedger.id))
+        .filter(LoyaltyPointLedger.customer_id == customer.id)
+        .scalar()
+        or 0
+    )
+    if tx_count > 0 or ledger_count > 0:
+        raise CustomerDeletionBlockedError(
+            "Impossibile eliminare definitivamente: il cliente risulta associato a una o più transazioni o movimenti punti. "
+            "Usa la funzione «Anonimizza Cliente» per rimuovere i dati personali."
+        )
+
+    # Clean up accessory pre-activated discount rows before conditional delete
+    db.query(CustomerDiscount).filter(
+        CustomerDiscount.customer_id == customer.id
+    ).delete(synchronize_session=False)
+
+    has_tx = exists().where(Transaction.customer_id == Customer.id)
+    has_ledger = exists().where(LoyaltyPointLedger.customer_id == Customer.id)
+    del_res = db.execute(
+        delete(Customer).where(
+            Customer.id == customer.id,
+            ~has_tx,
+            ~has_ledger,
+        )
+    )
+    if del_res.rowcount != 1:
+        db.rollback()
+        raise CustomerDeletionBlockedError(
+            "Impossibile eliminare definitivamente: il cliente risulta ora associato a una o più transazioni o movimenti punti."
+        )
+
+    db.commit()
+
+    logger.log_execution(
+        "loyalty_service",
+        "delete_customer_permanently",
+        "ok",
+        customer_id=str(customer_id),
+    )
+    return CustomerHardDeleteResponse(
+        status="ok",
+        deleted_customer_id=str(customer_id),
+    )
 
 
 def anonymize_customer(

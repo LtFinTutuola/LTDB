@@ -49,6 +49,7 @@ default_redemption_tiers: List[Dict[str, Any]] = [
         "button_label": "Sconto 5% max 25€",
         "display_text": "Sconto 5% (fino a 25 €)",
         "active": True,
+        "stackable": True,
     },
     {
         "code": "TIER_1000_10PCT",
@@ -59,6 +60,7 @@ default_redemption_tiers: List[Dict[str, Any]] = [
         "button_label": "Sconto 10% max 50€",
         "display_text": "Sconto 10% (fino a 50 €)",
         "active": True,
+        "stackable": True,
     },
 ]
 
@@ -90,6 +92,7 @@ def validate_loyalty_tiers(tiers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
         is_active = bool(tier.get("active", True))
         tier["active"] = is_active
+        tier["stackable"] = bool(tier.get("stackable", True))
         pts = int(tier.get("points_required") or 0)
         if pts <= 0:
             raise ValueError(f"points_required deve essere > 0 per la soglia '{code}'.")

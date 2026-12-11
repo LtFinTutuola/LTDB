@@ -130,6 +130,18 @@ templates:
     params: []
     body: "Su questo acquisto hai già uno sconto attivo: è possibile usarne uno solo per transazione."
 
+  discount_rejected_not_stackable:
+    kind: text
+    params:
+      - discount_text
+    body: "Lo sconto già applicato in cassa è uguale o più vantaggioso rispetto a «{{discount_text}}» (non cumulabile). I tuoi punti e la tua promozione non sono stati consumati e restano intatti! 💙"
+
+  discount_revoked_not_stackable:
+    kind: text
+    params:
+      - discount_text
+    body: "A seguito dell'aggiornamento del tuo acquisto in cassa, lo sconto già applicato risulta uguale o più vantaggioso rispetto a «{{discount_text}}» (non cumulabile). La promozione è stata rimossa dalla transazione e i tuoi punti sono stati integralmente riaccreditati! 💙"
+
   discount_error_already_redeemed:
     kind: text
     params:

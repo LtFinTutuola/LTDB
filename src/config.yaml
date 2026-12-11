@@ -38,6 +38,7 @@ loyalty:
     button_label: Sconto 10% max 30€
     display_text: Sconto 10% (fino a 30 €)
     active: true
+    stackable: false
   - code: TIER_1000_10PCT
     points_required: 1000
     discount_type: PERCENTAGE
@@ -46,6 +47,7 @@ loyalty:
     button_label: Sconto 10% max 50€
     display_text: Sconto 10% (fino a 50 €)
     active: true
+    stackable: true
   - code: TIER_7500_5EUR
     points_required: 750
     discount_type: FIXED
@@ -53,6 +55,7 @@ loyalty:
     button_label: Sconto 5€
     display_text: 750 Punti → 5,00 € di sconto
     active: true
+    stackable: true
   - code: TIER_1500_PCT
     points_required: 1500
     discount_type: PERCENTAGE
@@ -61,6 +64,7 @@ loyalty:
     button_label: Sconto 20% max 100€
     display_text: Sconto 20% (fino a 100 €)
     active: true
+    stackable: false
 legal:
   business_name: La Triestina
   legal_entity_name: La Triestina

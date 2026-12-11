@@ -95,6 +95,10 @@ class LoyaltyRedemptionTierSchema(BaseModel):
     button_label: str = Field("", max_length=20, description="Etichetta bottone Quick Reply WhatsApp (max 20 car.)")
     display_text: str = Field("", max_length=120, description="Descrizione leggibile dello sconto")
     active: bool = Field(True, description="Se la soglia è attiva")
+    stackable: bool = Field(
+        True,
+        description="Se True, lo sconto è cumulabile con altri sconti applicati in cassa; se False, applica la regola del miglior prezzo",
+    )
 
     @model_validator(mode="after")
     def validate_tier(self) -> "LoyaltyRedemptionTierSchema":

@@ -404,6 +404,7 @@
                   <th style="padding: 10px 8px;">Sconto</th>
                   <th style="padding: 10px 8px;">Cap max €</th>
                   <th style="padding: 10px 8px;">Bottone WA</th>
+                  <th style="padding: 10px 8px; text-align: center;">Cumulabilità</th>
                   <th style="padding: 10px 8px; text-align: center;">Stato</th>
                   <th style="padding: 10px 8px; text-align: right;">Azioni</th>
                 </tr>
@@ -486,6 +487,11 @@
             <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--text-primary); margin-top: 2px;">
               <input type="checkbox" id="tier-modal-active" style="width: 16px; height: 16px; cursor: pointer;" checked>
               <span>Soglia attiva (visibile e riscattabile su WhatsApp)</span>
+            </label>
+
+            <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--text-primary); margin-top: 2px;">
+              <input type="checkbox" id="tier-modal-stackable" style="width: 16px; height: 16px; cursor: pointer;">
+              <span>Cumulabile con altri sconti applicati in cassa (se disattivo, applica la regola del miglior prezzo)</span>
             </label>
           </div>
           <div class="modal-footer">
