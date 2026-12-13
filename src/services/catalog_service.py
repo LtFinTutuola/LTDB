@@ -179,6 +179,7 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
         updated_fields_list.append("category")
 
     newly_activated_articles: list[Article] = []
+    code_updated_available_article_ids: set[str] = set()
 
     brand_obj = bp.brand or (
         db.query(Brand).filter(Brand.id == bp.brand_id).first() if bp.brand_id else None
@@ -528,15 +529,27 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
             if wants_color_update:
                 art.colors = cleaned_new_colors
             if has_vendor_code:
-                art.supplier_code = new_vendor_code.strip() if new_vendor_code and new_vendor_code.strip() else None
+                new_sup_val = new_vendor_code.strip() if new_vendor_code and new_vendor_code.strip() else None
+                if art.supplier_code != new_sup_val:
+                    art.supplier_code = new_sup_val
+                    if art.status == ArticleStatus.AVAILABLE:
+                        code_updated_available_article_ids.add(str(art.id))
             if has_barcode and not has_articles:
-                art.ean = new_barcode.strip() if new_barcode and new_barcode.strip() else None
+                new_ean_val = new_barcode.strip() if new_barcode and new_barcode.strip() else None
+                if art.ean != new_ean_val:
+                    art.ean = new_ean_val
+                    if art.status == ArticleStatus.AVAILABLE:
+                        code_updated_available_article_ids.add(str(art.id))
 
         if has_articles and isinstance(articles_update, list):
             articles_by_id = {str(a.id): a for a in articles}
             for eid, clean_ean in existing_article_ean_updates.items():
                 if eid in articles_by_id:
-                    articles_by_id[eid].ean = clean_ean
+                    art_obj = articles_by_id[eid]
+                    if art_obj.ean != clean_ean:
+                        art_obj.ean = clean_ean
+                        if art_obj.status == ArticleStatus.AVAILABLE:
+                            code_updated_available_article_ids.add(str(art_obj.id))
 
             if "barcode" not in updated_fields_list:
                 updated_fields_list.append("barcode")
@@ -575,6 +588,15 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
             updated_fields_list.append("vendor_code")
         if has_barcode:
             updated_fields_list.append("barcode")
+
+    # --- Auto-reconcile pending ORPHAN sales matching restored/added/code-updated AVAILABLE pieces ---
+    reconcile_candidate_ids = {
+        str(a.id) for a in newly_activated_articles if a.status == ArticleStatus.AVAILABLE
+    } | code_updated_available_article_ids
+    if reconcile_candidate_ids:
+        db.flush()
+        from src.services.excel_synchronization_service import reconcile_orphan_sales_for_articles
+        reconcile_orphan_sales_for_articles(db, reconcile_candidate_ids)
 
     db.commit()
     db.refresh(bp)

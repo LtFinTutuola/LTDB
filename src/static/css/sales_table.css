@@ -2563,21 +2563,6 @@
     vertical-align: middle;
 }
 
-.target-code-chip {
-    display: inline-block;
-    margin-left: 5px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    background: rgba(245, 158, 11, 0.22);
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    color: #fde68a;
-    font-family: inherit;
-    font-size: 0.68rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    vertical-align: middle;
-}
-
 .detail-movements-row--target td,
 .detail-ean-row--target td {
     background: rgba(245, 158, 11, 0.08);

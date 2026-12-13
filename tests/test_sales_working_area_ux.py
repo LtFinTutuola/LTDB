@@ -460,3 +460,193 @@ def test_sale_detail_legacy_unavailable_without_movement_synthesizes_manual_unlo
     assert unload_events[0]["ean"] == "8077777777771"
     assert unload_events[0]["is_target_code"] is True
 
+
+
+def test_update_blueprint_reactivation_auto_reconciles_orphan_sale_okkia_case(db_session):
+    """
+    Reproduces the OKKIA Firenze case from 20261213_142421_log.txt (L57):
+    When an operator restores a previously UNAVAILABLE piece via Warehouse
+    (`update_blueprint`), any matching ORPHAN ExcelSale for that EAN must be
+    automatically reconciled in the same transaction.
+    """
+    _, bp = _seed_catalog_context(db_session, brand_name="OkkiaRestore", has_ean=True)
+    eans = [
+        "8056211374739",
+        "8056211374746",
+        "8056211374753",
+        "8056211374753",
+        "8056211374760",
+        "8056211374777",
+    ]
+    ids = register_inbound_movement(
+        db=db_session,
+        job_id="okkia-restore-01",
+        blueprint_id=str(bp.id),
+        quantity=6,
+        supplier_code="0K058BK",
+        eans=eans,
+        colors=["black"],
+        commit_changes=True,
+    )
+
+    # First unload piece 0 (8056211374739)
+    with patch("src.services.catalog_service.LLMClient"):
+        update_blueprint(
+            db_session,
+            str(bp.id),
+            CatalogUpdateRequest(
+                color="black",
+                quantity=5,
+                removed_article_ids=[ids[0]],
+                articles=[
+                    {"id": ids[1], "barcode": "8056211374746"},
+                    {"id": ids[2], "barcode": "8056211374753"},
+                    {"id": ids[3], "barcode": "8056211374753"},
+                    {"id": ids[4], "barcode": "8056211374760"},
+                    {"id": ids[5], "barcode": "8056211374777"},
+                ],
+            ),
+        )
+
+    # Create waiting ORPHAN sale for 8056211374739
+    orphan_sale = ExcelSale(
+        excel_row_index=60,
+        date=date(2026, 12, 13),
+        raw_article_code="8056211374739",
+        status=ExcelSaleStatus.ORPHAN,
+    )
+    db_session.add(orphan_sale)
+    db_session.commit()
+
+    # Now operator removes 8056211374777 and restores 8056211374739 (exact log L57 action)
+    with patch("src.services.catalog_service.LLMClient"):
+        update_blueprint(
+            db_session,
+            str(bp.id),
+            CatalogUpdateRequest(
+                color="black",
+                quantity=5,
+                removed_article_ids=[ids[5]],
+                articles=[
+                    {"id": ids[1], "barcode": "8056211374746"},
+                    {"id": ids[2], "barcode": "8056211374753"},
+                    {"id": ids[3], "barcode": "8056211374753"},
+                    {"id": ids[4], "barcode": "8056211374760"},
+                    {"id": None, "barcode": "8056211374739"},
+                ],
+            ),
+        )
+
+    db_session.refresh(orphan_sale)
+    assert orphan_sale.status == ExcelSaleStatus.RECONCILED
+    assert orphan_sale.article_id == ids[0]
+
+    restored_art = db_session.query(Article).filter(Article.id == ids[0]).first()
+    assert restored_art.status == ArticleStatus.SOLD
+
+    detail = get_sale_detail(db_session, str(orphan_sale.id))
+    assert detail["detail_status"] == "RECONCILED"
+    assert detail["variant_inventory"] == 4
+    event_types = {ev["event_type"] for ev in detail["movements_timeline"]}
+    assert {"INBOUND", "MANUAL_UNLOAD", "MANUAL_REACTIVATION", "SALE"}.issubset(event_types)
+
+
+def test_update_blueprint_restock_auto_reconciles_orphan_sale_armani_case(db_session):
+    """
+    Reproduces the Armani Exchange Shopping Bag case from 20261213_142421_log.txt (L123):
+    When an operator increases quantity from 0 to 1 in Warehouse creating a new AVAILABLE
+    piece (24-char EAN), a waiting ORPHAN sale matching it (including via 13-digit EAN
+    LIKE fallback) is automatically reconciled while unrelated ORPHAN sales stay untouched.
+    """
+    _, bp = _seed_catalog_context(db_session, brand_name="ArmaniRestore", has_ean=True)
+    # Seed 1 already-SOLD piece so stock is 0
+    ids = register_inbound_movement(
+        db=db_session,
+        job_id="armani-01",
+        blueprint_id=str(bp.id),
+        quantity=1,
+        supplier_code="XW000285-AF26995-M6027",
+        ean="805664393328310900000000",
+        colors=["antagonist/script"],
+        commit_changes=True,
+    )
+    existing = db_session.query(Article).filter(Article.id == ids[0]).first()
+    existing.status = ArticleStatus.SOLD
+    db_session.commit()
+
+    # Waiting ORPHAN sale with 13-digit prefix of the 24-char Armani barcode
+    orphan_armani = ExcelSale(
+        excel_row_index=70,
+        date=date(2026, 12, 13),
+        raw_article_code="8056643933283",
+        status=ExcelSaleStatus.ORPHAN,
+    )
+    unrelated_orphan = ExcelSale(
+        excel_row_index=71,
+        date=date(2026, 12, 13),
+        raw_article_code="9999999999999",
+        status=ExcelSaleStatus.ORPHAN,
+    )
+    db_session.add_all([orphan_armani, unrelated_orphan])
+    db_session.commit()
+
+    with patch("src.services.catalog_service.LLMClient"):
+        update_blueprint(
+            db_session,
+            str(bp.id),
+            CatalogUpdateRequest(
+                color="antagonist/script",
+                vendor_code="XW000285-AF26995-M6027",
+                quantity=1,
+                articles=[{"id": None, "barcode": "805664393328310900000000"}],
+            ),
+        )
+
+    db_session.refresh(orphan_armani)
+    db_session.refresh(unrelated_orphan)
+    assert orphan_armani.status == ExcelSaleStatus.RECONCILED
+    assert orphan_armani.article_id is not None
+    assert orphan_armani.article_id != ids[0]
+    assert unrelated_orphan.status == ExcelSaleStatus.ORPHAN
+    assert unrelated_orphan.article_id is None
+
+
+def test_update_blueprint_barcode_correction_auto_reconciles_orphan_sale(db_session):
+    """
+    When an operator corrects a typo in an existing AVAILABLE piece's barcode in
+    Warehouse so it now matches a waiting ORPHAN sale, the sale is auto-reconciled.
+    """
+    _, bp = _seed_catalog_context(db_session, brand_name="TypoFixBrand", has_ean=True)
+    ids = register_inbound_movement(
+        db=db_session,
+        job_id="typofix-01",
+        blueprint_id=str(bp.id),
+        quantity=1,
+        supplier_code="TF-01",
+        ean="8000000000999",
+        colors=["nero"],
+        commit_changes=True,
+    )
+    orphan_sale = ExcelSale(
+        excel_row_index=80,
+        date=date(2026, 12, 13),
+        raw_article_code="8000000000123",
+        status=ExcelSaleStatus.ORPHAN,
+    )
+    db_session.add(orphan_sale)
+    db_session.commit()
+
+    with patch("src.services.catalog_service.LLMClient"):
+        update_blueprint(
+            db_session,
+            str(bp.id),
+            CatalogUpdateRequest(
+                color="nero",
+                quantity=1,
+                articles=[{"id": ids[0], "barcode": "8000000000123"}],
+            ),
+        )
+
+    db_session.refresh(orphan_sale)
+    assert orphan_sale.status == ExcelSaleStatus.RECONCILED
+    assert orphan_sale.article_id == ids[0]

@@ -2589,6 +2589,66 @@ def try_auto_reconcile_sale(db: Session, sale: Any) -> bool:
     )
     return True
 
+
+def reconcile_orphan_sales_for_articles(
+    db: Session,
+    article_ids: set,
+) -> List[str]:
+    """
+    Checks pending ORPHAN (non-exchange) ExcelSale rows in chronological FIFO order
+    and automatically reconciles any whose `raw_article_code` matches one of the
+    newly restored, created, or code-updated AVAILABLE articles in `article_ids`.
+
+    Runs within the caller's active DB transaction (flushes, does not commit).
+    Returns the list of reconciled ExcelSale IDs.
+    """
+    from src.models.excel_sales import ExcelSale
+
+    target_ids = {str(aid) for aid in (article_ids or set()) if aid}
+    if not target_ids:
+        return []
+
+    orphan_sales = (
+        db.query(ExcelSale)
+        .filter(
+            ExcelSale.status == ExcelSaleStatus.ORPHAN,
+            ExcelSale.article_id.is_(None),
+            ExcelSale.is_exchange.is_(False),
+            ExcelSale.raw_article_code.isnot(None),
+        )
+        .order_by(
+            ExcelSale.date.asc(),
+            ExcelSale.excel_row_index.asc(),
+            ExcelSale.created_at.asc(),
+        )
+        .all()
+    )
+
+    reconciled_ids: List[str] = []
+    for sale in orphan_sales:
+        clean_code = (sale.raw_article_code or "").strip()
+        if not clean_code:
+            continue
+        candidates = wms_repo.get_reconciliation_candidates(
+            db, clean_code, is_exchange=False
+        )
+        if not candidates or not any(str(c.id) in target_ids for c in candidates):
+            continue
+        if try_auto_reconcile_sale(db, sale):
+            reconciled_ids.append(str(sale.id))
+
+    if reconciled_ids:
+        logger.log_execution(
+            "excel_synchronization_service",
+            "reconcile_orphan_sales_for_articles",
+            "ok",
+            candidate_article_count=len(target_ids),
+            reconciled_count=len(reconciled_ids),
+            reconciled_sale_ids=reconciled_ids,
+        )
+
+    return reconciled_ids
+
 def reconcile_sale(db: Session, excel_sale_id: str, article_id: str) -> Dict[str, Any]:
     """
     Executes the dual-write atomic transaction to reconcile an ExcelSale with a physical WMS Article.

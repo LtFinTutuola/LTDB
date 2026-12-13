@@ -64,8 +64,8 @@ export function getNextProgressiveRowNumber(sales) {
     if (!Array.isArray(sales) || sales.length === 0) {
         const startRow =
             typeof window !== 'undefined' &&
-            window.__LTDB_SALES_CONFIG__ &&
-            Number.isFinite(Number(window.__LTDB_SALES_CONFIG__.excel_start_row))
+                window.__LTDB_SALES_CONFIG__ &&
+                Number.isFinite(Number(window.__LTDB_SALES_CONFIG__.excel_start_row))
                 ? Number(window.__LTDB_SALES_CONFIG__.excel_start_row)
                 : 2;
         return Math.max(1, startRow);
@@ -3942,7 +3942,6 @@ function renderMovementsTimelineHtml(timeline, isMultiEan = false) {
         const eanCellHtml = isMultiEan
             ? `<td class="detail-movements-code">
                     <span class="detail-movements-code__val">${ev.ean ? _esc(ev.ean) : '<em>(Senza EAN)</em>'}</span>
-                    ${isTargetRow ? '<span class="target-code-chip">Cercato</span>' : ''}
                </td>`
             : '';
 
@@ -3994,7 +3993,6 @@ function renderEanBreakdownHtml(res) {
             <tr${rowClass}>
                 <td class="detail-movements-code">
                     <span class="detail-movements-code__val">${row.ean ? _esc(row.ean) : '<em>(Senza EAN)</em>'}</span>
-                    ${isTarget ? '<span class="target-code-chip">Cercato</span>' : ''}
                 </td>
                 <td class="detail-ean-num ${avail > 0 ? 'detail-ean-num--ok' : 'detail-ean-num--zero'}">${avail}</td>
                 <td class="detail-ean-num">${sold}</td>
