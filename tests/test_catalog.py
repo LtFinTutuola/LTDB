@@ -939,14 +939,15 @@ class TestUpdateBlueprintQuantityAndCategory:
             article_blueprint_id=bp.id,
             batch_id=batch.id,
             supplier_code="ZN-01",
+            ean="8001112223334",
             status=ArticleStatus.AVAILABLE,
             colors=["nero"]
         )
         db_session.add(art)
         db_session.commit()
 
-        # Increase stock to 3
-        req_inc = CatalogUpdateRequest(quantity=3, color="nero")
+        # Increase stock to 3 (providing barcode for new pieces as required when brand.has_ean == True)
+        req_inc = CatalogUpdateRequest(quantity=3, color="nero", barcode="8001112223334")
         res_inc = catalog_service.update_blueprint(db_session, bp.id, req_inc)
         assert res_inc.status == "success"
         assert "quantity" in res_inc.updated_fields
@@ -1065,6 +1066,7 @@ class TestUpdateBlueprintQuantityAndCategory:
             article_blueprint_id=bp.id,
             batch_id=batch.id,
             supplier_code="ORD-1",
+            ean="8000000000101",
             status=ArticleStatus.AVAILABLE,
             colors=["rosso"],
             created_at=base_time - timedelta(minutes=10)
@@ -1073,6 +1075,7 @@ class TestUpdateBlueprintQuantityAndCategory:
             article_blueprint_id=bp.id,
             batch_id=batch.id,
             supplier_code="ORD-2",
+            ean="8000000000102",
             status=ArticleStatus.AVAILABLE,
             colors=["rosso"],
             created_at=base_time - timedelta(minutes=5)
@@ -1081,6 +1084,7 @@ class TestUpdateBlueprintQuantityAndCategory:
             article_blueprint_id=bp.id,
             batch_id=batch.id,
             supplier_code="ORD-3",
+            ean="8000000000103",
             status=ArticleStatus.AVAILABLE,
             colors=["rosso"],
             created_at=base_time
@@ -1635,8 +1639,9 @@ class TestWarehouseMultiBarcodeSupport:
         assert art1.ean == "8008000000001"
         assert art2.ean == "8008000000002"
 
-        # Reactivate from 1 to 2 with blank new barcode entry: must preserve art1's registered EAN
-        req_inc = CatalogUpdateRequest(
+        # On a brand with has_ean=True, reactivating with a blank new barcode entry is rejected (400)
+        from fastapi import HTTPException
+        req_inc_blank = CatalogUpdateRequest(
             color="giallo",
             quantity=2,
             articles=[
@@ -1644,7 +1649,14 @@ class TestWarehouseMultiBarcodeSupport:
                 ArticleBarcodeUpdate(id=None, barcode=None),
             ],
         )
-        catalog_service.update_blueprint(db_session, bp.id, req_inc)
+        with pytest.raises(HTTPException) as exc_info:
+            catalog_service.update_blueprint(db_session, bp.id, req_inc_blank)
+        assert exc_info.value.status_code == 400
+
+        # On a brand with has_ean=False (e.g. The Bridge), blank new entry preserves art1's registered EAN
+        brand.has_ean = False
+        db_session.commit()
+        catalog_service.update_blueprint(db_session, bp.id, req_inc_blank)
         db_session.refresh(art1)
         assert art1.status == ArticleStatus.AVAILABLE
         assert art1.ean == "8008000000001"

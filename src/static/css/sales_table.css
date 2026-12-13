@@ -2291,6 +2291,18 @@
     color: var(--error);
 }
 
+.inventory-badge--warning {
+    background: rgba(245, 158, 11, 0.2);
+    color: #fbbf24;
+}
+
+.inventory-badges-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+}
+
 .detail-card__img--placeholder {
     display: flex;
     align-items: center;
@@ -2318,23 +2330,79 @@
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    padding: 10px 12px;
+    padding: 12px 14px;
     margin-bottom: 12px;
     border-radius: var(--radius-md);
     background: rgba(244, 67, 54, 0.14);
     border: 1px solid rgba(244, 67, 54, 0.35);
     color: #fca5a5;
     font-size: 0.84rem;
-    line-height: 1.4;
+    line-height: 1.45;
+}
+
+.detail-alert-banner--warning {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.4);
+    color: #fde68a;
+}
+
+.detail-alert-banner--warning .detail-alert-banner__dot {
+    background: #f59e0b;
 }
 
 .detail-alert-banner__dot {
     flex: 0 0 auto;
     width: 8px;
     height: 8px;
-    margin-top: 5px;
+    margin-top: 6px;
     border-radius: 50%;
     background: var(--error, #F44336);
+}
+
+.detail-alert-banner__content {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.detail-alert-banner__title {
+    font-weight: 700;
+    font-size: 0.88rem;
+    color: #ffffff;
+}
+
+.detail-alert-banner__desc {
+    color: inherit;
+}
+
+.detail-alert-banner__guidance {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    padding-top: 4px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.detail-alert-banner__action {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    margin-top: 4px;
+    padding: 6px 12px;
+    border-radius: var(--radius-sm, 6px);
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+    font-size: 0.8rem;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.detail-alert-banner__action:hover {
+    background: rgba(255, 255, 255, 0.2);
+    border-color: rgba(255, 255, 255, 0.35);
 }
 
 .detail-not-found-card {
@@ -2469,9 +2537,70 @@
     color: #90caf9;
 }
 
+.movement-pill--manual-unload {
+    background: rgba(245, 158, 11, 0.2);
+    color: #fbbf24;
+}
+
+.movement-pill--manual-reactivation {
+    background: rgba(45, 212, 191, 0.18);
+    color: #5eead4;
+}
+
 .movement-pill--other {
     background: rgba(255, 255, 255, 0.08);
     color: var(--text-secondary);
+}
+
+.detail-movements-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.78rem;
+    color: var(--text-primary);
+    white-space: nowrap;
+}
+
+.detail-movements-code__val {
+    vertical-align: middle;
+}
+
+.target-code-chip {
+    display: inline-block;
+    margin-left: 5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(245, 158, 11, 0.22);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+    font-family: inherit;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    vertical-align: middle;
+}
+
+.detail-movements-row--target td,
+.detail-ean-row--target td {
+    background: rgba(245, 158, 11, 0.08);
+}
+
+.detail-ean-num {
+    text-align: right;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.detail-ean-num--ok {
+    color: #81c784;
+}
+
+.detail-ean-num--zero {
+    color: var(--text-muted);
+}
+
+.detail-ean-num--warn {
+    color: #fbbf24;
 }
 
 /* ---- History ("Storico") Tab Styles ---- */

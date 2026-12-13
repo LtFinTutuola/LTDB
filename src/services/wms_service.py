@@ -12,6 +12,38 @@ logger = get_logger()
 batch_repo = BaseRepository[Batch, BatchCreate, BatchCreate](Batch)
 supplier_repo = BaseRepository[Supplier, SupplierCreate, SupplierCreate](Supplier)
 
+
+def _get_or_create_movement_reason(db: Session, code: str, sign: int) -> MovementReason:
+    """Returns an existing MovementReason by code or creates it on-demand."""
+    existing = db.query(MovementReason).filter(MovementReason.code == code).first()
+    if existing:
+        return existing
+    reason = MovementReason(code=code, sign=sign)
+    db.add(reason)
+    db.flush()
+    return reason
+
+
+def register_manual_status_movement(
+    db: Session,
+    article_id: str,
+    reason_code: str,
+    sign: int,
+    notes: str,
+    commit_changes: bool = False,
+) -> None:
+    """
+    Records an explicit ArticleMovement when a physical article's availability
+    is manually changed in Warehouse (e.g. MANUAL_UNLOAD / MANUAL_REACTIVATION).
+    """
+    reason = _get_or_create_movement_reason(db, code=reason_code, sign=sign)
+    movement_in = StockUpdate(
+        article_id=str(article_id),
+        reason_id=str(reason.id),
+        notes=notes,
+    )
+    wms_repo.add_movement(db, movement_in=movement_in, commit_changes=commit_changes)
+
 def register_inbound_movement(
     db: Session, 
     job_id: str, 
@@ -19,13 +51,20 @@ def register_inbound_movement(
     quantity: int, 
     supplier_code: Optional[str] = None,
     ean: Optional[str] = None,
+    eans: Optional[List[Optional[str]]] = None,
     colors: Optional[list[str]] = None,
     commit_changes: bool = True
 ) -> List[str]:
     """
     Registers an inbound warehouse movement by creating a batch (if not exists for job_id)
     and creating the specified quantity of physical articles.
+    If `eans` is provided, its length must match `quantity` and each physical piece
+    receives its corresponding individual EAN.
     """
+    if eans is not None and len(eans) != quantity:
+        raise ValueError(
+            f"Length of 'eans' ({len(eans)}) must match 'quantity' ({quantity})."
+        )
     # Create or get Dummy Supplier
     dummy_supplier_name = "DUMMY_SUPPLIER"
     existing_supplier = db.query(Supplier).filter(Supplier.company_name == dummy_supplier_name).first()
@@ -61,12 +100,18 @@ def register_inbound_movement(
         batch_id = str(new_batch.id)
     
     article_ids = []
-    for _ in range(quantity):
+    default_clean_ean = (str(ean).strip() or None) if ean is not None else None
+    for idx in range(quantity):
+        if eans is not None:
+            raw_piece_ean = eans[idx]
+            piece_ean = (str(raw_piece_ean).strip() or None) if raw_piece_ean is not None else None
+        else:
+            piece_ean = default_clean_ean
         article_in = ArticleCreate(
             article_blueprint_id=blueprint_id,
             batch_id=batch_id,
             supplier_code=supplier_code,
-            ean=ean,
+            ean=piece_ean,
             colors=colors,
             status=ArticleStatus.AVAILABLE
         )

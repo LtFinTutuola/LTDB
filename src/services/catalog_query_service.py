@@ -221,6 +221,7 @@ def build_variant_rows_for_blueprints(
                 article_name=name,
                 brand_name=brand.name if brand else "Unknown",
                 brand_id=str(brand.id) if brand else None,
+                has_ean=bool(brand.has_ean) if brand is not None else True,
                 category_name=main_category.name if main_category else None,
                 sub_category_name=sub_category.name if sub_category else None,
                 description=bp.description,
@@ -393,6 +394,7 @@ def query_paginated_catalog_variants(
             v.*,
             COALESCE(v.max_art_date, v.bp_created_at) AS effective_date,
             br.name AS brand_name,
+            br.has_ean AS brand_has_ean,
             CASE WHEN cat.parent_id IS NOT NULL THEN pcat.name ELSE cat.name END AS main_category_name,
             CASE WHEN cat.parent_id IS NOT NULL THEN cat.name ELSE NULL END AS sub_category_name
         FROM variants v
@@ -548,6 +550,7 @@ def query_paginated_catalog_variants(
             article_name=name,
             brand_name=r["brand_name"] or "Unknown",
             brand_id=str(r["brand_id"]) if r["brand_id"] else None,
+            has_ean=bool(r["brand_has_ean"]) if r["brand_has_ean"] is not None else True,
             category_name=r["main_category_name"],
             sub_category_name=r["sub_category_name"],
             description=r["description"],

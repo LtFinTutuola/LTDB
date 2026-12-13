@@ -19,15 +19,30 @@ def _clean_item(item: dict) -> dict:
     except (ValueError, TypeError):
         qty = 0
 
-    return {
+    raw_barcodes = item.get("barcodes")
+    cleaned_barcodes = None
+    if isinstance(raw_barcodes, list):
+        cleaned_barcodes = [
+            ("".join(str(b).split()) or None) if b is not None else None
+            for b in raw_barcodes
+        ]
+
+    primary_bc = item.get("barcode") or item.get("Barcode") or ""
+    if not primary_bc and cleaned_barcodes:
+        primary_bc = next((b for b in cleaned_barcodes if b), "") or ""
+
+    res = {
         "item_id": item.get("item_id", ""),
         "vendor_code": item.get("vendor_code") or item.get("VendorCode") or "",
         "normalized_vendor_code": item.get("normalized_vendor_code") or "",
-        "barcode": item.get("barcode") or item.get("Barcode") or "",
+        "barcode": primary_bc,
         "quantity": qty,
         "colors": colors,
         "article_blueprint_id": item.get("article_blueprint_id", ""),
     }
+    if cleaned_barcodes is not None:
+        res["barcodes"] = cleaned_barcodes
+    return res
 
 
 def _clean_blueprint(bp: dict) -> dict:

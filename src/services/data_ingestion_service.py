@@ -489,10 +489,43 @@ def accept_job(db: Session, file_path: str) -> str:
     return job_id
 
 
+def _normalize_single_item_barcodes(request: SingleItemIngestionRequest) -> List[Optional[str]]:
+    qty = request.quantity if (request.quantity is not None and request.quantity > 0) else 1
+    if request.barcodes is not None:
+        return [
+            ("".join(str(b).split()) or None) if b is not None else None
+            for b in request.barcodes
+        ]
+    if request.barcode and qty == 1:
+        return ["".join(str(request.barcode).split()) or None]
+    if request.barcode and qty > 1:
+        # Never auto-duplicate a single barcode across N > 1 pieces
+        return ["".join(str(request.barcode).split()) or None] + [None] * (qty - 1)
+    return [None] * qty
+
+
 def accept_single_item_job(db: Session, request: SingleItemIngestionRequest) -> str:
     """
-    Creates a new staging job for a single item ingestion.
+    Validates per-piece EAN requirement against brand.has_ean and creates a new staging job
+    for a single item ingestion.
     """
+    from src.models.pim import Brand
+
+    qty = request.quantity if (request.quantity is not None and request.quantity > 0) else 1
+    brand_obj = db.query(Brand).filter(Brand.id == request.brand_id).first()
+    brand_has_ean = bool(brand_obj.has_ean) if brand_obj is not None else True
+
+    piece_barcodes = _normalize_single_item_barcodes(request)
+    if brand_has_ean:
+        if len(piece_barcodes) != qty or not all(piece_barcodes):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Il brand selezionato richiede obbligatoriamente il codice EAN/barcode "
+                    f"per tutti i {qty} pezzi importati."
+                ),
+            )
+
     job_id = str(uuid.uuid4())
     logger.log_execution("data_ingestion_service", "accept_single_item_job_start", "ok", job_id=job_id, brand_id=request.brand_id)
     staging_repo.create_job(db, job_id=job_id, job_type=JobType.SINGLE_ITEM_IMPORT.value)
@@ -512,15 +545,31 @@ def _clean_staged_item(it: dict) -> dict:
         qty = int(it.get("quantity") or it.get("Quantity") or 0)
     except (ValueError, TypeError):
         qty = 0
-    return {
+
+    raw_barcodes = it.get("barcodes")
+    cleaned_barcodes = None
+    if isinstance(raw_barcodes, list):
+        cleaned_barcodes = [
+            ("".join(str(b).split()) or None) if b is not None else None
+            for b in raw_barcodes
+        ]
+
+    primary_bc = it.get("barcode") or it.get("Barcode") or ""
+    if not primary_bc and cleaned_barcodes:
+        primary_bc = next((b for b in cleaned_barcodes if b), "") or ""
+
+    res = {
         "item_id": it.get("item_id", ""),
         "vendor_code": it.get("vendor_code") or it.get("VendorCode") or "",
         "normalized_vendor_code": it.get("normalized_vendor_code") or "",
-        "barcode": it.get("barcode") or it.get("Barcode") or "",
+        "barcode": primary_bc,
         "quantity": qty,
         "colors": colors,
         "article_blueprint_id": it.get("article_blueprint_id", ""),
     }
+    if cleaned_barcodes is not None:
+        res["barcodes"] = cleaned_barcodes
+    return res
 
 
 async def _stage_extracted_items(
@@ -1387,6 +1436,32 @@ async def confirm_and_persist_staging(
     if not brand_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Staged job data is missing brand_id")
 
+    from src.models.pim import Brand as _BrandModel
+    brand_obj = db.query(_BrandModel).filter(_BrandModel.id == brand_id).first()
+    brand_has_ean = bool(brand_obj.has_ean) if brand_obj is not None else True
+    is_single_item_job = (
+        getattr(job, "job_type", None) == JobType.SINGLE_ITEM_IMPORT.value
+        or ((job.data or {}).get("job_type") == JobType.SINGLE_ITEM_IMPORT.value)
+    )
+
+    if is_single_item_job and brand_has_ean:
+        for item in items:
+            if item.quantity and item.quantity > 0:
+                if item.barcodes is not None:
+                    check_eans = [
+                        ("".join(str(b).split()) or None) if b is not None else None
+                        for b in item.barcodes
+                    ]
+                elif item.quantity == 1 and item.barcode and str(item.barcode).strip():
+                    check_eans = ["".join(str(item.barcode).split())]
+                else:
+                    check_eans = []
+                if len(check_eans) != item.quantity or not all(check_eans):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Tutti i pezzi importati devono avere un codice EAN/barcode valorizzato per questo brand.",
+                    )
+
     # Apply heuristic updates and retroactive blueprint code alignment BEFORE creating new blueprints
     _apply_reconciliations_and_realign(db, brand_id, reconciliations, items)
 
@@ -1468,6 +1543,21 @@ async def confirm_and_persist_staging(
 
         if item.quantity and item.quantity > 0:
             logger.log_execution("data_ingestion_service", "wms_registration", "ok", blueprint_id=blueprint_id, quantity=item.quantity)
+            piece_eans: Optional[List[Optional[str]]] = None
+            if item.barcodes is not None:
+                cleaned_list = [
+                    ("".join(str(b).split()) or None) if b is not None else None
+                    for b in item.barcodes
+                ]
+                if len(cleaned_list) < item.quantity:
+                    cleaned_list = cleaned_list + [None] * (item.quantity - len(cleaned_list))
+                elif len(cleaned_list) > item.quantity:
+                    cleaned_list = cleaned_list[:item.quantity]
+                piece_eans = cleaned_list
+            elif is_single_item_job:
+                first_bc = ("".join(str(item.barcode).split()) or None) if item.barcode else None
+                piece_eans = [first_bc] + [None] * (item.quantity - 1)
+
             register_inbound_movement(
                 db=db,
                 job_id=job_id,
@@ -1475,6 +1565,7 @@ async def confirm_and_persist_staging(
                 quantity=item.quantity,
                 supplier_code=item.vendor_code,
                 ean=item.barcode,
+                eans=piece_eans,
                 colors=item.colors,
                 commit_changes=False,
             )
@@ -1538,11 +1629,15 @@ async def process_and_stage_single_item(job_id: str, request: SingleItemIngestio
 
             categories = category_repo.get_brand_hierarchy(db, request.brand_id)
 
+            piece_barcodes = _normalize_single_item_barcodes(request)
+            primary_bc = request.barcode or next((b for b in piece_barcodes if b), None)
+
             extracted_items = [{
                 "item_id": str(uuid.uuid4()),
                 "vendor_code": request.vendor_code,
                 "VendorCode": request.vendor_code,
-                "barcode": request.barcode,
+                "barcode": primary_bc,
+                "barcodes": piece_barcodes,
                 "quantity": request.quantity,
                 "colors": request.colors,
                 "article_name": request.article_name,
@@ -1584,6 +1679,13 @@ async def process_and_stage_single_item(job_id: str, request: SingleItemIngestio
                 extracted_items=extracted_items,
                 extraction_warnings=[],
             )
+            result["job_type"] = JobType.SINGLE_ITEM_IMPORT.value
+            result["brand_has_ean"] = bool(brand_obj.has_ean)
+            # Ensure per-piece barcodes survive even if ArticleBlueprintsAgent was mocked in tests
+            if result.get("items") and len(result["items"]) == 1 and "barcodes" not in result["items"][0]:
+                result["items"][0]["barcodes"] = piece_barcodes
+                if not result["items"][0].get("barcode") and primary_bc:
+                    result["items"][0]["barcode"] = primary_bc
             staging_repo.update_job(db, job_id=job_id, status=JobStatus.COMPLETED.value, data=result)
             logger.log_execution("data_ingestion_service", "process_and_stage_single_item_success", "ok", job_id=job_id)
 

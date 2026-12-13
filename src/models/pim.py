@@ -47,6 +47,7 @@ class Brand(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "brands"
 
     name: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    has_ean: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1")
 
     # Relationships
     heuristics: Mapped[List["BrandHeuristic"]] = relationship("BrandHeuristic", back_populates="brand", cascade="all, delete-orphan")

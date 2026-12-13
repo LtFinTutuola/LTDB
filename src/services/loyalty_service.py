@@ -1301,6 +1301,7 @@ def create_transaction(
     db.add(tx)
     db.flush()
 
+    from src.utils.article_code_normalizer import normalize_excel_article_code
     next_row_idx = _next_available_excel_row_index(db, tx_date)
     reconciled_any_wms = False
     for item_in in payload.items:
@@ -1312,7 +1313,7 @@ def create_transaction(
             starting_price=float(_to_cents(item_in.starting_price)),
             selling_price=float(_to_cents(item_in.selling_price)),
             is_exchange=bool(item_in.is_exchange),
-            raw_article_code=item_in.raw_article_code,
+            raw_article_code=normalize_excel_article_code(item_in.raw_article_code),
             customer_phone=customer_phone,
             transaction_id=tx.id,
             manual_review=False,
@@ -1485,11 +1486,12 @@ def update_transaction(
                     record_excel_article_code_before_ui_edit,
                 )
 
+                from src.utils.article_code_normalizer import normalize_excel_article_code
                 record_excel_article_code_before_ui_edit(row)
                 row.selling_price = float(base_sell)
                 row.pre_loyalty_selling_price = None
                 row.is_exchange = bool(item_in.is_exchange)
-                row.raw_article_code = item_in.raw_article_code
+                row.raw_article_code = normalize_excel_article_code(item_in.raw_article_code)
                 row.customer_phone = customer_phone
                 row.manual_review = False
                 db.add(row)
@@ -1504,6 +1506,7 @@ def update_transaction(
                     if try_auto_reconcile_sale(db, row):
                         reconciled_any_wms = True
             else:
+                from src.utils.article_code_normalizer import normalize_excel_article_code
                 new_row = ExcelSale(
                     date=tx.date,
                     excel_row_index=next_row_idx,
@@ -1512,7 +1515,7 @@ def update_transaction(
                     starting_price=float(_to_cents(item_in.starting_price)),
                     selling_price=float(_to_cents(item_in.selling_price)),
                     is_exchange=bool(item_in.is_exchange),
-                    raw_article_code=item_in.raw_article_code,
+                    raw_article_code=normalize_excel_article_code(item_in.raw_article_code),
                     customer_phone=customer_phone,
                     transaction_id=tx.id,
                     manual_review=False,

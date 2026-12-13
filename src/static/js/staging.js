@@ -25,6 +25,75 @@ let _categoryHierarchyBrandId = null;
 const _categoryHierarchyByBrand = {};
 let _currentMobileBp = null;
 let _currentMobileItem = null;
+let _activeMobStagingScanInput = null;
+
+function _getBrandHasEan() {
+    if (typeof _stagingData?.brand_has_ean === 'boolean') {
+        return _stagingData.brand_has_ean;
+    }
+    const brandId = _stagingData?.brand_id;
+    const brandName = (_stagingData?.brand_name || '').trim().toLowerCase();
+    const brands = window.__LTDB_BRANDS__ || [];
+    const match = brands.find(b =>
+        (brandId && String(b.id) === String(brandId)) ||
+        (brandName && (b.name || '').trim().toLowerCase() === brandName)
+    );
+    return match ? match.has_ean !== false : true;
+}
+
+function _isSingleItemJob() {
+    return _stagingData?.job_type === 'SINGLE_ITEM_IMPORT';
+}
+
+function _getItemBarcodesArray(item) {
+    const qty = Math.max(1, parseInt(item?.quantity ?? 1, 10) || 1);
+    if (Array.isArray(item?.barcodes)) {
+        const arr = item.barcodes.slice(0, qty).map(b => (b ? String(b).trim() : ''));
+        while (arr.length < qty) arr.push('');
+        return arr;
+    }
+    if (qty === 1) {
+        return [item?.barcode ? String(item.barcode).trim() : ''];
+    }
+    const first = item?.barcode ? String(item.barcode).trim() : '';
+    return [first, ...Array(qty - 1).fill('')];
+}
+
+function _syncFooterActionBtn() {
+    const panel = getDetailPanel();
+    if (!panel) return;
+    const footer = panel.querySelector('.detail-panel__footer');
+    if (!footer) return;
+    const btn = footer.querySelector('button.primary-btn');
+    if (!btn) return;
+
+    const pendingReconciliations = (_stagingData?.heuristic_reconciliations || []).filter(
+        r => r && r.requires_confirmation && r.status === 'PENDING_USER_CONFIRMATION'
+    );
+    const pendingHitlCount = pendingReconciliations.length;
+    const hasChanges = _operationsQueue.length > 0;
+
+    if (hasChanges && !btn.classList.contains('btn-apply-changes')) {
+        btn.className = 'btn-apply-changes primary-btn';
+        btn.disabled = false;
+        btn.removeAttribute('title');
+        btn.style.cursor = 'pointer';
+        btn.style.opacity = '1';
+        btn.style.background = 'var(--warning)';
+        btn.textContent = 'Applica modifiche';
+        btn.replaceWith(btn.cloneNode(true));
+        footer.querySelector('.btn-apply-changes')?.addEventListener('click', submitRevisions);
+    } else if (!hasChanges && !btn.classList.contains('btn-confirm-import')) {
+        btn.className = 'btn-confirm-import primary-btn';
+        btn.disabled = pendingHitlCount > 0;
+        btn.style.cursor = pendingHitlCount > 0 ? 'not-allowed' : 'pointer';
+        btn.style.opacity = pendingHitlCount > 0 ? '0.6' : '1';
+        btn.style.background = 'var(--success)';
+        btn.textContent = pendingHitlCount > 0 ? '⚠️ Decisione in attesa' : '✅ Conferma e importa';
+        btn.replaceWith(btn.cloneNode(true));
+        footer.querySelector('.btn-confirm-import')?.addEventListener('click', _handleConfirm);
+    }
+}
 
 // Fields treated as comma-separated arrays in the UI
 const LIST_FIELDS = new Set(['colors', 'tags', 'materials']);
@@ -471,25 +540,31 @@ function _buildMobileStagingPanel() {
                             <input type="text" id="mob-staging-vendor-code" class="form-control" placeholder="Es. HWVG87...">
                         </div>
                         <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                            <label for="mob-staging-barcode" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Barcode (EAN)</label>
-                            <div style="display: flex; gap: 6px;">
-                                <input type="text" id="mob-staging-barcode" class="form-control" placeholder="Es. 800000...">
-                                <button type="button" id="btn-scan-mob-staging-barcode" class="btn-scan-field" title="Scansiona barcode con la fotocamera">
-                                    <span class="material-symbols-rounded" style="font-size: 18px;">photo_camera</span>
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 10px; margin-bottom: 12px;">
-                        <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
                             <label for="mob-staging-qty" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Quantità</label>
                             <input type="number" id="mob-staging-qty" class="form-control" min="1" value="1">
                         </div>
-                        <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
-                            <label for="mob-staging-colors" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Colori (separati da virgola)</label>
-                            <input type="text" id="mob-staging-colors" class="form-control" placeholder="Es. Nero, Cognac">
+                    </div>
+
+                    <div class="form-group edit-barcodes-section" style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <label id="mob-staging-barcode-label" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Barcode Pezzi (EAN)</label>
+                            <div style="display: flex; align-items: center; gap: 8px;">
+                                <button type="button" id="btn-mob-staging-apply-all" class="btn-secondary" style="display: none; padding: 3px 8px; font-size: 11px;">
+                                    Applica a tutti
+                                </button>
+                                <span id="mob-staging-barcode-count" style="font-size: 11px; color: var(--text-muted); font-weight: 500;">1 pezzo</span>
+                            </div>
                         </div>
+                        <div class="edit-barcodes-table-wrap">
+                            <table class="edit-barcodes-table">
+                                <tbody id="mob-staging-barcodes-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="form-group" style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px;">
+                        <label for="mob-staging-colors" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Colori (separati da virgola)</label>
+                        <input type="text" id="mob-staging-colors" class="form-control" placeholder="Es. Nero, Cognac">
                     </div>
 
                     <div class="form-group" style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px;">
@@ -590,14 +665,51 @@ function _buildBlueprintCard(bp, items, photoProposals) {
 }
 
 function _buildItemsTable(items, photoProposals, bp) {
+    const brandHasEan = _getBrandHasEan();
+    const isSingleItem = _isSingleItemJob();
     let rows = items.map(item => {
         const colors = (item.colors || []).join(', ');
         const materials = (item.materials || bp.materials || []).join(', ');
+        const qty = Math.max(1, parseInt(item.quantity ?? 1, 10) || 1);
+        const pieceBarcodes = _getItemBarcodesArray(item);
+
+        const barcodeInputsHtml = pieceBarcodes.map((bc, idx) => {
+            const isMissingRequired = isSingleItem && brandHasEan && !bc;
+            const borderStyle = isMissingRequired ? 'border-color: var(--error);' : 'border-color: var(--border-color);';
+            return `
+                <div style="display: flex; align-items: center; gap: 6px;">
+                    ${qty > 1 ? `<span style="font-size: 11px; color: var(--text-muted); min-width: 22px;">#${idx + 1}</span>` : ''}
+                    <input
+                        type="text"
+                        class="staging-piece-barcode-input"
+                        data-item-id="${_esc(item.item_id)}"
+                        data-piece-idx="${idx}"
+                        value="${_esc(bc)}"
+                        placeholder="${brandHasEan ? 'Barcode / EAN *' : 'Barcode / EAN'}"
+                        style="flex: 1; min-width: 135px; padding: 4px 7px; border-radius: var(--radius-xs); border: 1px solid; ${borderStyle} background: var(--bg-app); color: var(--text-primary); font-size: 12px;"
+                    >
+                </div>
+            `;
+        }).join('');
+
+        const applyAllHtml = qty > 1
+            ? `<div style="display: flex; justify-content: flex-end; margin-top: 2px;">
+                   <button type="button" class="btn-secondary btn-staging-apply-all-barcodes" data-item-id="${_esc(item.item_id)}" style="padding: 2px 7px; font-size: 11px;" title="Copia il primo barcode compilato in tutte le righe">
+                       Applica a tutti
+                   </button>
+               </div>`
+            : '';
+
         return `
         <tr data-item-id="${_esc(item.item_id)}">
             <td><span class="editable" data-entity="item" data-id="${_esc(item.item_id)}" data-field="vendor_code">${_esc(item.vendor_code || '')}</span></td>
-            <td><span class="editable" data-entity="item" data-id="${_esc(item.item_id)}" data-field="barcode">${_esc(item.barcode || '')}</span></td>
-            <td style="padding: 4px 8px; width: 85px;"><input type="number" min="1" class="staging-qty-input" data-item-id="${_esc(item.item_id)}" value="${_esc(String(item.quantity ?? 1))}" style="width: 65px; padding: 4px 6px; text-align: center; border-radius: var(--radius-xs); border: 1px solid var(--border-color); background: var(--bg-app); color: var(--text-primary); font-size: 13px; font-weight: 600;"></td>
+            <td style="padding: 6px 8px;">
+                <div style="display: flex; flex-direction: column; gap: 4px;">
+                    ${barcodeInputsHtml}
+                    ${applyAllHtml}
+                </div>
+            </td>
+            <td style="padding: 4px 8px; width: 85px;"><input type="number" min="1" class="staging-qty-input" data-item-id="${_esc(item.item_id)}" value="${_esc(String(qty))}" style="width: 65px; padding: 4px 6px; text-align: center; border-radius: var(--radius-xs); border: 1px solid var(--border-color); background: var(--bg-app); color: var(--text-primary); font-size: 13px; font-weight: 600;"></td>
             <td><span class="editable" data-entity="item" data-id="${_esc(item.item_id)}" data-field="colors">${_esc(colors)}</span></td>
             <td><span class="editable" data-entity="blueprint" data-id="${_esc(bp.id)}" data-field="materials">${_esc(materials)}</span></td>
         </tr>
@@ -607,7 +719,7 @@ function _buildItemsTable(items, photoProposals, bp) {
     return `
     <table class="items-table">
         <thead><tr>
-            <th>Codice</th><th>Barcode</th><th style="width: 85px;">Qtà</th><th>Colori</th><th>Materiali</th>
+            <th>Codice</th><th>Barcode${isSingleItem && brandHasEan ? ' *' : ''}</th><th style="width: 85px;">Qtà</th><th>Colori</th><th>Materiali</th>
         </tr></thead>
         <tbody>${rows}</tbody>
     </table>`;
@@ -704,16 +816,73 @@ function _attachListeners() {
         el.addEventListener('click', _startEdit);
     });
 
+    // Staging per-piece barcode inputs
+    content.querySelectorAll('.staging-piece-barcode-input').forEach(input => {
+        input.addEventListener('input', () => {
+            input.style.borderColor = 'var(--border-color)';
+        });
+        input.addEventListener('change', (e) => {
+            const itemId = e.target.dataset.itemId;
+            const it = _stagingData.items.find(i => i.item_id === itemId);
+            if (!it) return;
+            const allInputs = Array.from(
+                content.querySelectorAll(`.staging-piece-barcode-input[data-item-id="${CSS.escape(itemId)}"]`)
+            );
+            const cleanedList = allInputs.map(inp => {
+                const c = (inp.value || '').replace(/\s+/g, '');
+                inp.value = c;
+                return c || null;
+            });
+            const primaryBc = cleanedList.find(Boolean) || '';
+            it.barcodes = cleanedList;
+            it.barcode = primaryBc;
+            _enqueueUpdate('item', itemId, 'barcodes', cleanedList);
+            _enqueueUpdate('item', itemId, 'barcode', primaryBc);
+            _syncFooterActionBtn();
+        });
+    });
+
+    // Apply first barcode to all rows of an item in desktop Staging
+    content.querySelectorAll('.btn-staging-apply-all-barcodes').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            const itemId = e.currentTarget.dataset.itemId;
+            const it = _stagingData.items.find(i => i.item_id === itemId);
+            if (!it) return;
+            const curList = _getItemBarcodesArray(it).map(b => b.replace(/\s+/g, ''));
+            const sourceBc = curList.find(Boolean) || '';
+            if (!sourceBc) {
+                addMessage('⚠️ Inserisci prima un barcode in almeno una riga per copiarlo su tutte.', 'error');
+                return;
+            }
+            const qty = Math.max(1, parseInt(it.quantity ?? 1, 10) || 1);
+            const filled = Array(qty).fill(sourceBc);
+            it.barcodes = filled;
+            it.barcode = sourceBc;
+            _enqueueUpdate('item', itemId, 'barcodes', filled);
+            _enqueueUpdate('item', itemId, 'barcode', sourceBc);
+            _render();
+        });
+    });
+
     // Staging quantity input
     content.querySelectorAll('.staging-qty-input').forEach(input => {
         input.addEventListener('change', (e) => {
             const itemId = e.target.dataset.itemId;
-            const newQty = parseInt(e.target.value, 10) || 1;
+            const newQty = Math.max(1, parseInt(e.target.value, 10) || 1);
             e.target.value = newQty;
             const it = _stagingData.items.find(i => i.item_id === itemId);
             if (it && it.quantity !== newQty) {
+                const curList = _getItemBarcodesArray(it);
+                while (curList.length < newQty) curList.push(''); // Nessun prefill automatico
+                if (curList.length > newQty) curList.length = newQty;
+                const normalizedBcs = curList.map(b => (b || '').replace(/\s+/g, '') || null);
+                const primaryBc = normalizedBcs.find(Boolean) || '';
                 it.quantity = newQty;
+                it.barcodes = normalizedBcs;
+                it.barcode = primaryBc;
                 _enqueueUpdate('item', itemId, 'quantity', newQty);
+                _enqueueUpdate('item', itemId, 'barcodes', normalizedBcs);
+                _enqueueUpdate('item', itemId, 'barcode', primaryBc);
                 _render();
             }
         });
@@ -802,25 +971,124 @@ function _attachMobileListeners(panel) {
     const btnSearch = panel.querySelector('#mob-staging-btn-search');
     if (btnSearch) btnSearch.addEventListener('click', _handleSearchPhotoMobile);
 
-    // Mobile panel barcode scanner
-    const btnScanBarcode = panel.querySelector('#btn-scan-mob-staging-barcode');
-    if (btnScanBarcode) {
-        setupBarcodeScanner({
-            cameraInputId: 'mob-staging-barcode-camera-input',
-            triggerBtnIds: ['btn-scan-mob-staging-barcode'],
-            onSuccess: (barcode) => {
-                const barcodeInput = panel.querySelector('#mob-staging-barcode');
-                if (barcodeInput) {
-                    barcodeInput.value = barcode;
-                    barcodeInput.dispatchEvent(new Event('input', { bubbles: true }));
-                }
-            },
-            onError: () => { },
-            showToastFn: (msg, type) => {
-                addMessage(msg, type === 'error' ? 'error' : 'system');
+    // Mobile panel barcode scanner (per-row target)
+    setupBarcodeScanner({
+        cameraInputId: 'mob-staging-barcode-camera-input',
+        triggerBtnIds: [],
+        onSuccess: (barcode) => {
+            const targetInput = _activeMobStagingScanInput || panel.querySelector('.mob-staging-piece-barcode');
+            if (targetInput) {
+                targetInput.value = barcode;
+                targetInput.style.borderColor = '';
+                targetInput.dispatchEvent(new Event('input', { bubbles: true }));
             }
+            _activeMobStagingScanInput = null;
+        },
+        onError: () => {
+            _activeMobStagingScanInput = null;
+        },
+        showToastFn: (msg, type) => {
+            addMessage(msg, type === 'error' ? 'error' : 'system');
+        }
+    });
+
+    const mobQtyInput = panel.querySelector('#mob-staging-qty');
+    if (mobQtyInput) {
+        const syncMobRows = () => {
+            const targetQty = Math.max(1, Math.min(500, parseInt(mobQtyInput.value, 10) || 1));
+            const curVals = _readMobStagingBarcodeRows();
+            while (curVals.length < targetQty) curVals.push(''); // Nessun prefill automatico
+            if (curVals.length > targetQty) curVals.length = targetQty;
+            _renderMobStagingBarcodeRows(curVals);
+        };
+        mobQtyInput.addEventListener('input', syncMobRows);
+        mobQtyInput.addEventListener('change', () => {
+            const parsed = parseInt(mobQtyInput.value, 10);
+            if (isNaN(parsed) || parsed < 1) mobQtyInput.value = '1';
+            syncMobRows();
         });
     }
+
+    const mobApplyAllBtn = panel.querySelector('#btn-mob-staging-apply-all');
+    if (mobApplyAllBtn) {
+        mobApplyAllBtn.addEventListener('click', () => {
+            const curVals = _readMobStagingBarcodeRows().map(v => v.replace(/\s+/g, ''));
+            const sourceBc = curVals.find(Boolean) || '';
+            if (!sourceBc) {
+                addMessage('⚠️ Inserisci prima un barcode in almeno una riga per copiarlo su tutte.', 'error');
+                return;
+            }
+            _renderMobStagingBarcodeRows(curVals.map(() => sourceBc));
+        });
+    }
+}
+
+function _readMobStagingBarcodeRows() {
+    const tbody = document.getElementById('mob-staging-barcodes-tbody');
+    if (!tbody) return [];
+    return Array.from(tbody.querySelectorAll('.mob-staging-piece-barcode')).map(inp => inp.value || '');
+}
+
+function _renderMobStagingBarcodeRows(values) {
+    const tbody = document.getElementById('mob-staging-barcodes-tbody');
+    const countEl = document.getElementById('mob-staging-barcode-count');
+    const applyAllBtn = document.getElementById('btn-mob-staging-apply-all');
+    const labelEl = document.getElementById('mob-staging-barcode-label');
+    if (!tbody) return;
+
+    const rows = values.length > 0 ? values : [''];
+    const brandHasEan = _getBrandHasEan();
+    const isSingleItem = _isSingleItemJob();
+    if (labelEl) {
+        labelEl.textContent = (isSingleItem && brandHasEan) ? 'Barcode Pezzi (EAN) *' : 'Barcode Pezzi (EAN)';
+    }
+    if (countEl) {
+        countEl.textContent = rows.length === 1 ? '1 pezzo' : `${rows.length} pezzi`;
+    }
+    if (applyAllBtn) {
+        applyAllBtn.style.display = rows.length > 1 ? 'inline-flex' : 'none';
+    }
+
+    tbody.innerHTML = rows.map((val, idx) => `
+        <tr class="edit-barcode-row" data-piece-idx="${idx}">
+            <td style="width: 76px;">
+                <span class="edit-barcode-piece-label">Pezzo #${idx + 1}</span>
+            </td>
+            <td>
+                <input
+                    ${idx === 0 ? 'id="mob-staging-barcode"' : ''}
+                    type="text"
+                    class="form-control edit-piece-barcode mob-staging-piece-barcode"
+                    value="${_esc(val)}"
+                    placeholder="Es. 800000..."
+                >
+            </td>
+            <td style="width: 44px; text-align: center;">
+                <button ${idx === 0 ? 'id="btn-scan-mob-staging-barcode"' : ''} type="button" class="btn-scan-field btn-scan-mob-staging-piece" title="Scansiona barcode con fotocamera" style="padding: 4px 8px;">
+                    <span class="material-symbols-rounded" style="font-size: 16px;">photo_camera</span>
+                </button>
+            </td>
+        </tr>
+    `).join('');
+
+    tbody.querySelectorAll('.mob-staging-piece-barcode').forEach(inp => {
+        inp.addEventListener('input', () => {
+            inp.style.borderColor = '';
+        });
+    });
+
+    tbody.querySelectorAll('.btn-scan-mob-staging-piece').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            const row = btn.closest('.edit-barcode-row');
+            _activeMobStagingScanInput = row ? row.querySelector('.mob-staging-piece-barcode') : null;
+            const camInput = document.getElementById('mob-staging-barcode-camera-input');
+            if (camInput) {
+                camInput.value = '';
+                camInput.click();
+            }
+        });
+    });
 }
 
 export function openStagingMobilePanel(bp, item) {
@@ -909,11 +1177,10 @@ export function openStagingMobilePanel(bp, item) {
     const vendorInput = document.getElementById('mob-staging-vendor-code');
     if (vendorInput) vendorInput.value = item.vendor_code || '';
 
-    const barcodeInput = document.getElementById('mob-staging-barcode');
-    if (barcodeInput) barcodeInput.value = item.barcode || '';
-
     const qtyInput = document.getElementById('mob-staging-qty');
     if (qtyInput) qtyInput.value = item.quantity ?? 1;
+
+    _renderMobStagingBarcodeRows(_getItemBarcodesArray(item));
 
     const colorsInput = document.getElementById('mob-staging-colors');
     if (colorsInput) colorsInput.value = (item.colors || []).join(', ');
@@ -975,7 +1242,6 @@ function _handleMobileSave(e) {
     const macroCatSelect = document.getElementById('mob-staging-macro-cat');
     const subCatSelect = document.getElementById('mob-staging-sub-cat');
     const vendorInput = document.getElementById('mob-staging-vendor-code');
-    const barcodeInput = document.getElementById('mob-staging-barcode');
     const qtyInput = document.getElementById('mob-staging-qty');
     const colorsInput = document.getElementById('mob-staging-colors');
     const descInput = document.getElementById('mob-staging-desc');
@@ -987,8 +1253,36 @@ function _handleMobileSave(e) {
     const newMacroCat = macroCatSelect ? macroCatSelect.value.trim() : '';
     const newSubCat = subCatSelect ? subCatSelect.value.trim() : '';
     const newVendor = vendorInput ? vendorInput.value.trim() : '';
-    const newBarcode = barcodeInput ? barcodeInput.value.trim() : '';
-    const newQty = qtyInput ? (parseInt(qtyInput.value, 10) || 1) : 1;
+    const newQty = qtyInput ? Math.max(1, parseInt(qtyInput.value, 10) || 1) : 1;
+
+    const mobBarcodeInputs = Array.from(
+        document.querySelectorAll('#mob-staging-barcodes-tbody .mob-staging-piece-barcode')
+    );
+    const cleanedMobBarcodes = mobBarcodeInputs.map(inp => {
+        const c = (inp.value || '').replace(/\s+/g, '');
+        inp.value = c;
+        inp.style.borderColor = '';
+        return c;
+    });
+    while (cleanedMobBarcodes.length < newQty) cleanedMobBarcodes.push('');
+    if (cleanedMobBarcodes.length > newQty) cleanedMobBarcodes.length = newQty;
+
+    if (_isSingleItemJob() && _getBrandHasEan()) {
+        let missing = 0;
+        mobBarcodeInputs.forEach((inp, idx) => {
+            if (!cleanedMobBarcodes[idx]) {
+                inp.style.borderColor = 'var(--error)';
+                missing++;
+            }
+        });
+        if (missing > 0 || cleanedMobBarcodes.some(b => !b)) {
+            addMessage(`⚠️ Inserisci il codice Barcode / EAN per tutti i ${newQty} pezzi.`, 'error');
+            return;
+        }
+    }
+
+    const normalizedMobBarcodes = cleanedMobBarcodes.map(b => b || null);
+    const newBarcode = normalizedMobBarcodes.find(Boolean) || '';
     const newColors = colorsInput ? colorsInput.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : [];
     const newDesc = descInput ? descInput.value.trim() : '';
     const newExtDesc = extDescInput ? extDescInput.value.trim() : '';
@@ -1042,8 +1336,12 @@ function _handleMobileSave(e) {
         _enqueueUpdate('item', item.item_id, 'vendor_code', newVendor);
     }
 
-    if (newBarcode !== (item.barcode || '')) {
+    const prevBarcodesJson = JSON.stringify(item.barcodes || null);
+    const nextBarcodesJson = JSON.stringify(normalizedMobBarcodes);
+    if (nextBarcodesJson !== prevBarcodesJson || newBarcode !== (item.barcode || '')) {
+        item.barcodes = normalizedMobBarcodes;
         item.barcode = newBarcode;
+        _enqueueUpdate('item', item.item_id, 'barcodes', normalizedMobBarcodes);
         _enqueueUpdate('item', item.item_id, 'barcode', newBarcode);
     }
 
@@ -1491,6 +1789,28 @@ async function _handleRefresh() {
 }
 
 async function _handleConfirm() {
+    if (_isSingleItemJob() && _getBrandHasEan()) {
+        let hasMissingEan = false;
+        for (const it of (_stagingData?.items || [])) {
+            const qty = Math.max(0, parseInt(it.quantity ?? 1, 10) || 0);
+            if (qty <= 0) continue;
+            const bcs = _getItemBarcodesArray(it);
+            if (bcs.length < qty || bcs.slice(0, qty).some(b => !b || !String(b).trim())) {
+                hasMissingEan = true;
+                break;
+            }
+        }
+        if (hasMissingEan) {
+            document.querySelectorAll('.staging-piece-barcode-input').forEach(inp => {
+                if (!(inp.value || '').trim()) {
+                    inp.style.borderColor = 'var(--error)';
+                }
+            });
+            addMessage('⚠️ Inserisci il codice Barcode / EAN per tutti i pezzi prima di confermare.', 'error');
+            return;
+        }
+    }
+
     const btn = document.querySelector('.btn-confirm-import') || document.querySelector('.btn-apply-changes');
     if (btn) btn.disabled = true;
     try {

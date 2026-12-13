@@ -20,11 +20,13 @@ from pydantic import BaseModel, Field
 class BrandListItem(BaseModel):
     id: str
     name: str
+    has_ean: bool = True
 
 
 class BrandDetailItem(BaseModel):
     id: str
     name: str
+    has_ean: bool = True
     category_ids: List[str] = Field(default_factory=list)
     category_names: List[str] = Field(default_factory=list)
     blueprint_count: int = 0
@@ -34,11 +36,13 @@ class BrandDetailItem(BaseModel):
 
 class BrandCreateRequest(BaseModel):
     name: str = Field(..., min_length=1)
+    has_ean: bool = True
     category_ids: List[str] = Field(default_factory=list)
 
 
 class BrandUpdateRequest(BaseModel):
     name: Optional[str] = Field(None, min_length=1)
+    has_ean: Optional[bool] = None
     category_ids: Optional[List[str]] = None
 
 
@@ -117,6 +121,7 @@ class SearchResultItem(BaseModel):
     article_name: str
     brand_name: str
     brand_id: Optional[str] = None
+    has_ean: bool = True
     category_name: Optional[str] = None
     sub_category_name: Optional[str] = None
     description: Optional[str] = None
@@ -202,6 +207,7 @@ class CatalogUpdateRequest(BaseModel):
     vendor_code: Optional[str] = None
     barcode: Optional[str] = None
     articles: Optional[List[ArticleBarcodeUpdate]] = None
+    removed_article_ids: Optional[List[str]] = None
     color: Optional[str] = None
     new_color: Optional[str] = None
     colors: Optional[List[str]] = None

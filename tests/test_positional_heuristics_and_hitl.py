@@ -238,6 +238,7 @@ class TestFastPathAndLazyInduction:
             brand_id=str(brand.id),
             vendor_code="ARIA001BLK",
             article_name="Borsa Aria",
+            barcodes=["8001111111111", "8002222222222"],
             quantity=2,
             colors=["nero"],
         )
@@ -459,6 +460,7 @@ class TestHeuristicInductionAndHITL:
                     "vendor_code": "ABCDEF12678",
                     "normalized_vendor_code": "ABCDEF12678",
                     "barcode": "1234567890123",
+                    "barcodes": ["1234567890123", "1234567890123", "1234567890123"],
                     "quantity": 3,
                     "colors": ["rosso"],
                     "article_blueprint_id": "staged-bp-new",

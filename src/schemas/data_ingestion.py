@@ -22,6 +22,7 @@ class EnrichedItemSchema(BaseModel):
     vendor_code: Optional[NormalizedIdentifier] = None
     normalized_vendor_code: Optional[str] = None
     barcode: Optional[str] = None
+    barcodes: Optional[List[Optional[str]]] = None
     quantity: Optional[int] = None
     category: Optional[CategoryRefSchema] = None
     sub_category: Optional[CategoryRefSchema] = None
@@ -62,6 +63,7 @@ class ExtractedItemSchema(BaseModel):
     item_id: str
     vendor_code: Optional[NormalizedIdentifier] = None
     barcode: Optional[str] = None
+    barcodes: Optional[List[Optional[str]]] = None
     quantity: Optional[int] = None
     colors: Optional[NormalizedStringList] = None
     description: Optional[str] = None
@@ -73,6 +75,7 @@ class BlueprintItemSchema(BaseModel):
     item_id: str
     vendor_code: Optional[NormalizedIdentifier] = None
     barcode: Optional[str] = None
+    barcodes: Optional[List[Optional[str]]] = None
     quantity: Optional[int] = None
     colors: Optional[NormalizedStringList] = None
     article_blueprint_id: str
@@ -87,6 +90,7 @@ class SingleItemIngestionRequest(BaseModel):
     vendor_code: NormalizedIdentifier = Field(..., description="Vendor code or model")
     article_name: Optional[str] = Field(default=None, description="Article name or description")
     barcode: Optional[str] = Field(default=None, description="Barcode or EAN")
+    barcodes: Optional[List[Optional[str]]] = Field(default=None, description="Per-piece barcodes/EANs (length == quantity)")
     quantity: Optional[int] = Field(default=1, description="Item quantity")
     colors: NormalizedStringList = Field(..., description="Article colors hint for web search")
     typo_warning_confirmed: bool = Field(default=False, description="Se True, bypassa il guardrail anti-typo dello Stadio 3 dopo conferma esplicita dell'utente")
@@ -106,6 +110,36 @@ class SingleItemIngestionRequest(BaseModel):
             cleaned = "".join(v.split())
             return cleaned or None
         return v
+
+    @field_validator("barcodes", mode="before")
+    @classmethod
+    def clean_barcodes_list(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, list):
+            cleaned_list: List[Optional[str]] = []
+            for elem in v:
+                if elem is None:
+                    cleaned_list.append(None)
+                else:
+                    c = "".join(str(elem).split())
+                    cleaned_list.append(c or None)
+            return cleaned_list
+        return v
+
+    @model_validator(mode="after")
+    def sync_barcode_and_barcodes(self) -> "SingleItemIngestionRequest":
+        qty = self.quantity if (self.quantity is not None and self.quantity > 0) else 1
+        self.quantity = qty
+        if self.barcodes is not None:
+            first_non_empty = next((b for b in self.barcodes if b), None)
+            if first_non_empty and not self.barcode:
+                self.barcode = first_non_empty
+            elif first_non_empty:
+                self.barcode = first_non_empty
+        elif self.barcode and qty == 1:
+            self.barcodes = [self.barcode]
+        return self
 
 
 # ---------------------------------------------------------------------------

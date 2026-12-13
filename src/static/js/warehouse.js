@@ -11,6 +11,7 @@ import {
 } from './blueprint_revision.js';
 
 let _controlsBound = false;
+let _initialUrlQueryApplied = false;
 let _editingItem = null;
 let _deletingItem = null;
 let _isDeletingArticle = false;
@@ -43,6 +44,26 @@ export async function initWarehouse() {
             });
         }
         _controlsBound = true;
+    }
+
+    if (!_initialUrlQueryApplied) {
+        _initialUrlQueryApplied = true;
+        const urlParams = new URLSearchParams(window.location.search);
+        const initialQuery = (urlParams.get('q') || '').trim();
+        if (initialQuery) {
+            const searchInput = document.getElementById('warehouse-search-input');
+            const clearBtn = document.getElementById('warehouse-search-clear');
+            const stockToggle = document.getElementById('warehouse-stock-toggle');
+            if (searchInput) {
+                searchInput.value = initialQuery;
+            }
+            if (clearBtn) {
+                clearBtn.style.display = 'inline-flex';
+            }
+            if (stockToggle) {
+                stockToggle.checked = false;
+            }
+        }
     }
 
     await _refreshWarehouseView();
@@ -885,19 +906,45 @@ function _buildBarcodeDisplayHtml(item) {
     return `<span>${_esc(distinctBarcodes[0])}</span>${badgeHtml}`;
 }
 
+function _resolveItemHasEan(item) {
+    if (typeof item?.has_ean === 'boolean') {
+        return item.has_ean;
+    }
+    const brandId = item?.brand_id;
+    const brandName = (item?.brand_name || '').trim().toLowerCase();
+    const brands = window.__LTDB_BRANDS__ || [];
+    const match = brands.find(b =>
+        (brandId && String(b.id) === String(brandId)) ||
+        (brandName && (b.name || '').trim().toLowerCase() === brandName)
+    );
+    return match ? match.has_ean !== false : true;
+}
+
 /**
  * Shared tabular barcode controller for both desktop edit modal and mobile edit panel.
- * Increasing quantity adds new empty barcode rows; decreasing quantity only trims unsaved
- * newly added rows and never deletes already-registered barcodes.
+ * Supports explicit per-piece removal (`✕`), voluntary "Applica a tutte le righe" button,
+ * zero auto-prefill on quantity increase, and defensive toast guard when trying to decrease
+ * quantity numerically on a variant with multiple distinct EANs.
  */
-function _createBarcodeTableController({ tbodyId, emptyId, countBadgeId, qtyInputId, withScanBtn = false }) {
+function _createBarcodeTableController({
+    tbodyId,
+    emptyId,
+    countBadgeId,
+    qtyInputId,
+    applyAllBtnId,
+    labelId,
+    withScanBtn = false,
+}) {
     let initialPieces = [];
+    let removedArticleIds = new Set();
 
     const _getEls = () => ({
         tbody: document.getElementById(tbodyId),
         emptyEl: document.getElementById(emptyId),
         badgeEl: document.getElementById(countBadgeId),
         qtyEl: document.getElementById(qtyInputId),
+        applyAllBtn: applyAllBtnId ? document.getElementById(applyAllBtnId) : null,
+        labelEl: labelId ? document.getElementById(labelId) : null,
     });
 
     const _readCurrentRows = (tbody) => {
@@ -913,12 +960,15 @@ function _createBarcodeTableController({ tbodyId, emptyId, countBadgeId, qtyInpu
     };
 
     const _renderRows = (rows) => {
-        const { tbody, emptyEl, badgeEl } = _getEls();
+        const { tbody, emptyEl, badgeEl, qtyEl, applyAllBtn } = _getEls();
         if (!tbody) return;
 
         const table = tbody.closest('table');
         if (badgeEl) {
-            badgeEl.textContent = `${rows.length} barcode`;
+            badgeEl.textContent = rows.length === 1 ? '1 pezzo' : `${rows.length} pezzi`;
+        }
+        if (applyAllBtn) {
+            applyAllBtn.style.display = rows.length > 1 ? 'inline-flex' : 'none';
         }
 
         if (rows.length === 0) {
@@ -946,8 +996,36 @@ function _createBarcodeTableController({ tbodyId, emptyId, countBadgeId, qtyInpu
                         <span class="material-symbols-rounded" style="font-size: 16px;">photo_camera</span>
                     </button>
                 </td>` : ''}
+                <td style="text-align: center; width: 38px;">
+                    <button type="button" class="action-btn action-btn--delete btn-remove-piece-row" data-row-index="${idx}" title="Rimuovi questo specifico pezzo dallo stock" style="padding: 4px 6px; font-size: 13px; line-height: 1;">
+                        ✕
+                    </button>
+                </td>
             </tr>
         `).join('');
+
+        tbody.querySelectorAll('.edit-piece-barcode').forEach(inp => {
+            inp.addEventListener('input', () => {
+                inp.style.borderColor = '';
+            });
+        });
+
+        tbody.querySelectorAll('.btn-remove-piece-row').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                const rowIndex = parseInt(btn.dataset.rowIndex, 10);
+                const currentRows = _readCurrentRows(tbody);
+                if (isNaN(rowIndex) || rowIndex < 0 || rowIndex >= currentRows.length) return;
+                const [removed] = currentRows.splice(rowIndex, 1);
+                if (removed && removed.id) {
+                    removedArticleIds.add(removed.id);
+                }
+                if (qtyEl) {
+                    qtyEl.value = String(currentRows.length);
+                }
+                _renderRows(currentRows);
+            });
+        });
 
         if (withScanBtn) {
             tbody.querySelectorAll('.btn-scan-piece-barcode').forEach(btn => {
@@ -966,31 +1044,50 @@ function _createBarcodeTableController({ tbodyId, emptyId, countBadgeId, qtyInpu
     };
 
     const _syncToQty = (targetQty) => {
-        const { tbody } = _getEls();
+        const { tbody, qtyEl } = _getEls();
         const clamped = Math.max(0, Math.min(500, isNaN(targetQty) ? 0 : targetQty));
         const rows = _readCurrentRows(tbody);
 
+        // Increasing quantity always appends empty "Nuovo" rows (zero auto-prefill)
         while (rows.length < clamped) {
-            const idx = rows.length;
-            if (idx < initialPieces.length) {
-                rows.push({
-                    id: initialPieces[idx].id || '',
-                    barcode: initialPieces[idx].barcode || '',
-                    isNew: !initialPieces[idx].id,
-                });
-            } else {
-                rows.push({ id: '', barcode: '', isNew: true });
-            }
+            rows.push({ id: '', barcode: '', isNew: true });
         }
-        // Only remove unsaved newly added rows (!r.id) when quantity decreases;
-        // already-registered barcode rows (r.id present) must never be deleted.
+
+        // First trim any unsaved newly added rows (!rows[rows.length - 1].id)
         while (rows.length > clamped && rows.length > 0 && !rows[rows.length - 1].id) {
             rows.pop();
         }
+
+        // If quantity decrease still requires removing existing registered pieces:
+        if (rows.length > clamped) {
+            const distinctExistingBarcodes = new Set(
+                rows
+                    .filter(r => r.id && (r.barcode || '').trim())
+                    .map(r => r.barcode.trim())
+            );
+            if (distinctExistingBarcodes.size > 1) {
+                if (qtyEl) {
+                    qtyEl.value = String(rows.length);
+                }
+                _showToast(
+                    'Articolo con più barcode distinti: usa il tasto ✕ sulla singola riga per rimuovere il pezzo specifico.',
+                    'error'
+                );
+                _renderRows(rows);
+                return;
+            }
+            while (rows.length > clamped && rows.length > 0) {
+                const popped = rows.pop();
+                if (popped && popped.id) {
+                    removedArticleIds.add(popped.id);
+                }
+            }
+        }
+
         _renderRows(rows);
     };
 
-    const { qtyEl } = _getEls();
+    const { qtyEl, applyAllBtn } = _getEls();
     if (qtyEl) {
         const onQtyChange = () => {
             const val = parseInt(qtyEl.value, 10);
@@ -1000,8 +1097,37 @@ function _createBarcodeTableController({ tbodyId, emptyId, countBadgeId, qtyInpu
         qtyEl.addEventListener('change', onQtyChange);
     }
 
+    if (applyAllBtn) {
+        applyAllBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            const { tbody } = _getEls();
+            const currentRows = _readCurrentRows(tbody);
+            const sourceBc = currentRows
+                .map(r => (r.barcode || '').replace(/\s+/g, ''))
+                .find(Boolean) || '';
+            if (!sourceBc) {
+                _showToast('Inserisci prima un barcode in almeno una riga per copiarlo su tutte.', 'error');
+                return;
+            }
+            currentRows.forEach(r => {
+                r.barcode = sourceBc;
+            });
+            _renderRows(currentRows);
+            _showToast('Barcode applicato a tutte le righe.');
+        });
+    }
+
     return {
         populate(item) {
+            removedArticleIds = new Set();
+            const brandHasEan = _resolveItemHasEan(item);
+            const { labelEl } = _getEls();
+            if (labelEl) {
+                labelEl.textContent = brandHasEan
+                    ? 'Barcode Pezzi in Stock (EAN) *'
+                    : 'Barcode Pezzi in Stock (EAN)';
+            }
+
             const stockQty = Math.max(0, parseInt(item.stock ?? 0, 10) || 0);
             if (Array.isArray(item.articles) && item.articles.length > 0) {
                 initialPieces = item.articles.map(a => ({
@@ -1035,13 +1161,35 @@ function _createBarcodeTableController({ tbodyId, emptyId, countBadgeId, qtyInpu
         },
         collectUpdates() {
             const { tbody } = _getEls();
-            return _readCurrentRows(tbody).map(r => ({
-                id: r.id || null,
-                barcode: (r.barcode || '').trim() || null,
-            }));
+            if (!tbody) return [];
+            return Array.from(tbody.querySelectorAll('.edit-barcode-row')).map(row => {
+                const inp = row.querySelector('.edit-piece-barcode');
+                const cleaned = inp ? (inp.value || '').replace(/\s+/g, '') : '';
+                if (inp) {
+                    inp.value = cleaned;
+                    inp.style.borderColor = '';
+                }
+                return {
+                    id: row.dataset.articleId || null,
+                    barcode: cleaned || null,
+                };
+            });
+        },
+        getRemovedArticleIds() {
+            return Array.from(removedArticleIds);
+        },
+        highlightEmptyInputs() {
+            const { tbody } = _getEls();
+            if (!tbody) return;
+            tbody.querySelectorAll('.edit-piece-barcode').forEach(inp => {
+                if (!(inp.value || '').trim()) {
+                    inp.style.borderColor = 'var(--error)';
+                }
+            });
         },
         reset() {
             initialPieces = [];
+            removedArticleIds = new Set();
             _renderRows([]);
         },
     };
@@ -1057,6 +1205,8 @@ function _getDesktopBarcodeController() {
             emptyId: 'edit-barcodes-empty',
             countBadgeId: 'edit-barcode-count-badge',
             qtyInputId: 'edit-article-qty',
+            applyAllBtnId: 'btn-edit-apply-all-barcodes',
+            labelId: 'edit-barcode-section-label',
             withScanBtn: false,
         });
     }
@@ -1070,6 +1220,8 @@ function _getMobileBarcodeController() {
             emptyId: 'mob-barcodes-empty',
             countBadgeId: 'mob-barcode-count-badge',
             qtyInputId: 'mob-art-qty',
+            applyAllBtnId: 'btn-mob-apply-all-barcodes',
+            labelId: 'mob-barcode-section-label',
             withScanBtn: true,
         });
     }
@@ -1487,7 +1639,9 @@ async function _handleSaveEditArticle(e) {
     const articleName = inputName ? inputName.value.trim() : '';
     const newColor = inputColor ? inputColor.value.trim() : '';
     const vendorCode = inputVendorCode ? inputVendorCode.value.trim() : '';
-    const articlesUpdate = _getDesktopBarcodeController().collectUpdates();
+    const desktopCtrl = _getDesktopBarcodeController();
+    const articlesUpdate = desktopCtrl.collectUpdates();
+    const removedArticleIds = desktopCtrl.getRemovedArticleIds();
     const barcode = articlesUpdate.find(a => a.barcode)?.barcode || '';
     const description = inputDesc ? inputDesc.value.trim() : '';
     const extendedDescription = inputExtDesc ? inputExtDesc.value.trim() : '';
@@ -1518,6 +1672,15 @@ async function _handleSaveEditArticle(e) {
         return;
     }
 
+    const brandHasEan = _resolveItemHasEan(_editingItem);
+    if (brandHasEan && newQty > 0) {
+        if (articlesUpdate.length < newQty || articlesUpdate.slice(0, newQty).some(a => !a.barcode)) {
+            desktopCtrl.highlightEmptyInputs();
+            _showToast('Tutti i pezzi in stock devono avere un codice Barcode / EAN compilato per questo brand.', 'error');
+            return;
+        }
+    }
+
     if (newQty === 0 && (_editingItem.stock ?? 0) > 0) {
         const confirmed = await confirmZeroStock();
         if (!confirmed) return;
@@ -1533,6 +1696,7 @@ async function _handleSaveEditArticle(e) {
         vendor_code: vendorCode,
         barcode: barcode,
         articles: articlesUpdate,
+        removed_article_ids: removedArticleIds,
         color: color,
         new_color: newColor,
         quantity: newQty,
@@ -1764,7 +1928,9 @@ async function _handleSaveArticleMobile(e) {
     const articleName = nameInput ? nameInput.value.trim() : '';
     const newColor = colorInput ? colorInput.value.trim() : '';
     const vendorCode = vendorInput ? vendorInput.value.trim() : '';
-    const articlesUpdate = _getMobileBarcodeController().collectUpdates();
+    const mobileCtrl = _getMobileBarcodeController();
+    const articlesUpdate = mobileCtrl.collectUpdates();
+    const removedArticleIds = mobileCtrl.getRemovedArticleIds();
     const barcode = articlesUpdate.find(a => a.barcode)?.barcode || '';
     const description = descInput ? descInput.value.trim() : '';
     const extendedDescription = extDescInput ? extDescInput.value.trim() : '';
@@ -1795,6 +1961,15 @@ async function _handleSaveArticleMobile(e) {
         return;
     }
 
+    const brandHasEan = _resolveItemHasEan(_currentMobileArticle);
+    if (brandHasEan && newQty > 0) {
+        if (articlesUpdate.length < newQty || articlesUpdate.slice(0, newQty).some(a => !a.barcode)) {
+            mobileCtrl.highlightEmptyInputs();
+            _showToast('Tutti i pezzi in stock devono avere un codice Barcode / EAN compilato per questo brand.', 'error');
+            return;
+        }
+    }
+
     if (newQty === 0 && (_currentMobileArticle.stock ?? 0) > 0) {
         const confirmed = await confirmZeroStock();
         if (!confirmed) return;
@@ -1810,6 +1985,7 @@ async function _handleSaveArticleMobile(e) {
         vendor_code: vendorCode,
         barcode: barcode,
         articles: articlesUpdate,
+        removed_article_ids: removedArticleIds,
         color: color,
         new_color: newColor,
         quantity: newQty,

@@ -1240,8 +1240,9 @@ def ingest_pushed_sales(
                 changed = True
                 price_changed = True
                 item_changed = True
-            old_code_norm = (existing_record.raw_article_code or "").strip() or None
-            new_code_norm = (item.raw_article_code or "").strip() or None
+            from src.utils.article_code_normalizer import normalize_excel_article_code
+            old_code_norm = normalize_excel_article_code(existing_record.raw_article_code)
+            new_code_norm = normalize_excel_article_code(item.raw_article_code)
             # Only ingest non-empty article codes from Excel; blank Excel Col N must not wipe UI-entered codes
             if new_code_norm and old_code_norm != new_code_norm:
                 existing_record.raw_article_code = new_code_norm
@@ -1270,6 +1271,7 @@ def ingest_pushed_sales(
                 db.add(existing_record)
                 sales_to_update.append(existing_record)
         else:
+            from src.utils.article_code_normalizer import normalize_excel_article_code
             newly_inserted_row_indexes.add(row_idx)
             sale_in = ExcelSaleCreate(
                 date=target_date,
@@ -1279,7 +1281,7 @@ def ingest_pushed_sales(
                 starting_price=starting_price_val if status != ExcelSaleStatus.UNPROCESSABLE else None,
                 selling_price=selling_price_val if status != ExcelSaleStatus.UNPROCESSABLE else None,
                 is_exchange=is_exchange_val,
-                raw_article_code=item.raw_article_code,
+                raw_article_code=normalize_excel_article_code(item.raw_article_code),
             )
             sales_to_insert.append(sale_in)
 
@@ -1513,7 +1515,8 @@ def ingest_daily_sales(db: Session, file_path: str, target_date: date) -> List[s
         if code_col_idx is not None and code_col_idx < len(row):
             val_code = row[code_col_idx].value
             if val_code is not None:
-                raw_article_code = str(val_code).strip()
+                from src.utils.article_code_normalizer import normalize_excel_article_code
+                raw_article_code = normalize_excel_article_code(str(val_code))
 
         existing_record = existing_by_row.get(row_idx)
         if existing_record:
@@ -1974,62 +1977,174 @@ def _resolve_article_photo_url(db: Session, article: Any) -> Optional[str]:
     return f"/api/v1/ingestion/photos/{photo.id}" if photo else None
 
 
+def _normalize_article_colors(colors: Optional[List[str]]) -> tuple:
+    """Normalizes an article's color list into a canonical comparable tuple."""
+    if not colors:
+        return ()
+    return tuple(sorted(str(c).strip().lower() for c in colors if str(c).strip()))
+
+
+def _resolve_variant_articles(
+    db: Session,
+    seed_articles: List[Any],
+) -> List[Any]:
+    """
+    Finds all physical WMS Article rows belonging to the exact same color variant(s)
+    `(article_blueprint_id, normalized_colors)` as the given seed article(s),
+    including pieces with different EANs/barcodes while excluding other color variants.
+    """
+    from src.models.wms import Article
+
+    if not seed_articles:
+        return []
+
+    target_keys = set()
+    blueprint_ids = set()
+    for art in seed_articles:
+        if getattr(art, "article_blueprint_id", None):
+            bp_id = str(art.article_blueprint_id)
+            blueprint_ids.add(bp_id)
+            target_keys.add((bp_id, _normalize_article_colors(art.colors)))
+
+    by_id: Dict[str, Any] = {}
+    ordered: List[Any] = []
+
+    if blueprint_ids:
+        candidates = (
+            db.query(Article)
+            .filter(Article.article_blueprint_id.in_(list(blueprint_ids)))
+            .order_by(Article.created_at.asc())
+            .all()
+        )
+        for cand in candidates:
+            key = (str(cand.article_blueprint_id), _normalize_article_colors(cand.colors))
+            if key in target_keys:
+                cid = str(cand.id)
+                if cid not in by_id:
+                    by_id[cid] = cand
+                    ordered.append(cand)
+
+    for art in seed_articles:
+        aid = str(art.id)
+        if aid not in by_id:
+            by_id[aid] = art
+            ordered.append(art)
+
+    return ordered
+
+
 def _resolve_sibling_articles(
     db: Session,
     primary_article: Optional[Any],
     raw_article_code: Optional[str],
 ) -> List[Any]:
     """
-    Finds all physical WMS Article rows representing the exact same product/variant
-    (by barcode/supplier_code when available, falling back to blueprint_id + colors).
+    Finds all physical WMS Article rows representing the exact same color variant
+    of the product (by blueprint_id + normalized colors, falling back to code lookup).
     """
-    from src.models.wms import Article
-
     clean_code = (raw_article_code or "").strip()
-    siblings: List[Any] = []
-    if clean_code:
-        siblings = wms_repo.get_articles_by_code(db, clean_code)
+    seeds: List[Any] = []
+    if primary_article is not None:
+        seeds.append(primary_article)
+    elif clean_code:
+        seeds = wms_repo.get_articles_by_code(db, clean_code)
 
-    if not siblings and primary_article is not None:
-        fallback_code = (primary_article.ean or primary_article.supplier_code or "").strip()
-        if fallback_code:
-            siblings = wms_repo.get_articles_by_code(db, fallback_code)
-
-    if not siblings and primary_article is not None:
-        bp_siblings = (
-            db.query(Article)
-            .filter(Article.article_blueprint_id == primary_article.article_blueprint_id)
-            .order_by(Article.created_at.asc())
-            .all()
-        )
-        primary_colors = sorted(c.lower() for c in (primary_article.colors or []))
-        if primary_colors:
-            siblings = [
-                a for a in bp_siblings
-                if sorted(c.lower() for c in (a.colors or [])) == primary_colors
-            ]
-        else:
-            siblings = bp_siblings
-
-    if primary_article is not None and all(str(a.id) != str(primary_article.id) for a in siblings):
-        siblings.append(primary_article)
-
-    return siblings
+    return _resolve_variant_articles(db, seeds)
 
 
-def _build_article_movements_timeline(db: Session, sibling_articles: List[Any]) -> List[Dict[str, Any]]:
+def _analyze_variant_eans(
+    variant_articles: List[Any],
+    target_article_ids: set,
+    clean_code: Optional[str] = None,
+) -> tuple:
     """
-    Aggregates inbound/sale/return warehouse movements across all sibling physical units
-    of the same article, grouped by (date, event_type) in chronological order.
+    Determines whether a color variant has multiple distinct EANs (or mixed EAN/no-EAN)
+    and produces a per-EAN stock/status breakdown sorted with the searched barcode first.
+    """
+    from src.models.wms import ArticleStatus
+
+    def _clean_ean(art: Any) -> Optional[str]:
+        raw = getattr(art, "ean", None)
+        if raw is None:
+            return None
+        stripped = str(raw).strip()
+        return stripped or None
+
+    distinct_non_empty_eans = {e for e in (_clean_ean(a) for a in variant_articles) if e}
+    has_missing_ean = any(_clean_ean(a) is None for a in variant_articles)
+    is_multi_ean = len(distinct_non_empty_eans) > 1 or (
+        len(distinct_non_empty_eans) == 1 and has_missing_ean
+    )
+
+    clean_code_norm = (clean_code or "").strip() or None
+    buckets: Dict[Optional[str], Dict[str, Any]] = {}
+    target_eans: set = set()
+
+    for art in variant_articles:
+        ean_val = _clean_ean(art)
+        if ean_val not in buckets:
+            buckets[ean_val] = {
+                "ean": ean_val,
+                "is_target_code": False,
+                "available": 0,
+                "sold": 0,
+                "unavailable": 0,
+                "lost": 0,
+                "total": 0,
+            }
+        bucket = buckets[ean_val]
+        bucket["total"] += 1
+        if art.status == ArticleStatus.AVAILABLE:
+            bucket["available"] += 1
+        elif art.status == ArticleStatus.SOLD:
+            bucket["sold"] += 1
+        elif art.status == ArticleStatus.UNAVAILABLE:
+            bucket["unavailable"] += 1
+        elif art.status == ArticleStatus.LOST:
+            bucket["lost"] += 1
+
+        if str(art.id) in target_article_ids or (clean_code_norm and ean_val == clean_code_norm):
+            bucket["is_target_code"] = True
+            target_eans.add(ean_val)
+
+    breakdown = list(buckets.values())
+    breakdown.sort(
+        key=lambda item: (
+            0 if item["is_target_code"] else 1,
+            -item["available"],
+            item["ean"] or "\uffff",
+        )
+    )
+    return is_multi_ean, breakdown, target_eans
+
+
+def _build_article_movements_timeline(
+    db: Session,
+    sibling_articles: List[Any],
+    *,
+    include_ean: bool = False,
+    target_eans: Optional[set] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Aggregates inbound/sale/return/manual_unload/manual_reactivation warehouse movements
+    across all physical units of the same color variant in chronological order.
+    When `include_ean=True` (multi-EAN variants), rows are additionally grouped by EAN
+    and annotated with `ean` and `is_target_code`.
     """
     from collections import defaultdict
     from sqlalchemy.orm import joinedload
-    from src.models.wms import ArticleMovement
+    from src.models.wms import ArticleMovement, ArticleStatus
 
     if not sibling_articles:
         return []
 
     article_ids = [str(a.id) for a in sibling_articles]
+    article_ean_by_id: Dict[str, Optional[str]] = {
+        str(a.id): (str(a.ean).strip() or None) if getattr(a, "ean", None) is not None else None
+        for a in sibling_articles
+    }
+    target_eans_set = target_eans or set()
+
     movements = (
         db.query(ArticleMovement)
         .options(joinedload(ArticleMovement.reason))
@@ -2040,6 +2155,7 @@ def _build_article_movements_timeline(db: Session, sibling_articles: List[Any]) 
 
     counts: Dict[tuple, int] = defaultdict(int)
     articles_with_inbound = set()
+    articles_with_manual_unload = set()
 
     for mov in movements:
         reason_code = (mov.reason.code if mov.reason else "").upper()
@@ -2049,14 +2165,26 @@ def _build_article_movements_timeline(db: Session, sibling_articles: List[Any]) 
             if getattr(mov, "created_at", None) is not None
             else date.today().isoformat()
         )
+        aid = str(mov.article_id)
 
-        if reason_code == "INGESTION" or (reason_sign > 0 and "RETURN" not in reason_code):
+        if reason_code == "INGESTION":
             event_type = "INBOUND"
             label = "Inserimento"
-            articles_with_inbound.add(str(mov.article_id))
-        elif "RETURN" in reason_code or reason_sign > 0:
+            articles_with_inbound.add(aid)
+        elif reason_code == "MANUAL_UNLOAD":
+            event_type = "MANUAL_UNLOAD"
+            label = "Scarico manuale"
+            articles_with_manual_unload.add(aid)
+        elif reason_code == "MANUAL_REACTIVATION":
+            event_type = "MANUAL_REACTIVATION"
+            label = "Ripristino manuale"
+        elif "RETURN" in reason_code:
             event_type = "RETURN"
             label = "Reso"
+        elif reason_sign > 0:
+            event_type = "INBOUND"
+            label = "Inserimento"
+            articles_with_inbound.add(aid)
         elif reason_sign < 0 or "SALE" in reason_code:
             event_type = "SALE"
             label = "Vendita"
@@ -2064,39 +2192,97 @@ def _build_article_movements_timeline(db: Session, sibling_articles: List[Any]) 
             event_type = "OTHER"
             label = reason_code or "Movimento"
 
-        counts[(mov_date, event_type, label)] += 1
+        if include_ean:
+            counts[(mov_date, event_type, label, article_ean_by_id.get(aid))] += 1
+        else:
+            counts[(mov_date, event_type, label)] += 1
 
-    # Fallback: if a physical unit was seeded/created without an explicit INGESTION movement,
+    # Fallback 1: if a physical unit was seeded/created without an explicit INGESTION movement,
     # synthesize its inbound event from batch.document_date or article.created_at.
     for art in sibling_articles:
-        if str(art.id) not in articles_with_inbound:
+        aid = str(art.id)
+        if aid not in articles_with_inbound:
             if getattr(art, "batch", None) is not None and getattr(art.batch, "document_date", None):
                 in_date = art.batch.document_date.isoformat()
             elif getattr(art, "created_at", None) is not None:
                 in_date = art.created_at.date().isoformat()
             else:
                 in_date = date.today().isoformat()
-            counts[(in_date, "INBOUND", "Inserimento")] += 1
+            if include_ean:
+                counts[(in_date, "INBOUND", "Inserimento", article_ean_by_id.get(aid))] += 1
+            else:
+                counts[(in_date, "INBOUND", "Inserimento")] += 1
 
-    order_priority = {"INBOUND": 0, "SALE": 1, "RETURN": 2, "OTHER": 3}
-    timeline = [
-        {
-            "date": event_date,
-            "event_type": event_type,
-            "label": label,
-            "quantity": qty,
-        }
-        for (event_date, event_type, label), qty in counts.items()
-    ]
-    timeline.sort(key=lambda item: (item["date"], order_priority.get(item["event_type"], 9)))
+        # Fallback 2: historical UNAVAILABLE pieces deactivated before MANUAL_UNLOAD tracking existed.
+        if art.status == ArticleStatus.UNAVAILABLE and aid not in articles_with_manual_unload:
+            if getattr(art, "updated_at", None) is not None:
+                unload_date = art.updated_at.date().isoformat()
+            elif getattr(art, "created_at", None) is not None:
+                unload_date = art.created_at.date().isoformat()
+            else:
+                unload_date = date.today().isoformat()
+            if include_ean:
+                counts[(unload_date, "MANUAL_UNLOAD", "Scarico manuale", article_ean_by_id.get(aid))] += 1
+            else:
+                counts[(unload_date, "MANUAL_UNLOAD", "Scarico manuale")] += 1
+
+    order_priority = {
+        "INBOUND": 0,
+        "MANUAL_REACTIVATION": 1,
+        "SALE": 2,
+        "RETURN": 3,
+        "MANUAL_UNLOAD": 4,
+        "OTHER": 5,
+    }
+    timeline: List[Dict[str, Any]] = []
+    if include_ean:
+        for (event_date, event_type, label, piece_ean), qty in counts.items():
+            timeline.append({
+                "date": event_date,
+                "event_type": event_type,
+                "label": label,
+                "quantity": qty,
+                "ean": piece_ean,
+                "is_target_code": piece_ean in target_eans_set,
+            })
+        timeline.sort(
+            key=lambda item: (
+                item["date"],
+                order_priority.get(item["event_type"], 9),
+                0 if item["is_target_code"] else 1,
+                item["ean"] or "\uffff",
+            )
+        )
+    else:
+        for (event_date, event_type, label), qty in counts.items():
+            timeline.append({
+                "date": event_date,
+                "event_type": event_type,
+                "label": label,
+                "quantity": qty,
+            })
+        timeline.sort(key=lambda item: (item["date"], order_priority.get(item["event_type"], 9)))
     return timeline
+
+
+def _compute_status_breakdown(articles: List[Any]) -> Dict[str, int]:
+    from src.models.wms import ArticleStatus
+
+    return {
+        "available": sum(1 for a in articles if a.status == ArticleStatus.AVAILABLE),
+        "sold": sum(1 for a in articles if a.status == ArticleStatus.SOLD),
+        "unavailable": sum(1 for a in articles if a.status == ArticleStatus.UNAVAILABLE),
+        "lost": sum(1 for a in articles if a.status == ArticleStatus.LOST),
+    }
 
 
 def get_sale_detail(db: Session, sale_id: str) -> Dict[str, Any]:
     """
-    Returns detailed stock & aggregated movement timeline for a sale row in the right panel:
-    - RECONCILED: article found & associated (with residual inventory & sibling timeline)
+    Returns detailed stock, diagnostic mismatch reason & full color-variant movement timeline
+    for a sale row in the right panel:
+    - RECONCILED: article found & associated (with variant inventory & full variant timeline)
     - OUT_OF_STOCK: ORPHAN sale whose barcode exists in WMS but has 0 compatible stock
+                    (differentiating MANUALLY_UNLOADED, ALREADY_SOLD, LOST, NO_SOLD_FOR_RETURN)
     - NOT_FOUND: ORPHAN sale whose barcode does not exist in WMS
     - NO_CODE: ORPHAN/UNPROCESSABLE sale with no article code
     """
@@ -2114,49 +2300,180 @@ def get_sale_detail(db: Session, sale_id: str) -> Dict[str, Any]:
         if not blueprint:
             raise ValueError("Blueprint not found")
 
-        siblings = _resolve_sibling_articles(db, sale.article, clean_code)
-        inventory = sum(1 for a in siblings if a.status == ArticleStatus.AVAILABLE)
-        timeline = _build_article_movements_timeline(db, siblings)
+        variant_articles = _resolve_variant_articles(db, [sale.article])
+        sale_ean = (sale.article.ean or "").strip() or None
+        if clean_code:
+            matched_by_code = wms_repo.get_articles_by_code(db, clean_code)
+            variant_id_set = {str(a.id) for a in variant_articles}
+            matched_articles = [a for a in matched_by_code if str(a.id) in variant_id_set]
+            if all(str(a.id) != str(sale.article.id) for a in matched_articles):
+                matched_articles.append(sale.article)
+        elif sale_ean:
+            matched_articles = [
+                a for a in variant_articles
+                if (a.ean or "").strip() == sale_ean
+            ]
+        else:
+            matched_articles = list(variant_articles)
+
+        matched_ids = {str(a.id) for a in matched_articles}
+        code_breakdown = _compute_status_breakdown(matched_articles)
+        variant_inventory = sum(1 for a in variant_articles if a.status == ArticleStatus.AVAILABLE)
+        other_variant_available = sum(
+            1 for a in variant_articles
+            if str(a.id) not in matched_ids and a.status == ArticleStatus.AVAILABLE
+        )
+        is_multi_ean, ean_breakdown, target_eans = _analyze_variant_eans(
+            variant_articles, matched_ids, clean_code or sale_ean
+        )
+        timeline = _build_article_movements_timeline(
+            db,
+            variant_articles,
+            include_ean=is_multi_ean,
+            target_eans=target_eans,
+        )
+        supplier_code = (
+            sale.article.supplier_code
+            or next((a.supplier_code for a in variant_articles if a.supplier_code), None)
+        )
 
         return {
             "detail_status": "RECONCILED",
             "article_name": blueprint.article_name,
             "photo_url": _resolve_article_photo_url(db, sale.article),
-            "inventory": inventory,
-            "total_units": len(siblings),
+            "inventory": variant_inventory,
+            "code_inventory": code_breakdown["available"],
+            "variant_inventory": variant_inventory,
+            "other_variant_available_count": other_variant_available,
+            "total_units": len(variant_articles),
             "blueprint_id": blueprint.id,
+            "supplier_code": supplier_code,
             "colors": sale.article.colors or [],
             "is_exchange": bool(sale.is_exchange),
             "raw_article_code": clean_code or sale.article.ean or sale.article.supplier_code,
+            "is_multi_ean": is_multi_ean,
+            "code_status_breakdown": code_breakdown,
+            "ean_breakdown": ean_breakdown,
             "movements_timeline": timeline,
+            "mismatch_reason_code": None,
             "not_associated_reason": None,
+            "guidance_message": None,
         }
 
     # Case 2 & 3: ORPHAN sale with a raw_article_code
     if clean_code:
-        siblings = wms_repo.get_articles_by_code(db, clean_code)
-        if siblings:
-            primary = siblings[0]
+        matched_articles = wms_repo.get_articles_by_code(db, clean_code)
+        if matched_articles:
+            primary = matched_articles[0]
             blueprint = primary.blueprint
-            inventory = sum(1 for a in siblings if a.status == ArticleStatus.AVAILABLE)
-            timeline = _build_article_movements_timeline(db, siblings)
-            reason_msg = (
-                "Articolo non associato: nessun pezzo venduto disponibile per il reso"
-                if sale.is_exchange
-                else "Articolo non associato perché non presente in magazzino (esaurito)"
+            variant_articles = _resolve_variant_articles(db, matched_articles)
+            matched_ids = {str(a.id) for a in matched_articles}
+
+            code_breakdown = _compute_status_breakdown(matched_articles)
+            code_inventory = code_breakdown["available"]
+            variant_inventory = sum(1 for a in variant_articles if a.status == ArticleStatus.AVAILABLE)
+            other_variant_available = sum(
+                1 for a in variant_articles
+                if str(a.id) not in matched_ids and a.status == ArticleStatus.AVAILABLE
             )
+            is_multi_ean, ean_breakdown, target_eans = _analyze_variant_eans(
+                variant_articles, matched_ids, clean_code
+            )
+            timeline = _build_article_movements_timeline(
+                db,
+                variant_articles,
+                include_ean=is_multi_ean,
+                target_eans=target_eans,
+            )
+            supplier_code = (
+                primary.supplier_code
+                or next((a.supplier_code for a in variant_articles if a.supplier_code), None)
+            )
+
+            other_stock_sentence = ""
+            if other_variant_available == 1:
+                other_stock_sentence = (
+                    " In magazzino risulta comunque ancora 1 altro pezzo disponibile "
+                    "della stessa variante con barcode diverso."
+                )
+            elif other_variant_available > 1:
+                other_stock_sentence = (
+                    f" In magazzino risultano comunque ancora {other_variant_available} altri pezzi "
+                    "disponibili della stessa variante con barcode diverso."
+                )
+
+            if sale.is_exchange:
+                mismatch_reason_code = "NO_SOLD_FOR_RETURN"
+                reason_msg = "Articolo non associato: nessun pezzo venduto disponibile per il reso"
+                guidance_msg = (
+                    "Verifica lo storico movimenti qui sotto per controllare se la vendita originale "
+                    "è stata registrata con un altro barcode o non risulta ancora associata."
+                )
+            elif code_breakdown["unavailable"] > 0 and code_inventory == 0:
+                mismatch_reason_code = "MANUALLY_UNLOADED"
+                reason_msg = (
+                    f"Articolo non associato: il pezzo con codice {clean_code} risulta scaricato "
+                    "manualmente in precedenza in Magazzino (probabile errore operativo)."
+                    f"{other_stock_sentence}"
+                )
+                guidance_msg = (
+                    "Ricontrolla fisicamente i pezzi presenti in magazzino e i rispettivi barcode "
+                    "sulle etichette, quindi apri la scheda articolo in Magazzino per ripristinare "
+                    "o rettificare i codici prima di riassociare la vendita."
+                )
+            elif code_breakdown["sold"] > 0 and code_inventory == 0:
+                mismatch_reason_code = "ALREADY_SOLD"
+                reason_msg = (
+                    f"Articolo non associato: tutti i pezzi associati al codice {clean_code} "
+                    f"risultano già venduti.{other_stock_sentence}"
+                )
+                guidance_msg = (
+                    "Verifica fisicamente in magazzino se è avvenuto uno scambio di etichetta/barcode "
+                    "tra pezzi della stessa variante, un reso non registrato o una vendita duplicata, "
+                    "e rettifica la scheda articolo in Magazzino."
+                )
+            elif code_breakdown["lost"] > 0 and code_inventory == 0:
+                mismatch_reason_code = "LOST"
+                reason_msg = (
+                    f"Articolo non associato: il pezzo con codice {clean_code} risulta marcato "
+                    f"come smarrito in Magazzino.{other_stock_sentence}"
+                )
+                guidance_msg = (
+                    "Verifica fisicamente la presenza dell'articolo in magazzino e aggiorna "
+                    "lo stato del pezzo nella scheda articolo in Magazzino."
+                )
+            else:
+                mismatch_reason_code = "OUT_OF_STOCK"
+                reason_msg = (
+                    "Articolo non associato perché non presente in magazzino (esaurito)."
+                    f"{other_stock_sentence}"
+                )
+                guidance_msg = (
+                    "Verifica fisicamente la giacenza in magazzino e rettifica quantità o barcode "
+                    "nella scheda articolo."
+                )
+
             return {
                 "detail_status": "OUT_OF_STOCK",
                 "article_name": blueprint.article_name if blueprint else clean_code,
                 "photo_url": _resolve_article_photo_url(db, primary),
-                "inventory": inventory,
-                "total_units": len(siblings),
+                "inventory": code_inventory,
+                "code_inventory": code_inventory,
+                "variant_inventory": variant_inventory,
+                "other_variant_available_count": other_variant_available,
+                "total_units": len(variant_articles),
                 "blueprint_id": blueprint.id if blueprint else None,
+                "supplier_code": supplier_code,
                 "colors": primary.colors or [],
                 "is_exchange": bool(sale.is_exchange),
                 "raw_article_code": clean_code,
+                "is_multi_ean": is_multi_ean,
+                "code_status_breakdown": code_breakdown,
+                "ean_breakdown": ean_breakdown,
                 "movements_timeline": timeline,
+                "mismatch_reason_code": mismatch_reason_code,
                 "not_associated_reason": reason_msg,
+                "guidance_message": guidance_msg,
             }
 
         return {
@@ -2164,13 +2481,22 @@ def get_sale_detail(db: Session, sale_id: str) -> Dict[str, Any]:
             "article_name": None,
             "photo_url": None,
             "inventory": 0,
+            "code_inventory": 0,
+            "variant_inventory": 0,
+            "other_variant_available_count": 0,
             "total_units": 0,
             "blueprint_id": None,
+            "supplier_code": None,
             "colors": [],
             "is_exchange": bool(sale.is_exchange),
             "raw_article_code": clean_code,
+            "is_multi_ean": False,
+            "code_status_breakdown": {"available": 0, "sold": 0, "unavailable": 0, "lost": 0},
+            "ean_breakdown": [],
             "movements_timeline": [],
+            "mismatch_reason_code": "NOT_FOUND",
             "not_associated_reason": "Articolo non presente in magazzino",
+            "guidance_message": None,
         }
 
     # Case 4: No article & no code
@@ -2179,13 +2505,22 @@ def get_sale_detail(db: Session, sale_id: str) -> Dict[str, Any]:
         "article_name": None,
         "photo_url": None,
         "inventory": 0,
+        "code_inventory": 0,
+        "variant_inventory": 0,
+        "other_variant_available_count": 0,
         "total_units": 0,
         "blueprint_id": None,
+        "supplier_code": None,
         "colors": [],
         "is_exchange": bool(sale.is_exchange),
         "raw_article_code": None,
+        "is_multi_ean": False,
+        "code_status_breakdown": {"available": 0, "sold": 0, "unavailable": 0, "lost": 0},
+        "ean_breakdown": [],
         "movements_timeline": [],
+        "mismatch_reason_code": None,
         "not_associated_reason": None,
+        "guidance_message": None,
     }
 def _get_or_create_reason(db: Session, code: str, sign: int) -> str:
     reason = db.query(MovementReason).filter(MovementReason.code == code).first()
@@ -2749,9 +3084,10 @@ def update_excel_sale_from_ui(
     if sell_dec < Decimal("0.00") or start_dec < Decimal("0.00"):
         is_exch = True
 
+    from src.utils.article_code_normalizer import normalize_excel_article_code
     signed_sell = -abs(sell_dec) if is_exch else abs(sell_dec)
     signed_start = -abs(start_dec) if is_exch else abs(start_dec)
-    clean_code = (payload.raw_article_code or "").strip() or None
+    clean_code = normalize_excel_article_code(payload.raw_article_code)
 
     wms_touched = False
     if sale.article_id and bool(sale.is_exchange) != bool(is_exch):

@@ -70,7 +70,9 @@ def magazzino_page(
     Injects window.__LTDB_BRANDS__ with the current brand list.
     """
     brands = db.query(Brand).order_by(func.lower(Brand.name)).all()
-    brands_json = json.dumps([{"id": b.id, "name": b.name} for b in brands])
+    brands_json = json.dumps(
+        [{"id": b.id, "name": b.name, "has_ean": bool(b.has_ean)} for b in brands]
+    )
 
     return templates.TemplateResponse(
         request=request,

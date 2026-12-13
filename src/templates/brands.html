@@ -46,6 +46,7 @@
                 <tr>
                     <th style="width: 250px;">Nome Brand</th>
                     <th>Macro-Categorie Associate</th>
+                    <th style="width: 85px; text-align: center;">EAN</th>
                     <th style="width: 120px; text-align: center;">Articoli</th>
                     <th style="width: 100px; text-align: center;">Azioni</th>
                 </tr>
@@ -86,6 +87,13 @@
                     <input type="text" id="mob-brand-name" class="form-control" placeholder="Es. Samsonite, The Bridge..." required>
                 </div>
 
+                <div class="form-group" style="margin-bottom: 14px;">
+                    <label class="checkbox-item" style="padding: 8px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-app);">
+                        <input type="checkbox" id="mob-brand-has-ean" checked>
+                        <span>Gli articoli di questo brand prevedono un codice EAN / Barcode</span>
+                    </label>
+                </div>
+
                 <div class="form-group" style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px;">
                     <label style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Macro-Categorie Trattate</label>
                     <span style="font-size: 11px; color: var(--text-muted);">Seleziona le macro-categorie merceologiche offerte da questo brand:</span>
@@ -119,6 +127,13 @@
                 <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">
                     <label for="brand-name" style="font-size: 13px; font-weight: 500; color: var(--text-secondary);">Nome Brand *</label>
                     <input type="text" id="brand-name" class="form-control" placeholder="Es. Samsonite, The Bridge..." required>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-item" style="padding: 8px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-sm); background: var(--bg-app);">
+                        <input type="checkbox" id="brand-has-ean" checked>
+                        <span>Gli articoli di questo brand prevedono un codice EAN / Barcode</span>
+                    </label>
                 </div>
 
                 <div class="form-group" style="display: flex; flex-direction: column; gap: 6px;">

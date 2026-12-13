@@ -94,6 +94,7 @@ def _format_brand_detail(brand: Brand, db: Session) -> BrandDetailItem:
     return BrandDetailItem(
         id=brand.id,
         name=brand.name,
+        has_ean=bool(brand.has_ean),
         category_ids=[c.id for c in macro_cats],
         category_names=[c.name for c in macro_cats],
         blueprint_count=bp_count,
@@ -147,7 +148,7 @@ def list_brands(db: Session = Depends(get_db)):
     logger.log_execution("catalog_router", "request_received", "ok",
                          path="/api/v1/catalog/brands", method="GET")
     brands = db.query(Brand).order_by(func.lower(Brand.name)).all()
-    return [{"id": b.id, "name": b.name} for b in brands]
+    return [{"id": b.id, "name": b.name, "has_ean": bool(b.has_ean)} for b in brands]
 
 
 @router.get("/brands/details", response_model=List[BrandDetailItem])
@@ -175,7 +176,7 @@ def create_brand(request: BrandCreateRequest, db: Session = Depends(get_db)):
     if existing:
         raise HTTPException(status_code=400, detail=f"Un brand con il nome '{clean_name}' esiste già.")
 
-    brand = Brand(name=clean_name)
+    brand = Brand(name=clean_name, has_ean=bool(request.has_ean))
     db.add(brand)
     db.flush()
 
@@ -211,6 +212,9 @@ def update_brand(brand_id: str, request: BrandUpdateRequest, db: Session = Depen
         if existing:
             raise HTTPException(status_code=400, detail=f"Un brand con il nome '{clean_name}' esiste già.")
         brand.name = clean_name
+
+    if request.has_ean is not None:
+        brand.has_ean = bool(request.has_ean)
 
     if request.category_ids is not None:
         db.query(BrandCategory).filter(BrandCategory.brand_id == brand.id).delete()

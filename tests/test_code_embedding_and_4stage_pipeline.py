@@ -345,6 +345,7 @@ async def test_stage3_suspends_job_and_bypass_with_confirmation(db_session: Sess
     req_typo = SingleItemIngestionRequest(
         brand_id=str(brand.id),
         vendor_code="P10QMTZ48122",
+        barcode="8001234567890",
         colors=["nero"],
         typo_warning_confirmed=False,
     )

@@ -245,8 +245,12 @@ class ArticleBlueprintRepository(BaseRepository[ArticleBlueprint, ArticleBluepri
         from sqlalchemy import func, or_
         from src.models.wms import Article
         from src.utils import vendor_code_normalizer as vcn
+        from src.utils.article_code_normalizer import (
+            extract_valid_ean13_prefix,
+            normalize_excel_article_code,
+        )
 
-        clean_code = (code or "").strip()
+        clean_code = normalize_excel_article_code(code) or ""
         if not clean_code:
             return []
 
@@ -278,6 +282,30 @@ class ArticleBlueprintRepository(BaseRepository[ArticleBlueprint, ArticleBluepri
                 .filter(sql_stripped_supplier == skeleton_query)
                 .all()
             )
+        # 1c. Checksum-verified EAN-13 LIKE fallback (bidirectional 13 <-> 24 digits, e.g. Armani Exchange)
+        if not matched_articles:
+            ean13 = extract_valid_ean13_prefix(clean_code)
+            if ean13:
+                if len(clean_code) == 13:
+                    matched_articles = (
+                        db.query(Article)
+                        .filter(
+                            Article.ean.like(f"{ean13}%"),
+                            func.length(Article.ean) > 13,
+                        )
+                        .all()
+                    )
+                else:
+                    matched_articles = (
+                        db.query(Article)
+                        .filter(
+                            or_(
+                                Article.ean == ean13,
+                                Article.ean.like(f"{ean13}%"),
+                            )
+                        )
+                        .all()
+                    )
 
         for art in matched_articles:
             bp_id = str(art.article_blueprint_id)

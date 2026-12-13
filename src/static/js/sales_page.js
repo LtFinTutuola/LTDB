@@ -3912,7 +3912,7 @@ function formatMovementDateIt(isoDate) {
     return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
-function renderMovementsTimelineHtml(timeline) {
+function renderMovementsTimelineHtml(timeline, isMultiEan = false) {
     if (!Array.isArray(timeline) || timeline.length === 0) {
         return `
             <div class="detail-movements-section">
@@ -3931,15 +3931,32 @@ function renderMovementsTimelineHtml(timeline) {
                     ? 'movement-pill--sale'
                     : typeKey === 'return'
                         ? 'movement-pill--return'
-                        : 'movement-pill--other';
+                        : typeKey === 'manual_unload'
+                            ? 'movement-pill--manual-unload'
+                            : typeKey === 'manual_reactivation'
+                                ? 'movement-pill--manual-reactivation'
+                                : 'movement-pill--other';
+
+        const isTargetRow = isMultiEan && Boolean(ev.is_target_code);
+        const rowClass = isTargetRow ? ' class="detail-movements-row--target"' : '';
+        const eanCellHtml = isMultiEan
+            ? `<td class="detail-movements-code">
+                    <span class="detail-movements-code__val">${ev.ean ? _esc(ev.ean) : '<em>(Senza EAN)</em>'}</span>
+                    ${isTargetRow ? '<span class="target-code-chip">Cercato</span>' : ''}
+               </td>`
+            : '';
+
         return `
-            <tr>
+            <tr${rowClass}>
                 <td class="detail-movements-date">${formatMovementDateIt(ev.date)}</td>
+                ${eanCellHtml}
                 <td><span class="movement-pill ${pillClass}">${_esc(ev.label || ev.event_type)}</span></td>
                 <td class="detail-movements-qty">x${Number(ev.quantity) || 1}</td>
             </tr>
         `;
     }).join('');
+
+    const barcodeHeaderHtml = isMultiEan ? '<th>Barcode</th>' : '';
 
     return `
         <div class="detail-movements-section">
@@ -3948,6 +3965,7 @@ function renderMovementsTimelineHtml(timeline) {
                 <thead>
                     <tr>
                         <th>Data</th>
+                        ${barcodeHeaderHtml}
                         <th>Movimento</th>
                         <th style="text-align:right;">Q.tà</th>
                     </tr>
@@ -3958,6 +3976,146 @@ function renderMovementsTimelineHtml(timeline) {
             </table>
         </div>
     `;
+}
+
+function renderEanBreakdownHtml(res) {
+    if (!res.is_multi_ean || !Array.isArray(res.ean_breakdown) || res.ean_breakdown.length === 0) {
+        return '';
+    }
+    const showLostCol = res.ean_breakdown.some((row) => (Number(row.lost) || 0) > 0);
+    const rowsHtml = res.ean_breakdown.map((row) => {
+        const isTarget = Boolean(row.is_target_code);
+        const rowClass = isTarget ? ' class="detail-ean-row--target"' : '';
+        const avail = Number(row.available) || 0;
+        const sold = Number(row.sold) || 0;
+        const unavail = Number(row.unavailable) || 0;
+        const lost = Number(row.lost) || 0;
+        return `
+            <tr${rowClass}>
+                <td class="detail-movements-code">
+                    <span class="detail-movements-code__val">${row.ean ? _esc(row.ean) : '<em>(Senza EAN)</em>'}</span>
+                    ${isTarget ? '<span class="target-code-chip">Cercato</span>' : ''}
+                </td>
+                <td class="detail-ean-num ${avail > 0 ? 'detail-ean-num--ok' : 'detail-ean-num--zero'}">${avail}</td>
+                <td class="detail-ean-num">${sold}</td>
+                <td class="detail-ean-num ${unavail > 0 ? 'detail-ean-num--warn' : ''}">${unavail}</td>
+                ${showLostCol ? `<td class="detail-ean-num">${lost}</td>` : ''}
+            </tr>
+        `;
+    }).join('');
+
+    return `
+        <div class="detail-movements-section detail-ean-breakdown">
+            <h5 class="detail-movements-title">Unità per barcode (variante)</h5>
+            <table class="detail-movements-table">
+                <thead>
+                    <tr>
+                        <th>Barcode</th>
+                        <th style="text-align:right;">Disp.</th>
+                        <th style="text-align:right;">Vend.</th>
+                        <th style="text-align:right;" title="Scaricati manualmente">Scar.</th>
+                        ${showLostCol ? '<th style="text-align:right;">Persi</th>' : ''}
+                    </tr>
+                </thead>
+                <tbody>
+                    ${rowsHtml}
+                </tbody>
+            </table>
+        </div>
+    `;
+}
+
+function renderMismatchBannerHtml(res) {
+    const code = res.mismatch_reason_code || 'OUT_OF_STOCK';
+    let variantClass = 'detail-alert-banner--danger';
+    let title = 'Articolo non associato';
+
+    if (code === 'MANUALLY_UNLOADED') {
+        variantClass = 'detail-alert-banner--warning';
+        title = 'Pezzo scaricato manualmente in precedenza';
+    } else if (code === 'ALREADY_SOLD') {
+        variantClass = 'detail-alert-banner--danger';
+        title = 'Barcode già venduto';
+    } else if (code === 'NO_SOLD_FOR_RETURN') {
+        variantClass = 'detail-alert-banner--danger';
+        title = 'Nessun pezzo venduto per il reso';
+    } else if (code === 'LOST') {
+        variantClass = 'detail-alert-banner--warning';
+        title = 'Pezzo marcato come smarrito';
+    }
+
+    const warehouseQuery = (res.supplier_code || res.raw_article_code || res.article_name || '').trim();
+    const actionLinkHtml = warehouseQuery
+        ? `
+            <a class="detail-alert-banner__action"
+               href="/magazzino?q=${encodeURIComponent(warehouseQuery)}"
+               target="_blank"
+               rel="noopener noreferrer">
+                Verifica e rettifica in Magazzino ↗
+            </a>
+        `
+        : '';
+
+    const guidanceHtml = res.guidance_message
+        ? `<div class="detail-alert-banner__guidance">${_esc(res.guidance_message)}</div>`
+        : '';
+
+    return `
+        <div class="detail-alert-banner ${variantClass}" role="alert">
+            <span class="detail-alert-banner__dot" aria-hidden="true"></span>
+            <div class="detail-alert-banner__content">
+                <div class="detail-alert-banner__title">${_esc(title)}</div>
+                <div class="detail-alert-banner__desc">${_esc(res.not_associated_reason || 'Articolo non associato perché non presente in magazzino')}</div>
+                ${guidanceHtml}
+                ${actionLinkHtml}
+            </div>
+        </div>
+    `;
+}
+
+function renderInventoryBadgesHtml(res, detailStatus) {
+    const isMultiEan = Boolean(res.is_multi_ean);
+    const codeInv = res.code_inventory !== undefined ? Number(res.code_inventory) : (Number(res.inventory) || 0);
+    const variantInv = res.variant_inventory !== undefined ? Number(res.variant_inventory) : (Number(res.inventory) || 0);
+    const breakdown = res.code_status_breakdown || {};
+
+    if (isMultiEan || (detailStatus === 'OUT_OF_STOCK' && variantInv > 0)) {
+        let codeLabel = `Codice cercato: ${codeInv} disp.`;
+        let codeClass = codeInv > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
+        if (detailStatus === 'OUT_OF_STOCK' && codeInv === 0) {
+            if ((Number(breakdown.unavailable) || 0) > 0) {
+                codeLabel = `Codice cercato: 0 disp. (${breakdown.unavailable} scar. man.)`;
+                codeClass = 'inventory-badge--warning';
+            } else if ((Number(breakdown.sold) || 0) > 0) {
+                codeLabel = `Codice cercato: 0 disp. (${breakdown.sold} vend.)`;
+            }
+        } else if (detailStatus === 'RECONCILED') {
+            codeLabel = `Questo barcode: ${codeInv} disp.`;
+        }
+
+        const variantClass = variantInv > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
+        const variantLabel = variantInv > 0
+            ? `Variante in magazzino: ${variantInv} disp.`
+            : `Variante esaurita (0 disp.)`;
+
+        return `
+            <div class="inventory-badges-group">
+                <div class="inventory-badge ${codeClass}">${_esc(codeLabel)}</div>
+                <div class="inventory-badge ${variantClass}">${_esc(variantLabel)}</div>
+            </div>
+        `;
+    }
+
+    const invCount = Number(res.inventory) || 0;
+    let invBadgeClass = invCount > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
+    let invText = invCount > 0
+        ? `Disponibilità residua: ${invCount}`
+        : `Disponibilità residua: 0 (Esaurito)`;
+    if (invCount === 0 && res.mismatch_reason_code === 'MANUALLY_UNLOADED') {
+        invBadgeClass = 'inventory-badge--warning';
+        invText = 'Disponibilità residua: 0 (Scaricato man.)';
+    }
+    return `<div class="inventory-badge ${invBadgeClass}" style="margin-top:8px;">${_esc(invText)}</div>`;
 }
 
 async function fetchAndRenderSaleDetail(saleId) {
@@ -4008,19 +4166,8 @@ async function fetchAndRenderSaleDetail(saleId) {
             ? `<img src="${_esc(res.photo_url)}" class="detail-card__img" alt="Foto" onclick="openImageModal(this.src)">`
             : `<div class="detail-card__img detail-card__img--placeholder">No Img</div>`;
 
-        const invCount = Number(res.inventory) || 0;
-        const invBadgeClass = invCount > 0 ? 'inventory-badge--in-stock' : 'inventory-badge--out-of-stock';
-        const invText = invCount > 0
-            ? `Disponibilità residua: ${invCount}`
-            : `Disponibilità residua: 0 (Esaurito)`;
-
         const alertBannerHtml = detailStatus === 'OUT_OF_STOCK'
-            ? `
-                <div class="detail-alert-banner" role="alert">
-                    <span class="detail-alert-banner__dot" aria-hidden="true"></span>
-                    <span>${_esc(res.not_associated_reason || 'Articolo non associato perché non presente in magazzino')}</span>
-                </div>
-            `
+            ? renderMismatchBannerHtml(res)
             : '';
 
         const colorsLine = Array.isArray(res.colors) && res.colors.length > 0
@@ -4039,11 +4186,12 @@ async function fetchAndRenderSaleDetail(saleId) {
                         <h4 class="detail-card__title">${_esc(res.article_name || '-')}</h4>
                         ${colorsLine}
                         ${codeLine}
-                        <div class="inventory-badge ${invBadgeClass}" style="margin-top:8px;">${invText}</div>
+                        ${renderInventoryBadgesHtml(res, detailStatus)}
                     </div>
                 </div>
             </div>
-            ${renderMovementsTimelineHtml(res.movements_timeline)}
+            ${renderEanBreakdownHtml(res)}
+            ${renderMovementsTimelineHtml(res.movements_timeline, Boolean(res.is_multi_ean))}
         `;
 
     } catch (err) {

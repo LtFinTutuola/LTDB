@@ -6,6 +6,7 @@ Supports patching a confirmed ArticleBlueprint's mutable fields
 and optionally regenerating its embedding vector.
 """
 from datetime import date, datetime
+from typing import List, Optional
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -63,6 +64,13 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
     new_barcode = update_data.pop("barcode", None)
     has_articles = "articles" in update_data
     articles_update = update_data.pop("articles", None)
+    has_removed_ids = "removed_article_ids" in update_data
+    removed_article_ids = update_data.pop("removed_article_ids", None)
+    removed_ids_set = {
+        str(rid).strip()
+        for rid in (removed_article_ids or [])
+        if rid is not None and str(rid).strip()
+    }
 
     has_new_color = "new_color" in update_data
     new_color = update_data.pop("new_color", None)
@@ -88,13 +96,13 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
         else:
             cleaned_new_colors = []
         wants_color_update = True
-    elif target_color is not None and not has_quantity and not has_vendor_code and not has_barcode and not has_articles and not has_category and not has_sub_category and not update_data:
+    elif target_color is not None and not has_quantity and not has_removed_ids and not has_vendor_code and not has_barcode and not has_articles and not has_category and not has_sub_category and not update_data:
         cleaned_new_colors = [s.strip().lower() for s in str(target_color).split(',') if s.strip()]
         wants_color_update = True
 
     if (not update_data and not has_vendor_code and not has_barcode and not has_articles
-            and not has_category and not has_sub_category and not has_quantity
-            and not wants_color_update):
+            and not has_removed_ids and not has_category and not has_sub_category
+            and not has_quantity and not wants_color_update):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No fields provided for update."
@@ -172,55 +180,231 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
 
     newly_activated_articles: list[Article] = []
 
-    # --- Apply quantity (available stock) ---
-    if has_quantity:
-        if new_quantity is None or new_quantity < 0:
+    brand_obj = bp.brand or (
+        db.query(Brand).filter(Brand.id == bp.brand_id).first() if bp.brand_id else None
+    )
+    brand_has_ean = bool(brand_obj.has_ean) if brand_obj is not None else True
+
+    def _resolve_variant_articles() -> tuple[list[Article], list[Article], Optional[str]]:
+        all_arts = db.query(Article).filter(Article.article_blueprint_id == bp.id).all()
+        if target_color and str(target_color).strip().lower() != "unknown":
+            n_col = str(target_color).strip().lower()
+            t_arts = [
+                a for a in all_arts
+                if n_col in [str(c).strip().lower() for c in (a.colors or [])]
+            ]
+        else:
+            t_arts = all_arts
+            n_col = None
+        if not t_arts and all_arts:
+            t_arts = all_arts
+        return all_arts, t_arts, n_col
+
+    # --- Preventive EAN Validation (Option A: strict per-piece EAN when brand.has_ean == True) ---
+    if has_quantity or has_articles or has_removed_ids or has_barcode:
+        if has_quantity and (new_quantity is None or new_quantity < 0):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="La quantità deve essere un numero intero non negativo."
             )
 
-        articles = db.query(Article).filter(Article.article_blueprint_id == bp.id).all()
-        if target_color and str(target_color).strip().lower() != "unknown":
-            norm_color = str(target_color).strip().lower()
-            target_articles = [
-                a for a in articles
-                if norm_color in [str(c).strip().lower() for c in (a.colors or [])]
-            ]
-        else:
-            target_articles = articles
-            norm_color = None
+        all_bp_articles, pre_target_articles, _ = _resolve_variant_articles()
+        pre_available = [a for a in pre_target_articles if a.status == ArticleStatus.AVAILABLE]
+        remaining_after_explicit_removal = [
+            a for a in pre_available if str(a.id) not in removed_ids_set
+        ]
 
-        if not target_articles and articles:
-            target_articles = articles
+        final_qty = new_quantity if has_quantity else len(remaining_after_explicit_removal)
 
+        if brand_has_ean and final_qty > 0:
+            ean_error_detail = (
+                "Tutti i pezzi in giacenza devono avere un codice EAN/barcode valorizzato per questo brand."
+            )
+            bp_articles_by_id = {str(a.id): a for a in all_bp_articles}
+
+            # Simulate which existing AVAILABLE articles would be deactivated (explicit + FIFO fallback)
+            sim_deactivated_ids = set(removed_ids_set)
+            sim_diff = final_qty - len(remaining_after_explicit_removal)
+            if sim_diff < 0:
+                sim_sorted_avail = sorted(
+                    remaining_after_explicit_removal,
+                    key=lambda a: (1 if (a.ean and str(a.ean).strip()) else 0, a.created_at or datetime.min),
+                )
+                for art in sim_sorted_avail[:abs(sim_diff)]:
+                    sim_deactivated_ids.add(str(art.id))
+
+            if has_articles and isinstance(articles_update, list):
+                existing_updated_map: dict[str, Optional[str]] = {}
+                new_entries_eans: list[Optional[str]] = []
+                for entry in articles_update:
+                    entry_id = entry.get("id") if isinstance(entry, dict) else getattr(entry, "id", None)
+                    entry_bc = entry.get("barcode") if isinstance(entry, dict) else getattr(entry, "barcode", None)
+                    clean_ean = str(entry_bc).strip() if entry_bc and str(entry_bc).strip() else None
+                    if entry_id and str(entry_id).strip() in bp_articles_by_id:
+                        eid = str(entry_id).strip()
+                        if eid not in sim_deactivated_ids:
+                            existing_updated_map[eid] = clean_ean
+                    else:
+                        if not entry_id or str(entry_id).strip() not in sim_deactivated_ids:
+                            new_entries_eans.append(clean_ean)
+
+                # Every surviving existing AVAILABLE article must end up with a non-empty EAN
+                surviving_existing = [
+                    a for a in pre_available if str(a.id) not in sim_deactivated_ids
+                ]
+                for art in surviving_existing:
+                    aid = str(art.id)
+                    resulting_ean = (
+                        existing_updated_map[aid]
+                        if aid in existing_updated_map
+                        else (art.ean.strip() if art.ean and str(art.ean).strip() else None)
+                    )
+                    if not resulting_ean:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=ean_error_detail,
+                        )
+
+                needed_new_count = max(0, final_qty - len(surviving_existing))
+                if len(new_entries_eans) < needed_new_count:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=ean_error_detail,
+                    )
+                for new_ean in new_entries_eans[:needed_new_count]:
+                    if not new_ean:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=ean_error_detail,
+                        )
+            else:
+                explicit_scalar_ean = (
+                    new_barcode.strip()
+                    if (has_barcode and new_barcode and str(new_barcode).strip())
+                    else None
+                )
+                if has_barcode and not explicit_scalar_ean:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=ean_error_detail,
+                    )
+
+                surviving_existing = [
+                    a for a in pre_available if str(a.id) not in sim_deactivated_ids
+                ]
+                for art in surviving_existing:
+                    eff_ean = explicit_scalar_ean or (
+                        art.ean.strip() if art.ean and str(art.ean).strip() else None
+                    )
+                    if not eff_ean:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=ean_error_detail,
+                        )
+
+                if sim_diff > 0:
+                    eligible_unavail = [
+                        a for a in pre_target_articles
+                        if a.status == ArticleStatus.UNAVAILABLE and str(a.id) not in removed_ids_set
+                    ]
+                    eligible_unavail.sort(key=lambda a: a.created_at or datetime.min, reverse=True)
+                    num_react = min(sim_diff, len(eligible_unavail))
+                    for react_art in eligible_unavail[:num_react]:
+                        eff_ean = explicit_scalar_ean or (
+                            react_art.ean.strip() if react_art.ean and str(react_art.ean).strip() else None
+                        )
+                        if not eff_ean:
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=ean_error_detail,
+                            )
+                    rem_new = sim_diff - num_react
+                    if rem_new > 0 and not explicit_scalar_ean:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=ean_error_detail,
+                        )
+
+    # Extract pending new piece barcodes upfront when `articles` list is provided
+    pending_new_barcodes: list[Optional[str]] = []
+    existing_article_ean_updates: dict[str, Optional[str]] = {}
+    if has_articles and isinstance(articles_update, list):
+        existing_bp_ids = {
+            str(a.id)
+            for a in db.query(Article.id).filter(Article.article_blueprint_id == bp.id).all()
+        }
+        for entry in articles_update:
+            entry_id = entry.get("id") if isinstance(entry, dict) else getattr(entry, "id", None)
+            entry_bc = entry.get("barcode") if isinstance(entry, dict) else getattr(entry, "barcode", None)
+            clean_ean = str(entry_bc).strip() if entry_bc and str(entry_bc).strip() else None
+            clean_id = str(entry_id).strip() if entry_id and str(entry_id).strip() else None
+            if clean_id and clean_id in existing_bp_ids:
+                if clean_id not in removed_ids_set:
+                    existing_article_ean_updates[clean_id] = clean_ean
+            else:
+                pending_new_barcodes.append(clean_ean)
+
+    # --- Apply explicit per-piece removals (`removed_article_ids`) ---
+    if removed_ids_set:
+        from src.services.wms_service import register_manual_status_movement
+        _, target_articles_for_removal, _ = _resolve_variant_articles()
+        removed_any = False
+        for art in target_articles_for_removal:
+            if str(art.id) in removed_ids_set and art.status == ArticleStatus.AVAILABLE:
+                art.status = ArticleStatus.UNAVAILABLE
+                register_manual_status_movement(
+                    db=db,
+                    article_id=str(art.id),
+                    reason_code="MANUAL_UNLOAD",
+                    sign=-1,
+                    notes="Scarico manuale singola unità da Magazzino",
+                    commit_changes=False,
+                )
+                removed_any = True
+        if removed_any and not has_quantity and "quantity" not in updated_fields_list:
+            updated_fields_list.append("quantity")
+
+    # --- Apply quantity (available stock) ---
+    if has_quantity:
+        articles, target_articles, norm_color = _resolve_variant_articles()
         available_articles = [a for a in target_articles if a.status == ArticleStatus.AVAILABLE]
         current_stock = len(available_articles)
         diff = new_quantity - current_stock
 
         if diff > 0:
-            unavailable_articles = [a for a in target_articles if a.status == ArticleStatus.UNAVAILABLE]
+            sup_code = (
+                (new_vendor_code.strip() if new_vendor_code and new_vendor_code.strip() else None)
+                or next((a.supplier_code for a in target_articles if a.supplier_code), None)
+            )
+            unavailable_articles = [
+                a for a in target_articles
+                if a.status == ArticleStatus.UNAVAILABLE and str(a.id) not in removed_ids_set
+            ]
             unavailable_articles.sort(key=lambda a: a.created_at or datetime.min, reverse=True)
             num_to_reactivate = min(diff, len(unavailable_articles))
-            for art in unavailable_articles[:num_to_reactivate]:
+            if num_to_reactivate > 0:
+                from src.services.wms_service import register_manual_status_movement
+            for idx_react, art in enumerate(unavailable_articles[:num_to_reactivate]):
                 art.status = ArticleStatus.AVAILABLE
+                if sup_code and not art.supplier_code:
+                    art.supplier_code = sup_code
+                if has_articles and idx_react < len(pending_new_barcodes):
+                    react_ean = pending_new_barcodes[idx_react]
+                    if react_ean is not None:
+                        art.ean = react_ean
+                register_manual_status_movement(
+                    db=db,
+                    article_id=str(art.id),
+                    reason_code="MANUAL_REACTIVATION",
+                    sign=1,
+                    notes="Ripristino manuale unità da Magazzino",
+                    commit_changes=False,
+                )
                 newly_activated_articles.append(art)
 
             remaining_diff = diff - num_to_reactivate
             if remaining_diff > 0:
                 from src.services.wms_service import register_inbound_movement
-                sup_code = (
-                    (new_vendor_code.strip() if new_vendor_code and new_vendor_code.strip() else None)
-                    or next((a.supplier_code for a in target_articles if a.supplier_code), None)
-                )
-                ean_code = (
-                    None
-                    if has_articles
-                    else (
-                        (new_barcode.strip() if new_barcode and new_barcode.strip() else None)
-                        or next((a.ean for a in target_articles if a.ean), None)
-                    )
-                )
                 if wants_color_update:
                     color_list = cleaned_new_colors if cleaned_new_colors else None
                 elif norm_color:
@@ -228,16 +412,36 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
                 else:
                     color_list = target_articles[0].colors if target_articles and target_articles[0].colors else None
 
-                created_ids = register_inbound_movement(
-                    db=db,
-                    job_id=f"manual-{str(bp.id)[:8]}",
-                    blueprint_id=str(bp.id),
-                    quantity=remaining_diff,
-                    supplier_code=sup_code,
-                    ean=ean_code,
-                    colors=color_list,
-                    commit_changes=False
-                )
+                if has_articles:
+                    slice_eans = pending_new_barcodes[num_to_reactivate : num_to_reactivate + remaining_diff]
+                    if len(slice_eans) < remaining_diff:
+                        slice_eans = slice_eans + [None] * (remaining_diff - len(slice_eans))
+                    created_ids = register_inbound_movement(
+                        db=db,
+                        job_id=f"manual-{str(bp.id)[:8]}",
+                        blueprint_id=str(bp.id),
+                        quantity=remaining_diff,
+                        supplier_code=sup_code,
+                        eans=slice_eans,
+                        colors=color_list,
+                        commit_changes=False,
+                    )
+                else:
+                    ean_code = (
+                        new_barcode.strip()
+                        if (has_barcode and new_barcode and new_barcode.strip())
+                        else None
+                    )
+                    created_ids = register_inbound_movement(
+                        db=db,
+                        job_id=f"manual-{str(bp.id)[:8]}",
+                        blueprint_id=str(bp.id),
+                        quantity=remaining_diff,
+                        supplier_code=sup_code,
+                        ean=ean_code,
+                        colors=color_list,
+                        commit_changes=False,
+                    )
                 if created_ids:
                     created_map = {
                         str(a.id): a
@@ -247,12 +451,23 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
                         if str(cid) in created_map:
                             newly_activated_articles.append(created_map[str(cid)])
         elif diff < 0:
-            # Sort available articles by creation date ASC (oldest to newest)
-            available_articles.sort(key=lambda a: a.created_at or datetime.min)
+            from src.services.wms_service import register_manual_status_movement
+            # Deactivate pieces without EAN first, then oldest to newest (FIFO)
+            available_articles.sort(
+                key=lambda a: (1 if (a.ean and str(a.ean).strip()) else 0, a.created_at or datetime.min)
+            )
             to_deactivate = available_articles[:abs(diff)]
             for art in to_deactivate:
                 art.status = ArticleStatus.UNAVAILABLE
-        elif diff == 0 and not target_articles:
+                register_manual_status_movement(
+                    db=db,
+                    article_id=str(art.id),
+                    reason_code="MANUAL_UNLOAD",
+                    sign=-1,
+                    notes="Riduzione quantità manuale da Magazzino",
+                    commit_changes=False,
+                )
+        elif diff == 0 and not target_articles and new_quantity == 0:
             # When stock is 0 and no physical articles exist at all for this variant/blueprint,
             # persist a placeholder Article in UNAVAILABLE status to preserve variant codes
             from src.services.wms_service import register_inbound_movement
@@ -280,23 +495,12 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
                 if art_obj:
                     art_obj.status = ArticleStatus.UNAVAILABLE
 
-        updated_fields_list.append("quantity")
+        if "quantity" not in updated_fields_list:
+            updated_fields_list.append("quantity")
 
     # --- Apply article variant fields (color / vendor_code / barcode / articles) ---
     if wants_color_update or has_vendor_code or (has_barcode and not has_articles) or (has_articles and articles_update):
-        articles = db.query(Article).filter(Article.article_blueprint_id == bp.id).all()
-        if target_color and str(target_color).strip().lower() != "unknown":
-            norm_color = str(target_color).strip().lower()
-            target_articles = [
-                a for a in articles
-                if norm_color in [str(c).strip().lower() for c in (a.colors or [])]
-            ]
-        else:
-            target_articles = articles
-            norm_color = None
-
-        if not target_articles and articles:
-            target_articles = articles
+        articles, target_articles, norm_color = _resolve_variant_articles()
 
         if not target_articles and (wants_color_update or has_vendor_code or (has_barcode and not has_articles)):
             from src.services.wms_service import register_inbound_movement
@@ -330,19 +534,9 @@ def update_blueprint(db: Session, blueprint_id: str, request: CatalogUpdateReque
 
         if has_articles and isinstance(articles_update, list):
             articles_by_id = {str(a.id): a for a in articles}
-            pending_new_barcodes: list[Optional[str]] = []
-            for entry in articles_update:
-                entry_id = entry.get("id") if isinstance(entry, dict) else getattr(entry, "id", None)
-                entry_bc = entry.get("barcode") if isinstance(entry, dict) else getattr(entry, "barcode", None)
-                clean_ean = entry_bc.strip() if entry_bc and str(entry_bc).strip() else None
-                if entry_id and str(entry_id) in articles_by_id:
-                    articles_by_id[str(entry_id)].ean = clean_ean
-                else:
-                    pending_new_barcodes.append(clean_ean)
-
-            for new_art, new_ean in zip(newly_activated_articles, pending_new_barcodes):
-                if new_ean is not None:
-                    new_art.ean = new_ean
+            for eid, clean_ean in existing_article_ean_updates.items():
+                if eid in articles_by_id:
+                    articles_by_id[eid].ean = clean_ean
 
             if "barcode" not in updated_fields_list:
                 updated_fields_list.append("barcode")

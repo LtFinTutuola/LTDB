@@ -576,6 +576,7 @@ def test_process_single_item_endpoint(db_session, monkeypatch):
             "brand_id": str(test_brand.id),
             "vendor_code": "SNGL-01",
             "article_name": "Hint desc",
+            "barcode": "8001234567890",
             "quantity": 1,
             "colors": ["Rosso"]
         }
@@ -622,6 +623,7 @@ async def test_process_and_stage_single_item_success(db_session, monkeypatch):
         brand_id=str(test_brand.id),
         vendor_code="SNGL-02",
         article_name="Hint desc",
+        barcode="8001234567891",
         colors=["Rosso"]
     )
     
@@ -663,6 +665,7 @@ async def test_process_and_stage_single_item_failure(db_session, monkeypatch):
         brand_id=str(test_brand.id),
         vendor_code="ERR-01",
         article_name="Hint desc",
+        barcode="8001234567892",
         colors=["Rosso"]
     )
     

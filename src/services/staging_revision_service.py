@@ -27,7 +27,7 @@ from src.core.logger import get_logger
 logger = get_logger()
 
 # Allowed mutable fields per operation type
-_ITEM_EDITABLE_FIELDS = {"vendor_code", "barcode", "quantity", "colors"}
+_ITEM_EDITABLE_FIELDS = {"vendor_code", "barcode", "barcodes", "quantity", "colors"}
 _ITEM_IMMUTABLE_FIELDS = {"item_id", "article_blueprint_id"}
 _BLUEPRINT_IMMUTABLE_FIELDS = {"id", "is_new"}
 
@@ -168,6 +168,39 @@ def _apply_update_item(
     # Shallow merge
     for key, value in op.fields.items():
         item[key] = value
+
+    # Keep per-piece `barcodes` and primary `barcode` synchronized without auto-prefill
+    if "barcodes" in op.fields:
+        raw_bcs = op.fields["barcodes"]
+        if isinstance(raw_bcs, list):
+            cleaned_bcs = [
+                ("".join(str(b).split()) or None) if b is not None else None
+                for b in raw_bcs
+            ]
+            item["barcodes"] = cleaned_bcs
+            if "barcode" not in op.fields:
+                item["barcode"] = next((b for b in cleaned_bcs if b), "") or ""
+        elif raw_bcs is None:
+            item["barcodes"] = None
+    elif "barcode" in op.fields:
+        clean_bc = "".join(str(op.fields["barcode"]).split()) if op.fields["barcode"] else ""
+        item["barcode"] = clean_bc
+        if isinstance(item.get("barcodes"), list) and len(item["barcodes"]) <= 1:
+            item["barcodes"] = [clean_bc or None] if (item.get("quantity") or 1) == 1 else item["barcodes"]
+
+    if "quantity" in op.fields and "barcodes" not in op.fields:
+        try:
+            new_qty = max(0, int(op.fields["quantity"]))
+        except (ValueError, TypeError):
+            new_qty = 0
+        if isinstance(item.get("barcodes"), list):
+            cur_bcs = list(item["barcodes"])
+            if new_qty > len(cur_bcs):
+                cur_bcs = cur_bcs + [None] * (new_qty - len(cur_bcs))
+            elif new_qty < len(cur_bcs):
+                cur_bcs = cur_bcs[:new_qty]
+            item["barcodes"] = cur_bcs
+            item["barcode"] = next((b for b in cur_bcs if b), "") or ""
 
 
 def _apply_update_blueprint(

@@ -71,6 +71,7 @@ const dom = {
     btnPanelDelete: document.getElementById('btn-brand-panel-delete'),
     formBrandMobile: document.getElementById('form-brand-mobile'),
     mobInputBrandName: document.getElementById('mob-brand-name'),
+    mobInputBrandHasEan: document.getElementById('mob-brand-has-ean'),
     mobCategoriesList: document.getElementById('mob-brand-categories-list'),
     
     // Modal Brand Form
@@ -78,6 +79,7 @@ const dom = {
     modalBrandTitle: document.getElementById('modal-brand-title'),
     formBrand: document.getElementById('form-brand'),
     inputBrandName: document.getElementById('brand-name'),
+    inputBrandHasEan: document.getElementById('brand-has-ean'),
     categoriesList: document.getElementById('brand-categories-list'),
     btnCancelBrand: document.getElementById('btn-cancel-brand'),
     btnCloseBrand: document.getElementById('btn-close-brand'),
@@ -139,13 +141,19 @@ function renderTable() {
                 '</div>';
         }
 
+        const hasEan = b.has_ean !== false;
+        const eanBadge = hasEan
+            ? '<span class="mini-chip" style="border-color: rgba(129, 201, 149, 0.4); color: #81c995;">Sì</span>'
+            : '<span class="mini-chip" style="color: var(--text-muted);">No</span>';
+
         return `
             <tr data-id="${_esc(b.id)}">
                 <td>
                     <span class="brand-name-text" style="font-weight: 600; font-size: 14px;">${_esc(b.name)}</span>
                 </td>
                 <td>${catBadges}</td>
-                <td>
+                <td style="text-align: center;">${eanBadge}</td>
+                <td style="text-align: center;">
                     <span class="count-badge">${b.blueprint_count}</span>
                 </td>
                 <td>
@@ -167,6 +175,9 @@ function openBrandModal(brand = null) {
     editingBrandId = brand ? brand.id : null;
     dom.modalBrandTitle.textContent = brand ? 'Modifica Brand' : 'Nuovo Brand';
     dom.inputBrandName.value = brand ? brand.name : '';
+    if (dom.inputBrandHasEan) {
+        dom.inputBrandHasEan.checked = brand ? brand.has_ean !== false : true;
+    }
 
     const selectedIds = new Set(brand && brand.category_ids ? brand.category_ids : []);
 
@@ -201,12 +212,14 @@ async function handleSaveBrand(e) {
     const checkedCats = Array.from(
         dom.categoriesList.querySelectorAll('input[type="checkbox"]:checked')
     ).map(cb => cb.value);
+    const hasEan = dom.inputBrandHasEan ? dom.inputBrandHasEan.checked : true;
 
     try {
         if (editingBrandId) {
-            await api.updateBrand(editingBrandId, { name, category_ids: checkedCats });
+            await api.updateBrand(editingBrandId, { name, has_ean: hasEan, category_ids: checkedCats });
+            showToast('Brand aggiornato con successo.');
         } else {
-            await api.createBrand({ name, category_ids: checkedCats });
+            await api.createBrand({ name, has_ean: hasEan, category_ids: checkedCats });
             showToast('Nuovo brand creato con successo.');
         }
         closeBrandModal();
@@ -277,6 +290,9 @@ function openBrandMobilePanel(brand = null) {
     }
 
     if (dom.mobInputBrandName) dom.mobInputBrandName.value = brand ? brand.name : '';
+    if (dom.mobInputBrandHasEan) {
+        dom.mobInputBrandHasEan.checked = brand ? brand.has_ean !== false : true;
+    }
 
     const selectedIds = new Set(brand && brand.category_ids ? brand.category_ids : []);
     if (dom.mobCategoriesList) {
@@ -315,12 +331,14 @@ async function handleSaveBrandMobile(e) {
     const checkedCats = !dom.mobCategoriesList ? [] : Array.from(
         dom.mobCategoriesList.querySelectorAll('input[type="checkbox"]:checked')
     ).map(cb => cb.value);
+    const hasEan = dom.mobInputBrandHasEan ? dom.mobInputBrandHasEan.checked : true;
 
     try {
         if (editingBrandId) {
-            await api.updateBrand(editingBrandId, { name, category_ids: checkedCats });
+            await api.updateBrand(editingBrandId, { name, has_ean: hasEan, category_ids: checkedCats });
+            showToast('Brand aggiornato con successo.');
         } else {
-            await api.createBrand({ name, category_ids: checkedCats });
+            await api.createBrand({ name, has_ean: hasEan, category_ids: checkedCats });
             showToast('Nuovo brand creato con successo.');
         }
         closeBrandMobilePanel();
