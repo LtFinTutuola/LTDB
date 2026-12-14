@@ -579,8 +579,13 @@ def _apply_confirm_heuristic_reconciliation(
                 _orphan_cleanup(staging_data, old_bp_id)
         return
 
-    # Se rule_update non era stato pre-calcolato (es. DISAMBIGUATION senza proposta) ma i codici differiscono, inducila ora
+    # Se rule_update non era stato pre-calcolato (es. DISAMBIGUATION senza proposta) ma i codici differiscono,
+    # verifica prima se le regole già attive sul brand li unificano già sullo stesso codice normalizzato:
+    # in tal caso NON indurre una nuova regola spuria (es. FIXED [10] su 2 soli codici) ma riusa quella esistente.
+    existing_brand_norm = None
     if not rule and target_bp_id:
+        from src.repositories.pim_repo import heuristic_repo
+
         inc_codes = [
             vcn.sterilize_separators(it.get("vendor_code"))
             for it in (rec.get("incoming_items") or [])
@@ -602,18 +607,31 @@ def _apply_confirm_heuristic_reconciliation(
                 if rc and "#" not in rc:
                     cand_codes.add(rc)
         if inc_codes and cand_codes and (set(inc_codes) != cand_codes):
-            ind_res = vcn.induce_positional_mask(sorted(set(inc_codes) | cand_codes))
-            if ind_res["status"] == vcn.OK:
-                rule = ind_res["rule"]
-                rec["rule_update"] = rule
+            all_codes = sorted(set(inc_codes) | cand_codes)
+            brand_id = staging_data.get("brand_id")
+            active_h = heuristic_repo.get_active_heuristic(db, str(brand_id)) if brand_id else None
+            active_rules = ((active_h.heuristic_metadata or {}).get("rules") or []) if active_h else []
+            if active_rules:
+                applied_existing = {vcn.apply_rules(c, active_rules) for c in all_codes}
+                if len(applied_existing) == 1 and None not in applied_existing:
+                    existing_brand_norm = next(iter(applied_existing))
+            if not existing_brand_norm:
+                ind_res = vcn.induce_positional_mask(all_codes)
+                if ind_res["status"] == vcn.OK:
+                    rule = ind_res["rule"]
+                    rec["rule_update"] = rule
 
     # Caso 1: Conferma di DISAMBIGUATION
     if kind == "DISAMBIGUATION":
         # Trova il blueprint target a DB per recuperare il suo normalized_vendor_code attuale
-        target_bp_norm = None
+        target_bp_norm = existing_brand_norm
         for bp in staging_data.get("blueprints", []):
             if str(bp.get("id")) == str(target_bp_id):
-                target_bp_norm = bp.get("normalized_vendor_code")
+                if existing_brand_norm:
+                    bp["normalized_vendor_code"] = existing_brand_norm
+                    bp["skeleton_vendor_code"] = vcn.compute_skeleton_code(existing_brand_norm)
+                else:
+                    target_bp_norm = bp.get("normalized_vendor_code")
                 break
 
         # Unisci gli articoli al blueprint target
@@ -1080,12 +1098,41 @@ def _apply_reject_heuristic_reconciliation(
 
     # In tutti gli altri casi (Rifiuto DISAMBIGUATION o Rifiuto MASK_UPDATE diretto):
     # L'utente dichiara che sono articoli/modelli diversi -> mantieni separati e registra negative_constraints.
+    # Se il brand ha già una regola colore confermata che NON collassa l'articolo in ingresso sul
+    # blueprint rifiutato, preserviamo la normalizzazione mascherata così i colori successivi dello
+    # stesso nuovo modello potranno agganciarsi in Fast-Path senza ricadere in HITL.
+    from src.repositories.pim_repo import heuristic_repo
+
+    brand_id = staging_data.get("brand_id")
+    active_h = heuristic_repo.get_active_heuristic(db, str(brand_id)) if brand_id else None
+    active_rules = ((active_h.heuristic_metadata or {}).get("rules") or []) if active_h else []
+    target_norms: set[str] = set()
+    for mb in rec.get("matched_db_blueprints") or []:
+        if mb.get("normalized_vendor_code"):
+            target_norms.add(mb["normalized_vendor_code"])
+        for v in mb.get("variants") or []:
+            sc = v.get("supplier_code")
+            if sc and active_rules:
+                applied = vcn.apply_rules(sc, active_rules)
+                if applied:
+                    target_norms.add(applied)
+
     for item in staging_data.get("items", []):
         if item.get("article_blueprint_id") in staging_bp_ids or item.get("item_id") in incoming_item_ids:
             if fallback_norm:
                 item["normalized_vendor_code"] = fallback_norm
             else:
-                item["normalized_vendor_code"] = vcn.clean_code(item.get("vendor_code")) or item.get("normalized_vendor_code")
+                raw_vc = item.get("vendor_code") or ""
+                preserved_norm = None
+                if raw_vc and active_rules:
+                    cand_norm = vcn.normalize_code(raw_vc, active_h)
+                    if cand_norm and "#" in cand_norm and cand_norm not in target_norms:
+                        preserved_norm = cand_norm
+                item["normalized_vendor_code"] = (
+                    preserved_norm
+                    or vcn.clean_code(raw_vc)
+                    or item.get("normalized_vendor_code")
+                )
 
     # Build negative pairs (must-split constraint) between incoming codes and target DB blueprint variant codes
     _record_negative_constraints_on_rejection(rec)

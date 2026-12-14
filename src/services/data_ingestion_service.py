@@ -10,7 +10,7 @@ from src.agents.base import AgentException
 from src.agents.data_extraction_agent import DataExtractionAgent
 from src.agents.article_blueprints_agent import ArticleBlueprintsAgent
 from src.agents.photo_search_agent import PhotoSearchAgent
-from src.repositories.pim_repo import pim_repo, category_repo, heuristic_repo
+from src.repositories.pim_repo import pim_repo, category_repo, heuristic_repo, select_active_heuristic
 from src.schemas.data_ingestion import EnrichedItemSchema, SingleItemIngestionRequest
 from src.services.pim_service import get_or_create_product
 from src.services.wms_service import register_inbound_movement
@@ -181,18 +181,7 @@ def _resolve_items_with_photos(db: Session, brand_id: str, extracted_items: list
     heuristic_warnings = []
     photo_only_items = []
 
-    def _select_active_heuristic(h_list: list):
-        if not h_list:
-            return None
-        confirmed_or_masked = [
-            h for h in h_list
-            if getattr(h, "heuristic_confirmed", False)
-            or (getattr(h, "heuristic_mode", None) not in (None, HeuristicMode.PENDING_COHORT))
-        ]
-        pool = confirmed_or_masked if confirmed_or_masked else h_list
-        return sorted(pool, key=lambda h: getattr(h, "created_at", None) or 0)[-1] if all(getattr(h, "created_at", None) for h in pool) else pool[-1]
-
-    active_h = _select_active_heuristic(heuristics)
+    active_h = select_active_heuristic(heuristics)
     active_mode = getattr(active_h, "heuristic_mode", None) or HeuristicMode.PENDING_COHORT
     brand_embeddings = heuristic_repo.get_embeddings_by_brand(db, brand_id)
     from src.models.pim import BrandHeuristic
@@ -409,13 +398,7 @@ def _resolve_items_with_photos(db: Session, brand_id: str, extracted_items: list
 def _build_heuristic_context(heuristics: list) -> dict:
     if not heuristics:
         return {"mode": HeuristicMode.PENDING_COHORT, "rules": [], "negative_constraints": []}
-    confirmed_or_masked = [
-        h for h in heuristics
-        if getattr(h, "heuristic_confirmed", False)
-        or (getattr(h, "heuristic_mode", None) not in (None, HeuristicMode.PENDING_COHORT))
-    ]
-    pool = confirmed_or_masked if confirmed_or_masked else heuristics
-    h = sorted(pool, key=lambda x: getattr(x, "created_at", None) or 0)[-1] if all(getattr(x, "created_at", None) for x in pool) else pool[-1]
+    h = select_active_heuristic(heuristics)
     meta = getattr(h, "heuristic_metadata", None) or {}
     return {
         "mode": getattr(h, "heuristic_mode", None) or HeuristicMode.PENDING_COHORT,
@@ -995,7 +978,14 @@ def _apply_reconciliations_and_realign(
                     ArticleBlueprint.normalized_vendor_code.contains("#"),
                     ArticleBlueprint.id != str(target_bp_id or ""),
                 ).count()
-                if target_h.heuristic_mode in HeuristicMode.MASKED_MODES or other_masked_bps > 0:
+                # Un'euristica con regole di mascheramento colore non viene mai promossa a
+                # COLOR_AGNOSTIC: il safeguard riguarda il singolo blueprint, non l'intero brand.
+                target_has_rules = bool((target_h.heuristic_metadata or {}).get("rules"))
+                if (
+                    target_h.heuristic_mode in HeuristicMode.MASKED_MODES
+                    or target_has_rules
+                    or other_masked_bps > 0
+                ):
                     target_h = None
 
             if target_h is None:

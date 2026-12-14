@@ -9,6 +9,48 @@ from src.core.logger import get_logger
 
 logger = get_logger()
 
+def _heuristic_rank(h) -> int:
+    """Priorità di un'euristica come 'default del brand' per i codici nuovi (più alto = più prioritaria).
+
+    4: confermata con regole di mascheramento colore (rules non vuote)
+    3: confermata/impostata in una modalità mascherata
+    2: COLOR_AGNOSTIC
+    1: confermata/altra modalità non PENDING_COHORT
+    0: PENDING_COHORT non confermata
+    """
+    mode = getattr(h, "heuristic_mode", None)
+    meta = getattr(h, "heuristic_metadata", None) or {}
+    has_rules = bool(meta.get("rules"))
+    if has_rules and mode != HeuristicMode.PENDING_COHORT:
+        return 4
+    if mode in HeuristicMode.MASKED_MODES:
+        return 3
+    if mode == HeuristicMode.COLOR_AGNOSTIC:
+        return 2
+    if getattr(h, "heuristic_confirmed", False) or mode not in (None, HeuristicMode.PENDING_COHORT):
+        return 1
+    return 0
+
+
+def select_active_heuristic(heuristics) -> Optional[BrandHeuristic]:
+    """Euristica 'default' del brand per i codici nuovi.
+
+    Le euristiche COLOR_AGNOSTIC (tipicamente isolate per singolo blueprint dal safeguard HITL)
+    non devono oscurare un'euristica con regole di mascheramento colore: a parità di priorità
+    vince la più recente per created_at.
+    """
+    h_list = list(heuristics or [])
+    if not h_list:
+        return None
+    ranked = [h for h in h_list if _heuristic_rank(h) > 0]
+    pool = ranked if ranked else h_list
+    best_rank = max(_heuristic_rank(h) for h in pool)
+    top = [h for h in pool if _heuristic_rank(h) == best_rank]
+    if all(getattr(h, "created_at", None) for h in top):
+        return sorted(top, key=lambda h: h.created_at)[-1]
+    return top[-1]
+
+
 class ArticleBlueprintRepository(BaseRepository[ArticleBlueprint, ArticleBlueprintCreate, ArticleBlueprintUpdate]):
     def __init__(self):
         super().__init__(ArticleBlueprint)
@@ -948,16 +990,7 @@ class BrandHeuristicRepository:
 
     def get_active_heuristic(self, db: Session, brand_id: str) -> Optional[BrandHeuristic]:
         """Euristica attiva del brand = la più recente confermata/attiva (o altrimenti l'ultima inserita)."""
-        heuristics = self.get_heuristics_by_brand(db, brand_id)
-        if not heuristics:
-            return None
-        confirmed_or_masked = [
-            h for h in heuristics
-            if getattr(h, "heuristic_confirmed", False)
-            or (getattr(h, "heuristic_mode", None) not in (None, "PENDING_COHORT"))
-        ]
-        pool = confirmed_or_masked if confirmed_or_masked else heuristics
-        return sorted(pool, key=lambda h: h.created_at or 0)[-1] if all(h.created_at for h in pool) else pool[-1]
+        return select_active_heuristic(self.get_heuristics_by_brand(db, brand_id))
 
     def get_heuristics_by_brand(self, db: Session, brand_id: str) -> list[BrandHeuristic]:
         return db.query(BrandHeuristic).filter(BrandHeuristic.brand_id == brand_id).all()

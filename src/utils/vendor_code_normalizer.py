@@ -130,6 +130,8 @@ def extract_root_and_color(
                 heuristic_mode = "COLOR_MASKED_DELIMITED"
                 if color_segment_index is None:
                     color_segment_index = r.get("color_segment_index")
+                if root_length is None and r.get("color_position") == "TRAILING":
+                    root_length = r.get("root_length")
                 break
             elif r.get("type") == "FIXED" and root_length is None:
                 m_pos = r.get("masked_positions", [])
@@ -138,6 +140,9 @@ def extract_root_and_color(
             elif r.get("type") == "ELASTIC" and root_length is None:
                 pfx = r.get("prefix", "")
                 root_length = len(pfx.replace("@", ""))
+        # Stato incoerente (COLOR_AGNOSTIC con regole FIXED/ELASTIC): le regole prevalgono
+        if (heuristic_mode or "").upper() == "COLOR_AGNOSTIC":
+            heuristic_mode = "COLOR_MASKED_COMPACT"
 
     mode = (heuristic_mode or "").upper()
     if mode == "COLOR_AGNOSTIC":
@@ -148,6 +153,10 @@ def extract_root_and_color(
         c_idx = -1 if color_segment_index is None else color_segment_index
         # Rettifica 2.A: guardia contro IndexError e segmenti insufficienti
         if len(segments) < 2:
+            # Separator-agnostic: codice compatto (senza separatore) di una regola delimitata,
+            # con segmento colore finale e lunghezza radice nota.
+            if root_length and len(sterilized) > root_length and c_idx in (-1, 1):
+                return (sterilized, sterilized[:root_length], sterilized[root_length:])
             return (sterilized, sterilized, "")
         if c_idx >= len(segments) or c_idx < -len(segments):
             return (sterilized, sterilized, "")
@@ -274,8 +283,9 @@ def score_embedding_compatibility(
 
     if code_sep_count == exp_sep_count:
         score += 0.25
-    elif mode == "COLOR_MASKED_COMPACT" and exp_sep_count == 0 and code_sep_count == 1:
-        # Fallback Separator-Agnostic accettato
+    elif {code_sep_count, exp_sep_count} == {0, 1} and mode in _MASKED_MODES:
+        # Fallback Separator-Agnostic bidirezionale: la presenza/assenza del separatore
+        # tra radice e colore non deve cambiare l'esito del matching.
         score += 0.20
 
     # 2. Root length check
@@ -308,10 +318,14 @@ def score_embedding_compatibility(
     if score >= 0.70 and color_len > 0:
         if mode in ("COLOR_MASKED_DELIMITED", "DELIMITED"):
             segs = sterilized_code.split("@")
-            norm_idx = -1 if c_idx is None else (c_idx if c_idx >= 0 else len(segs) + c_idx)
-            if 0 <= norm_idx < len(segs):
-                segs[norm_idx] = MASK_CHAR
-                masked_code = "@".join(segs)
+            if len(segs) < 2:
+                # Codice compatto: forma canonica identica a quella del codice delimitato
+                masked_code = f"{root_str}@{MASK_CHAR}"
+            else:
+                norm_idx = -1 if c_idx is None else (c_idx if c_idx >= 0 else len(segs) + c_idx)
+                if 0 <= norm_idx < len(segs):
+                    segs[norm_idx] = MASK_CHAR
+                    masked_code = "@".join(segs)
         else:
             if "@" in sterilized_code and sterilized_code.startswith(root_str + "@"):
                 masked_code = f"{root_str}@{MASK_CHAR * color_len}"
@@ -537,6 +551,8 @@ def apply_rule(raw: str, rule: dict[str, Any]) -> Optional[str]:
         segs = sterilized.split("@")
         num_segs = rule.get("num_segments")
         c_idx = rule.get("color_segment_index")
+        if len(segs) == 1 and c_idx is not None:
+            return _apply_delimited_compact(segs[0], rule)
         if num_segs is not None and len(segs) != num_segs:
             return None
         if len(segs) < 2 or c_idx is None:
@@ -556,13 +572,16 @@ def apply_rule(raw: str, rule: dict[str, Any]) -> Optional[str]:
         return None
     if rtype == "FIXED":
         if len(code) != rule.get("length") or compute_invariant_signature(code) != rule.get("signature"):
-            return None
+            # Separator-agnostic: riallinea il codice al layout di separatori della regola
+            code = _conform_to_signature(code, rule.get("signature") or "")
+            if code is None or len(code) != rule.get("length"):
+                return None
         masked = set(rule.get("masked_positions", []))
         return "".join(MASK_CHAR if i in masked else ch for i, ch in enumerate(code))
     if rtype == "ELASTIC":
         prefix, suffix = rule.get("prefix", ""), rule.get("suffix", "")
         if len(code) < len(prefix) + len(suffix) + 1:
-            return None
+            return _apply_elastic_skeleton(code, prefix, suffix)
         # Supporta sia il separatore originale che '@'
         code_compat = code.replace("@", "-")
         matched = False
@@ -572,9 +591,52 @@ def apply_rule(raw: str, rule: dict[str, Any]) -> Optional[str]:
             code = code_compat
             matched = True
         if not matched:
-            return None
+            return _apply_elastic_skeleton(code, prefix, suffix)
         return f"{prefix}{MASK_CHAR}{suffix}"
     return None
+
+
+_COMPACT_COLOR_MAX_LEN = 5
+
+
+def _apply_delimited_compact(code: str, rule: dict[str, Any]) -> Optional[str]:
+    """
+    Separator-agnostic per regole DELIMITED con segmento colore FINALE: un codice senza alcun
+    separatore (es. 'BH109209002') viene spezzato con `root_length` e restituisce la stessa forma
+    canonica del codice delimitato ('BH109209@#'). Richiede che la regola porti `root_length`.
+    """
+    if rule.get("color_position") != "TRAILING" or rule.get("num_segments") != 2:
+        return None
+    root_len = rule.get("root_length")
+    if not root_len or root_len < MIN_PROTECTED_CHARS:
+        return None
+    if not code.isalnum() or len(code) <= root_len:
+        return None
+    color_len = len(code) - root_len
+    if not (1 <= color_len <= _COMPACT_COLOR_MAX_LEN):
+        return None
+    return f"{code[:root_len]}@{MASK_CHAR}"
+
+
+def _conform_to_signature(code: str, signature: str) -> Optional[str]:
+    """Reinserisce/rimuove i separatori di `code` secondo il layout di `signature` ('xxxx-xxx')."""
+    alnum = "".join(ch for ch in code if ch.isalnum())
+    if not signature or len(alnum) != sum(1 for s in signature if s == "x"):
+        return None
+    it = iter(alnum)
+    return "".join(next(it) if s == "x" else s for s in signature)
+
+
+def _apply_elastic_skeleton(code: str, prefix: str, suffix: str) -> Optional[str]:
+    """Match ELASTIC ignorando i separatori (confronto sugli scheletri alfanumerici)."""
+    sk_code = compute_skeleton_code(code)
+    sk_prefix = compute_skeleton_code(prefix)
+    sk_suffix = compute_skeleton_code(suffix)
+    if len(sk_code) < len(sk_prefix) + len(sk_suffix) + 1:
+        return None
+    if not sk_code.startswith(sk_prefix) or (sk_suffix and not sk_code.endswith(sk_suffix)):
+        return None
+    return f"{prefix}{MASK_CHAR}{suffix}"
 
 
 def apply_rules(raw: str, rules: list[dict[str, Any]]) -> Optional[str]:
@@ -623,12 +685,14 @@ def normalize_code(raw: str, heuristic: Any = None) -> str:
         return sterilized
 
     mode = getattr(heuristic, "heuristic_mode", None)
-    if mode == "COLOR_AGNOSTIC":
+    metadata = getattr(heuristic, "heuristic_metadata", None) or {}
+    rules = metadata.get("rules", [])
+    # COLOR_AGNOSTIC "puro" (nessuna regola colore): il codice resta invariato.
+    # Con regole presenti lo stato è incoerente (promozione impropria): le regole prevalgono.
+    if mode == "COLOR_AGNOSTIC" and not rules:
         return sterilized
 
     # 1. Regole esplicite in metadata
-    metadata = getattr(heuristic, "heuristic_metadata", None) or {}
-    rules = metadata.get("rules", [])
     out = apply_rules(raw, rules)
     if out is not None:
         return out
@@ -731,6 +795,10 @@ def induce_positional_mask(
             "color_segment_index": color_seg_idx,
             "heuristic_mode": "COLOR_MASKED_DELIMITED",
         }
+        if num_segs == 2 and color_seg_idx == 1:
+            # Metadati per il fallback separator-agnostic (colore finale, radice di lunghezza nota)
+            rule["color_position"] = "TRAILING"
+            rule["root_length"] = invariant_len
         if _violates_negative(rule, negative_pairs or []):
             return _fail(NEGATIVE_CONSTRAINT_VIOLATION, "la regola collasserebbe un'esclusione nota")
         return {"status": OK, "rule": rule, "detail": ""}
