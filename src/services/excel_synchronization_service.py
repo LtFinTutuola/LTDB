@@ -1176,6 +1176,7 @@ def ingest_pushed_sales(
 
     sales_to_insert = []
     sales_to_update = []
+    updated_previous_values: List[Dict[str, Any]] = []
     confirmed_row_indexes = []
     price_changed_row_indexes: Set[int] = set()
     selling_price_changed_row_indexes: Set[int] = set()
@@ -1210,6 +1211,23 @@ def ingest_pushed_sales(
 
         existing_record = existing_by_row.get(row_idx)
         if existing_record:
+            prev_snapshot = {
+                "id": str(existing_record.id),
+                "excel_row_index": existing_record.excel_row_index,
+                "excel_file_column": existing_record.excel_file_column,
+                "starting_price": existing_record.starting_price,
+                "selling_price": existing_record.selling_price,
+                "is_exchange": bool(existing_record.is_exchange),
+                "raw_article_code": existing_record.raw_article_code,
+                "status": (
+                    existing_record.status.value
+                    if hasattr(existing_record.status, "value")
+                    else str(existing_record.status)
+                ),
+                "excel_synced": bool(existing_record.excel_synced),
+                "article_id": str(existing_record.article_id) if existing_record.article_id else None,
+                "transaction_id": str(existing_record.transaction_id) if existing_record.transaction_id else None,
+            }
             if (
                 existing_record.status == ExcelSaleStatus.RECONCILED
                 and status == ExcelSaleStatus.UNPROCESSABLE
@@ -1270,6 +1288,7 @@ def ingest_pushed_sales(
             if changed:
                 db.add(existing_record)
                 sales_to_update.append(existing_record)
+                updated_previous_values.append(prev_snapshot)
         else:
             from src.utils.article_code_normalizer import normalize_excel_article_code
             newly_inserted_row_indexes.add(row_idx)
@@ -1412,21 +1431,28 @@ def ingest_pushed_sales(
     inserted_or_updated_ids = [str(r.id) for r in created_records] + [str(r.id) for r in sales_to_update]
 
     _record_sync(True, len(inserted_or_updated_ids))
+    log_kwargs: Dict[str, Any] = {
+        "target_date": str(target_date),
+        "records_inserted": len(created_records),
+        "records_updated": len(sales_to_update),
+        "confirmed_count": len(confirmed_row_indexes),
+        "full_state_emitted": state_to_return is not None,
+        "has_active_transaction": has_active_transaction,
+    }
+    if sales_to_update:
+        log_kwargs["previous_values"] = updated_previous_values
+        log_kwargs["payload_rows"] = [item.model_dump(mode="json") for item in rows]
     logger.log_execution(
         "excel_synchronization_service",
         "ingest_pushed_sales",
         "ok",
-        target_date=str(target_date),
-        records_inserted=len(created_records),
-        records_updated=len(sales_to_update),
-        confirmed_count=len(confirmed_row_indexes),
-        full_state_emitted=state_to_return is not None,
-        has_active_transaction=has_active_transaction,
+        **log_kwargs,
     )
 
     return {
         "confirmed_row_indexes": confirmed_row_indexes,
         "inserted_ids": inserted_or_updated_ids,
+        "updated_count": len(sales_to_update),
         "full_state": state_to_return,
         "agent_commands": agent_commands,
         "has_active_transaction": has_active_transaction,

@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Body
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -60,14 +60,19 @@ def push_batch(
             agent_status=payload.agent_status.model_dump() if payload.agent_status is not None else None,
         )
         latency_ms = int((time.time() - start_time) * 1000)
+        push_log_kwargs: Dict[str, Any] = {
+            "path": "/api/v1/excel-synchronization/push-batch",
+            "latency_ms": latency_ms,
+            "confirmed_count": len(result["confirmed_row_indexes"]),
+            "inserted_count": len(result["inserted_ids"]),
+        }
+        if result.get("updated_count", 0) > 0:
+            push_log_kwargs["payload"] = payload.model_dump(mode="json")
         logger.log_execution(
             "excel_synchronization_router",
             "push_batch",
             "ok",
-            path="/api/v1/excel-synchronization/push-batch",
-            latency_ms=latency_ms,
-            confirmed_count=len(result["confirmed_row_indexes"]),
-            inserted_count=len(result["inserted_ids"])
+            **push_log_kwargs,
         )
         return ExcelPushBatchResponse(
             status="success",

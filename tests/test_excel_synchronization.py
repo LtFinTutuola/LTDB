@@ -1257,5 +1257,136 @@ def test_heartbeat_matching_hash_marks_unsynced_ui_rows_once_then_skips_writes(d
     assert [s for s in executed_sql if s.startswith("UPDATE EXCEL_SALES")] == []
 
 
+def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session, monkeypatch):
+    """
+    Verifies that push-batch / ingest_pushed_sales logs `previous_values`, `payload_rows`,
+    and router `payload` ONLY when existing ExcelSale records are updated (`records_updated > 0`),
+    leaving insert-only, no-op, and heartbeat logs compact.
+    """
+    from src.routers import excel_synchronization_router
+    from src.services import excel_synchronization_service
+
+    client = TestClient(app)
+
+    captured_logs: list[dict] = []
+    orig_service_log = excel_synchronization_service.logger.log_execution
+    orig_router_log = excel_synchronization_router.logger.log_execution
+
+    def _spy_service(component, event, status="ok", **kwargs):
+        captured_logs.append({"component": component, "event": event, "status": status, **kwargs})
+        return orig_service_log(component, event, status, **kwargs)
+
+    def _spy_router(component, event, status="ok", **kwargs):
+        captured_logs.append({"component": component, "event": event, "status": status, **kwargs})
+        return orig_router_log(component, event, status, **kwargs)
+
+    monkeypatch.setattr(excel_synchronization_service.logger, "log_execution", _spy_service)
+    monkeypatch.setattr(excel_synchronization_router.logger, "log_execution", _spy_router)
+
+    target_day = "2026-12-14"
+
+    # 1. Insert-only push: must NOT log payload or previous_values
+    captured_logs.clear()
+    res_insert = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={
+            "date": target_day,
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 100.0,
+                    "selling_price": 100.0,
+                    "is_exchange": False,
+                    "raw_article_code": "OLD-CODE-1",
+                    "is_unprocessable": False,
+                }
+            ],
+        },
+    )
+    assert res_insert.status_code == 200
+    ingest_log_1 = next(e for e in captured_logs if e["event"] == "ingest_pushed_sales")
+    router_log_1 = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert ingest_log_1["records_inserted"] == 1
+    assert ingest_log_1["records_updated"] == 0
+    assert "previous_values" not in ingest_log_1
+    assert "payload_rows" not in ingest_log_1
+    assert "payload" not in router_log_1
+
+    # 2. Idempotent no-op push: must NOT log payload or previous_values
+    captured_logs.clear()
+    res_noop = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={
+            "date": target_day,
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 100.0,
+                    "selling_price": 100.0,
+                    "is_exchange": False,
+                    "raw_article_code": "OLD-CODE-1",
+                    "is_unprocessable": False,
+                }
+            ],
+        },
+    )
+    assert res_noop.status_code == 200
+    ingest_log_2 = next(e for e in captured_logs if e["event"] == "ingest_pushed_sales")
+    router_log_2 = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert ingest_log_2["records_updated"] == 0
+    assert "previous_values" not in ingest_log_2
+    assert "payload_rows" not in ingest_log_2
+    assert "payload" not in router_log_2
+
+    # 3. Update push: MUST log previous_values, payload_rows, and router payload
+    captured_logs.clear()
+    res_update = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={
+            "date": target_day,
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 4,
+                    "starting_price": 100.0,
+                    "selling_price": 29.0,
+                    "is_exchange": False,
+                    "raw_article_code": "NEW-CODE-1",
+                    "is_unprocessable": False,
+                }
+            ],
+        },
+    )
+    assert res_update.status_code == 200
+    ingest_log_3 = next(e for e in captured_logs if e["event"] == "ingest_pushed_sales")
+    router_log_3 = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert ingest_log_3["records_updated"] == 1
+    assert len(ingest_log_3["previous_values"]) == 1
+    prev = ingest_log_3["previous_values"][0]
+    assert prev["excel_row_index"] == 2
+    assert prev["excel_file_column"] == 0
+    assert prev["selling_price"] == 100.0
+    assert prev["raw_article_code"] == "OLD-CODE-1"
+    assert len(ingest_log_3["payload_rows"]) == 1
+    assert ingest_log_3["payload_rows"][0]["selling_price"] == 29.0
+    assert ingest_log_3["payload_rows"][0]["raw_article_code"] == "NEW-CODE-1"
+    assert "payload" in router_log_3
+    assert router_log_3["payload"]["date"] == target_day
+    assert router_log_3["payload"]["rows"][0]["selling_price"] == 29.0
+
+    # 4. Heartbeat push (rows=[]): must NOT log payload
+    captured_logs.clear()
+    res_hb = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={"date": target_day, "rows": []},
+    )
+    assert res_hb.status_code == 200
+    router_log_4 = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert "payload" not in router_log_4
+
+
+
 
 
