@@ -742,3 +742,121 @@ def test_confirm_heuristic_reconciliation_uses_category_names(client, db_session
     assert resolved_bp["is_new"] is False
     assert resolved_bp["category"] == {"id": str(macro.id), "description": "Borse"}
     assert resolved_bp["sub_category"] == {"id": str(sub.id), "description": "Hobo Bag"}
+
+
+def test_category_parent_and_subcategories_relationships(db_session):
+    """Verify Category.parent is many-to-one and Category.subcategories is one-to-many."""
+    macro = Category(name="Tessile", description="Macro Tessile")
+    db_session.add(macro)
+    db_session.flush()
+    sub = Category(name="Pashmine", description="Sub Pashmine", parent_id=macro.id)
+    db_session.add(sub)
+    db_session.commit()
+
+    db_session.refresh(macro)
+    db_session.refresh(sub)
+
+    assert macro.parent is None
+    assert [c.id for c in macro.subcategories] == [sub.id]
+    assert sub.parent is not None
+    assert sub.parent.id == macro.id
+    assert sub.subcategories == []
+
+
+def test_confirm_heuristic_reconciliation_parent_category_with_children(client, db_session):
+    """Regression test for Dec 12 Piùforty/Tessile bug: target DB blueprint assigned to a parent category with children."""
+    brand = Brand(name="Piùforty")
+    db_session.add(brand)
+    db_session.flush()
+
+    macro = Category(name="Tessile", description="Macro Tessile")
+    db_session.add(macro)
+    db_session.flush()
+    sub = Category(name="Pashmine", description="Sub Pashmine", parent_id=macro.id)
+    db_session.add(sub)
+    db_session.flush()
+
+    db_bp = ArticleBlueprint(
+        brand_id=brand.id,
+        category_id=macro.id,
+        normalized_vendor_code="P0414-BOSS",
+        article_name="Pantofole The boss",
+        description="Desc",
+        extended_description="Ext",
+        tags=["pantofole"],
+        materials=["tessuto"],
+    )
+    db_session.add(db_bp)
+    db_session.commit()
+
+    staging_bp_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
+    rec_id = str(uuid.uuid4())
+    staging_data = {
+        "brand_id": str(brand.id),
+        "brand_name": brand.name,
+        "blueprints": [
+            {
+                "id": staging_bp_id,
+                "is_new": True,
+                "article_name": "Ciabatte in peluche",
+                "description": "Desc",
+                "extended_description": "Ext",
+                "category": {"id": str(macro.id), "description": "Tessile"},
+                "sub_category": None,
+                "tags": ["pantofole"],
+                "materials": [],
+            }
+        ],
+        "items": [
+            {
+                "item_id": "item-piuforty-1",
+                "vendor_code": "P0414-LADY",
+                "quantity": 1,
+                "colors": ["pink"],
+                "article_blueprint_id": staging_bp_id,
+            }
+        ],
+        "heuristic_reconciliations": [
+            {
+                "reconciliation_id": rec_id,
+                "status": "PENDING_USER_CONFIRMATION",
+                "requires_confirmation": True,
+                "kind": "MASK_UPDATE",
+                "staging_blueprint_ids": [staging_bp_id],
+                "incoming_items": [{"item_id": "item-piuforty-1", "vendor_code": "P0414-LADY"}],
+                "merge_target_blueprint_id": str(db_bp.id),
+                "matched_db_blueprints": [{"id": str(db_bp.id), "article_name": db_bp.article_name}],
+                "rule_update": {
+                    "type": "DELIMITED",
+                    "num_segments": 2,
+                    "color_segment_index": 1,
+                    "heuristic_mode": "COLOR_MASKED_DELIMITED",
+                },
+            }
+        ],
+    }
+    job = StagingArea(
+        id=job_id,
+        status=JobStatus.COMPLETED.value,
+        file_path="/dummy/piuforty.pdf",
+        data=staging_data,
+        revision_count=0,
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    payload = {
+        "operations": [
+            {"op": "confirm_heuristic_reconciliation", "reconciliation_id": rec_id}
+        ]
+    }
+    response = client.put(f"/api/v1/ingestion/staging/{job_id}", json=payload)
+    assert response.status_code == 200
+    data = response.json()["data"]
+    resolved_bp = next(bp for bp in data["blueprints"] if bp["id"] == str(db_bp.id))
+    assert resolved_bp["is_new"] is False
+    assert resolved_bp["category"] == {"id": str(macro.id), "description": "Tessile"}
+    assert resolved_bp["sub_category"] is None
+    updated_item = next(it for it in data["items"] if it["item_id"] == "item-piuforty-1")
+    assert updated_item["article_blueprint_id"] == str(db_bp.id)

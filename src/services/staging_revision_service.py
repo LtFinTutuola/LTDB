@@ -1191,13 +1191,13 @@ def _resolve_blueprint_ref(
         cat_dict = None
         sub_cat_dict = None
         if db_bp.category:
-            parent_cat = db_bp.category.parent
-            if not parent_cat and db_bp.category.parent_id:
-                parent_cat = db.query(Category).filter(Category.id == db_bp.category.parent_id).first()
-
-            if parent_cat:
-                cat_dict = {"id": str(parent_cat.id), "description": parent_cat.name}
-                sub_cat_dict = {"id": str(db_bp.category.id), "description": db_bp.category.name}
+            if db_bp.category.parent_id:
+                parent_cat = db_bp.category.parent or db.query(Category).filter(Category.id == db_bp.category.parent_id).first()
+                if parent_cat:
+                    cat_dict = {"id": str(parent_cat.id), "description": parent_cat.name}
+                    sub_cat_dict = {"id": str(db_bp.category.id), "description": db_bp.category.name}
+                else:
+                    cat_dict = {"id": str(db_bp.category.id), "description": db_bp.category.name}
             else:
                 cat_dict = {"id": str(db_bp.category.id), "description": db_bp.category.name}
 

@@ -63,10 +63,14 @@ class Category(Base, UUIDMixin, TimestampMixin):
     description: Mapped[str] = mapped_column(String, nullable=False)
 
     # Adjacency List relationships
+    parent: Mapped[Optional["Category"]] = relationship(
+        "Category",
+        remote_side="[Category.id]",
+        back_populates="subcategories",
+    )
     subcategories: Mapped[List["Category"]] = relationship(
         "Category",
-        backref="parent",
-        remote_side="[Category.id]"
+        back_populates="parent",
     )
     
     # Relationships
