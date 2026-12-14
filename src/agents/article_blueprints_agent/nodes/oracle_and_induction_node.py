@@ -105,6 +105,20 @@ def _induce_mask_for_candidate(
         if full_res["status"] != vcn.OK and pair_res["status"] == vcn.OK:
             return pair_res
         if (
+            full_res["status"] != vcn.OK
+            and not (
+                full_res["status"] == vcn.NEGATIVE_CONSTRAINT_VIOLATION
+                and not full_res.get("violates_input_pair")
+                and full_res.get("candidate_rule")
+            )
+            and pair_res["status"] == vcn.NEGATIVE_CONSTRAINT_VIOLATION
+            and not pair_res.get("violates_input_pair")
+            and pair_res.get("candidate_rule")
+        ):
+            if vcn.pairs_match_negative(set(codes), set(cand_codes), negatives):
+                return {**pair_res, "violates_input_pair": True}
+            return pair_res
+        if (
             pair_res["status"] == vcn.OK
             and existing_rule
             and existing_rule.get("masked_positions")
@@ -458,6 +472,59 @@ async def oracle_and_induction_node(state: BlueprintsGraphState) -> dict:
                             mode = "COLOR_MASKED"
                             _attach(cluster, cand, vcn.apply_rules(codes[0], rules) or cand.get("normalized_vendor_code"))
                         handled = True
+                    elif (
+                        res["status"] == vcn.NEGATIVE_CONSTRAINT_VIOLATION
+                        and not res.get("violates_input_pair")
+                        and not vcn.pairs_match_negative(set(codes), cand_codes, negatives)
+                        and res.get("candidate_rule")
+                    ):
+                        # La coppia in ingresso non è vietata: il conflitto riguarda altre coppie storiche.
+                        # Proponi la regola candidata SOLO via HITL esplicito (mai auto-attach silente).
+                        candidate_rule = res["candidate_rule"]
+                        violated_pairs = res.get("violated_pairs") or []
+                        new_rules = vcn.merge_rule(rules, candidate_rule)
+                        affected = _affected_db_blueprints(cohort, new_rules)
+                        cand_in_affected = any(a.get("id") == cand.get("id") for a in affected)
+                        ordered_affected = (
+                            [cand] + [a for a in affected if a.get("id") != cand.get("id")]
+                            if not cand_in_affected
+                            else sorted(affected, key=lambda a: 0 if a.get("id") == cand.get("id") else 1)
+                        )
+                        explanation = (
+                            "Le posizioni variabili del codice identificano il colore; "
+                            "il resto del codice identifica il modello."
+                        )
+                        warnings.append(
+                            f"induction: '{codes[0]}' vs '{cand.get('article_name')}' -> {res['status']} su altre "
+                            f"{len(violated_pairs)} coppie storiche: proposta regola candidata via conferma HITL."
+                        )
+                        rec = _record(
+                            kind="MASK_UPDATE",
+                            status=STATUS_PENDING,
+                            requires_confirmation=True,
+                            staging_blueprint_ids=[cluster["id"]],
+                            incoming_items=_incoming_view(cluster),
+                            matched_db_blueprints=[_db_bp_view(a) for a in ordered_affected],
+                            proposed_heuristic_update=_proposal(rules, candidate_rule, codes[0], explanation),
+                            rule_update=candidate_rule,
+                            mode_update=candidate_rule.get("heuristic_mode", "COLOR_MASKED"),
+                            color_segment_index=candidate_rule.get("color_segment_index"),
+                            merge_target_blueprint_id=cand["id"],
+                            conflicting_negative_pairs=violated_pairs,
+                            oracle={
+                                "final_score": _get_score(best_res),
+                                "raw_score": getattr(best_res, "raw_score", _get_score(best_res)),
+                                "ambiguity_reason": getattr(best_res, "ambiguity_reason", None),
+                                "code_verdict": getattr(best_res, "code_verdict", "NEUTRAL"),
+                                "color_relation": relation,
+                                "dimensions": _serialize_dimensions(getattr(best_res, "dimensions", {})),
+                                "reasoning": getattr(best_res, "reasoning", ""),
+                            },
+                        )
+                        cluster["_heuristic_reconciliation_id"] = rec["reconciliation_id"]
+                        records.append(rec)
+                        remaining.append(cluster)
+                        handled = True
                     else:
                         # Induzione fallita (H3): devia a DISAMBIGUATION
                         warnings.append(
@@ -490,7 +557,17 @@ async def oracle_and_induction_node(state: BlueprintsGraphState) -> dict:
                     # Stesso modello ma colore non dimostrabilmente diverso (A3 / H3)
                     all_codes = sorted(set(codes) | cand_codes)
                     ind_res = _induce_mask_for_candidate(codes, cand_codes, _existing_rule_for(all_codes[0], rules), negatives)
-                    proposed_rule = ind_res["rule"] if ind_res["status"] == vcn.OK else None
+                    if ind_res["status"] == vcn.OK:
+                        proposed_rule = ind_res["rule"]
+                    elif (
+                        ind_res["status"] == vcn.NEGATIVE_CONSTRAINT_VIOLATION
+                        and not ind_res.get("violates_input_pair")
+                        and not vcn.pairs_match_negative(set(codes), cand_codes, negatives)
+                        and ind_res.get("candidate_rule")
+                    ):
+                        proposed_rule = ind_res["candidate_rule"]
+                    else:
+                        proposed_rule = None
                     explanation = "Le posizioni variabili del codice identificano il colore; il resto identifica il modello."
                     rec = _record(
                         kind="DISAMBIGUATION",

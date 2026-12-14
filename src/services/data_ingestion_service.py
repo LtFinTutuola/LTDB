@@ -16,7 +16,7 @@ from src.services.pim_service import get_or_create_product
 from src.services.wms_service import register_inbound_movement
 from src.repositories import staging_repo
 from src.models.staging import JobStatus, JobType
-from src.models.pim import HeuristicMode
+from src.models.pim import BrandHeuristic, HeuristicMode
 from src.core.logger import get_logger
 from src.services.search_service import invalidate_search_cache
 from src.utils import vendor_code_normalizer as vcn
@@ -910,7 +910,7 @@ def _apply_reconciliations_and_realign(
     e riallinea retroattivamente i codici normalizzati dei blueprint esistenti nel DB,
     eseguendo anche gli eventuali split e merge retroattivi approvati dall'utente (HITL).
     """
-    from src.models.pim import ArticleBlueprint, ArticlePhoto, BrandHeuristic
+    from src.models.pim import ArticleBlueprint, ArticlePhoto
     from src.repositories.wms_repo import wms_repo
     from sqlalchemy.orm import selectinload
 
@@ -931,6 +931,70 @@ def _apply_reconciliations_and_realign(
     rejected_split_bp_ids: set[str] = set()
     accepted_merges: list[dict] = []
     rejected_merges: list[dict] = []
+    pruned_code_sets: list[tuple[set[str], set[str]]] = []
+
+    def _append_negative_pairs(pairs: list) -> None:
+        nonlocal changed
+        existing_neg_norms = {
+            tuple(np)
+            for p in negatives
+            if isinstance(p, (list, tuple)) and len(p) == 2
+            and (np := vcn.normalize_negative_pair(p[0], p[1])) is not None
+        }
+        for pair in pairs or []:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            norm_pair = vcn.normalize_negative_pair(pair[0], pair[1])
+            if norm_pair is not None and tuple(norm_pair) not in existing_neg_norms:
+                negatives.append(norm_pair)
+                existing_neg_norms.add(tuple(norm_pair))
+                changed = True
+
+    def _extract_rec_code_sets(rec_obj: dict) -> tuple[set[str], set[str]]:
+        inc_set: set[str] = set()
+        for it in (rec_obj.get("incoming_items") or []):
+            for raw_c in (it.get("vendor_code"), it.get("raw_vendor_code")):
+                sc = vcn.sterilize_separators(raw_c)
+                if sc:
+                    inc_set.add(sc)
+            for v in (it.get("variants") or []):
+                sc = vcn.sterilize_separators(v.get("supplier_code"))
+                if sc:
+                    inc_set.add(sc)
+        cand_set: set[str] = set()
+        t_bp_id = str(rec_obj.get("merge_target_blueprint_id") or "")
+        all_mbs = (rec_obj.get("matched_db_blueprints") or []) + (rec_obj.get("affected_db_blueprints") or [])
+        target_mbs = [mb for mb in all_mbs if not t_bp_id or str(mb.get("id")) == t_bp_id]
+        if not target_mbs:
+            target_mbs = all_mbs
+        for mb in target_mbs:
+            for v in (mb.get("variants") or []):
+                sc = vcn.sterilize_separators(v.get("supplier_code"))
+                if sc:
+                    cand_set.add(sc)
+            raw_mb = vcn.sterilize_separators(mb.get("raw_vendor_code"))
+            if raw_mb:
+                cand_set.add(raw_mb)
+        return inc_set, cand_set
+
+    def _prune_negatives(
+        neg_list: list[list[str]], inc_set: set[str], cand_set: set[str]
+    ) -> tuple[list[list[str]], bool]:
+        if not inc_set or not cand_set:
+            return neg_list, False
+        kept: list[list[str]] = []
+        removed = False
+        for pair in neg_list:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                np = vcn.normalize_negative_pair(pair[0], pair[1])
+                if np is not None and (
+                    (np[0] in inc_set and np[1] in cand_set)
+                    or (np[1] in inc_set and np[0] in cand_set)
+                ):
+                    removed = True
+                    continue
+            kept.append(pair)
+        return kept, removed
 
     for rec in reconciliations or []:
         st = rec.get("status") or "NOT_REQUIRED"
@@ -946,10 +1010,7 @@ def _apply_reconciliations_and_realign(
                     fix["new_colors"],
                     commit_changes=False,
                 )
-            for pair in rec.get("negative_pairs") or []:
-                if pair not in negatives and pair[::-1] not in negatives:
-                    negatives.append(pair)
-                    changed = True
+            _append_negative_pairs(rec.get("negative_pairs") or [])
             src_split_id = rec.get("split_source_blueprint_id") or rec.get("source_blueprint_id")
             if kind == "RETROACTIVE_SPLIT" and src_split_id:
                 rejected_split_bp_ids.add(str(src_split_id))
@@ -1024,39 +1085,25 @@ def _apply_reconciliations_and_realign(
 
         if kind == "RETROACTIVE_MERGE" and st in ("ACCEPTED", "CONFIRMED"):
             accepted_merges.append(rec)
+            inc_codes, cand_codes = _extract_rec_code_sets(rec)
+            if inc_codes and cand_codes:
+                pruned_code_sets.append((inc_codes, cand_codes))
+            negatives, pruned = _prune_negatives(negatives, inc_codes, cand_codes)
+            if pruned:
+                changed = True
             continue
 
         # Se l'utente ha confermato esplicitamente una riconciliazione, rimuovi eventuali vincoli
         # negativi pregressi tra i codici dell'articolo in ingresso e il blueprint target confermato.
         if st in ("ACCEPTED", "CONFIRMED") and rec.get("merge_target_blueprint_id"):
-            target_bp_id = str(rec["merge_target_blueprint_id"])
-            inc_codes = {
-                vcn.sterilize_separators(it.get("vendor_code"))
-                for it in (rec.get("incoming_items") or [])
-                if it.get("vendor_code")
-            }
-            cand_codes: set[str] = set()
-            for mb in (rec.get("matched_db_blueprints") or []) + (rec.get("affected_db_blueprints") or []):
-                if str(mb.get("id")) == target_bp_id:
-                    for v in mb.get("variants") or []:
-                        if v.get("supplier_code"):
-                            cand_codes.add(vcn.sterilize_separators(v["supplier_code"]))
+            inc_codes, cand_codes = _extract_rec_code_sets(rec)
             if inc_codes and cand_codes:
-                new_negatives = []
-                for pair in negatives:
-                    if len(pair) == 2 and (
-                        (pair[0] in inc_codes and pair[1] in cand_codes)
-                        or (pair[1] in inc_codes and pair[0] in cand_codes)
-                    ):
-                        changed = True
-                        continue
-                    new_negatives.append(pair)
-                negatives = new_negatives
-
-        for pair in rec.get("negative_pairs") or []:
-            if pair not in negatives and pair[::-1] not in negatives:
-                negatives.append(pair)
+                pruned_code_sets.append((inc_codes, cand_codes))
+            negatives, pruned = _prune_negatives(negatives, inc_codes, cand_codes)
+            if pruned:
                 changed = True
+
+        _append_negative_pairs(rec.get("negative_pairs") or [])
 
         color_seg_idx = rec.get("color_segment_index")
         if color_seg_idx is not None:
@@ -1120,6 +1167,30 @@ def _apply_reconciliations_and_realign(
             heuristic_metadata=h_meta,
         )
 
+    if pruned_code_sets:
+        active_id_str = str(active_h.id) if active_h else None
+        other_hs = db.query(BrandHeuristic).filter(BrandHeuristic.brand_id == brand_id).all()
+        for other_h in other_hs:
+            if active_id_str and str(other_h.id) == active_id_str:
+                continue
+            other_meta = copy.deepcopy(getattr(other_h, "heuristic_metadata", None) or {})
+            other_negs = list(other_meta.get("negative_constraints") or [])
+            if not other_negs:
+                continue
+            other_changed = False
+            for inc_s, cand_s in pruned_code_sets:
+                other_negs, did_prune = _prune_negatives(other_negs, inc_s, cand_s)
+                if did_prune:
+                    other_changed = True
+            if other_changed:
+                other_meta["negative_constraints"] = other_negs
+                heuristic_repo.update_heuristic(
+                    db,
+                    heuristic_id=str(other_h.id),
+                    heuristic_metadata=other_meta,
+                    commit_changes=False,
+                )
+
     if not rules_changed and not accepted_splits and not accepted_merges:
         return
 
@@ -1136,10 +1207,27 @@ def _apply_reconciliations_and_realign(
     bp_by_id: dict[str, ArticleBlueprint] = {str(bp.id): bp for bp in db_blueprints}
     orig_norm_by_id: dict[str, Optional[str]] = {str(bp.id): bp.normalized_vendor_code for bp in db_blueprints}
 
-    # Fase 0: Imposta codici normalizzati temporanei su tutti i blueprint del brand per evitare
-    # collisioni intermedie su uq_brand_normalized_vendor_code durante split, merge e riallineamento
+    all_brand_heuristics = (
+        db.query(BrandHeuristic)
+        .filter(BrandHeuristic.brand_id == brand_id)
+        .all()
+    )
+    heuristics_by_id: dict[str, BrandHeuristic] = {str(h.id): h for h in all_brand_heuristics}
+    isolated_agnostic_bp_ids: set[str] = {
+        str(bp.id)
+        for bp in db_blueprints
+        if bp.heuristic_id
+        and str(bp.heuristic_id) in heuristics_by_id
+        and getattr(heuristics_by_id[str(bp.heuristic_id)], "heuristic_mode", None) == HeuristicMode.COLOR_AGNOSTIC
+        and not ((getattr(heuristics_by_id[str(bp.heuristic_id)], "heuristic_metadata", None) or {}).get("rules") or [])
+    }
+
+    # Fase 0: Imposta codici normalizzati temporanei su tutti i blueprint non isolati del brand
+    # per evitare collisioni intermedie su uq_brand_normalized_vendor_code durante split e merge
     if db_blueprints:
         for bp in db_blueprints:
+            if str(bp.id) in isolated_agnostic_bp_ids:
+                continue
             bp.normalized_vendor_code = f"__TMP__{bp.id}"
         db.flush()
 
@@ -1261,7 +1349,11 @@ def _apply_reconciliations_and_realign(
         )
 
     # Fase C: Assegnazione finale dei codici normalizzati su tutti i blueprint superstiti e nuovi da split
-    occupied_final: set[str] = set()
+    occupied_final: set[str] = {
+        orig_norm_by_id[bp_id]
+        for bp_id in isolated_agnostic_bp_ids
+        if bp_id not in deleted_bp_ids and orig_norm_by_id.get(bp_id)
+    }
 
     for new_bp, split_norm in split_new_bps:
         cand_norm = split_norm
@@ -1276,6 +1368,8 @@ def _apply_reconciliations_and_realign(
     for bp in db_blueprints:
         bp_id_str = str(bp.id)
         if bp_id_str in deleted_bp_ids:
+            continue
+        if bp_id_str in isolated_agnostic_bp_ids:
             continue
 
         orig_norm = orig_norm_by_id.get(bp_id_str)
@@ -1337,7 +1431,7 @@ def _apply_reconciliations_and_realign(
             bp.normalized_vendor_code = target_norm
             bp.skeleton_vendor_code = vcn.compute_skeleton_code(target_norm)
             occupied_final.add(target_norm)
-        if active_h:
+        if active_h and matched_norms:
             bp.heuristic_id = str(active_h.id)
 
     db.flush()

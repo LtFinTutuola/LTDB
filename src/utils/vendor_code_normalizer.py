@@ -743,14 +743,92 @@ def _fail(status: str, detail: str = "") -> dict[str, Any]:
     return {"status": status, "rule": None, "detail": detail}
 
 
-def _violates_negative(rule: dict[str, Any], negative_pairs: list[list[str]]) -> bool:
-    for pair in negative_pairs or []:
-        if len(pair) != 2:
-            continue
-        a, b = apply_rule(pair[0], rule), apply_rule(pair[1], rule)
-        if a is not None and a == b:
-            return True
+def normalize_negative_pair(
+    code_a: Optional[str],
+    code_b: Optional[str],
+) -> Optional[list[str]]:
+    """Normalizza una coppia negativa con separatori sterilizzati (`@`) e ordine canonico."""
+    sa = sterilize_separators(code_a)
+    sb = sterilize_separators(code_b)
+    if not sa or not sb or sa == sb:
+        return None
+    return sorted([sa, sb])
+
+
+def pairs_match_negative(
+    codes_a: set[str],
+    codes_b: set[str],
+    negative_pairs: Optional[list[list[str]]],
+) -> bool:
+    """Verifica se almeno una coppia tra ``codes_a`` e ``codes_b`` coincide con un vincolo negativo."""
+    if not codes_a or not codes_b or not negative_pairs:
+        return False
+    neg_set = {
+        tuple(np)
+        for p in negative_pairs
+        if isinstance(p, (list, tuple)) and len(p) == 2
+        and (np := normalize_negative_pair(p[0], p[1])) is not None
+    }
+    if not neg_set:
+        return False
+    for ca in codes_a:
+        for cb in codes_b:
+            np = normalize_negative_pair(ca, cb)
+            if np is not None and tuple(np) in neg_set:
+                return True
     return False
+
+
+def _find_violated_negatives(
+    rule: dict[str, Any],
+    negative_pairs: Optional[list[list[str]]],
+) -> list[list[str]]:
+    """Restituisce le coppie in ``negative_pairs`` che verrebbero collassate da ``rule``."""
+    violated: list[list[str]] = []
+    for pair in negative_pairs or []:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        a = apply_rule(pair[0], rule)
+        if a is None:
+            a = apply_rule(sterilize_separators(pair[0]), rule)
+        b = apply_rule(pair[1], rule)
+        if b is None:
+            b = apply_rule(sterilize_separators(pair[1]), rule)
+        if a is not None and a == b:
+            violated.append(list(pair))
+    return violated
+
+
+def _violates_negative(rule: dict[str, Any], negative_pairs: list[list[str]]) -> bool:
+    return bool(_find_violated_negatives(rule, negative_pairs))
+
+
+def _negative_violation(
+    rule: dict[str, Any],
+    violated: list[list[str]],
+    distinct_sterilized: list[str],
+) -> dict[str, Any]:
+    """Costruisce il payload di violazione distinguendo il veto diretto sulla coppia in ingresso."""
+    input_pairs = {
+        tuple(np)
+        for i in range(len(distinct_sterilized))
+        for j in range(i + 1, len(distinct_sterilized))
+        if (np := normalize_negative_pair(distinct_sterilized[i], distinct_sterilized[j])) is not None
+    }
+    violates_input = any(
+        tuple(np) in input_pairs
+        for p in violated
+        if isinstance(p, (list, tuple)) and len(p) == 2
+        and (np := normalize_negative_pair(p[0], p[1])) is not None
+    )
+    return {
+        "status": NEGATIVE_CONSTRAINT_VIOLATION,
+        "rule": None,
+        "detail": "la regola collasserebbe un'esclusione nota",
+        "candidate_rule": rule,
+        "violated_pairs": violated,
+        "violates_input_pair": violates_input,
+    }
 
 
 def induce_positional_mask(
@@ -799,8 +877,9 @@ def induce_positional_mask(
             # Metadati per il fallback separator-agnostic (colore finale, radice di lunghezza nota)
             rule["color_position"] = "TRAILING"
             rule["root_length"] = invariant_len
-        if _violates_negative(rule, negative_pairs or []):
-            return _fail(NEGATIVE_CONSTRAINT_VIOLATION, "la regola collasserebbe un'esclusione nota")
+        violated = _find_violated_negatives(rule, negative_pairs or [])
+        if violated:
+            return _negative_violation(rule, violated, distinct_sterilized)
         return {"status": OK, "rule": rule, "detail": ""}
 
     # Caso A2: Radice nuda senza suffisso colore + variante delimitata a 2 segmenti (es. AW5647WOL03 + AW5647WOL03@BLA)
@@ -819,8 +898,9 @@ def induce_positional_mask(
                 "color_segment_index": 1,
                 "heuristic_mode": "COLOR_MASKED_DELIMITED",
             }
-            if _violates_negative(rule, negative_pairs or []):
-                return _fail(NEGATIVE_CONSTRAINT_VIOLATION, "la regola collasserebbe un'esclusione nota")
+            violated = _find_violated_negatives(rule, negative_pairs or [])
+            if violated:
+                return _negative_violation(rule, violated, distinct_sterilized)
             return {"status": OK, "rule": rule, "detail": ""}
 
     # Caso B: Codici Compatti (o privi di '@' in almeno un codice)
@@ -887,8 +967,9 @@ def induce_positional_mask(
             "root_length": len(prefix.replace("@", "")),
         }
 
-    if _violates_negative(rule, negative_pairs or []):
-        return _fail(NEGATIVE_CONSTRAINT_VIOLATION, "la regola collasserebbe un'esclusione nota")
+    violated = _find_violated_negatives(rule, negative_pairs or [])
+    if violated:
+        return _negative_violation(rule, violated, distinct_sterilized)
     return {"status": OK, "rule": rule, "detail": ""}
 
 

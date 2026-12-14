@@ -742,7 +742,7 @@ def _generate_retroactive_db_reconciliations(
     import uuid
     from collections import OrderedDict
     from sqlalchemy.orm import selectinload
-    from src.models.pim import ArticleBlueprint
+    from src.models.pim import ArticleBlueprint, BrandHeuristic, HeuristicMode
     from src.repositories.pim_repo import heuristic_repo
     from src.utils import vendor_code_normalizer as vcn
 
@@ -750,16 +750,39 @@ def _generate_retroactive_db_reconciliations(
     if not brand_id or not rule:
         return
 
+    all_heuristics = (
+        db.query(BrandHeuristic)
+        .filter(BrandHeuristic.brand_id == str(brand_id))
+        .all()
+    )
+    heuristics_by_id = {str(h.id): h for h in all_heuristics}
+
+    def _is_isolated_color_agnostic(bp_obj: ArticleBlueprint) -> bool:
+        h_id = str(getattr(bp_obj, "heuristic_id", None) or "")
+        if not h_id or h_id not in heuristics_by_id:
+            return False
+        h = heuristics_by_id[h_id]
+        h_meta = getattr(h, "heuristic_metadata", None) or {}
+        return getattr(h, "heuristic_mode", None) == HeuristicMode.COLOR_AGNOSTIC and not (h_meta.get("rules") or [])
+
     active_h = heuristic_repo.get_active_heuristic(db, str(brand_id))
     meta = getattr(active_h, "heuristic_metadata", None) or {}
     current_rules = list(meta.get("rules") or [])
-    negatives = [list(p) for p in (meta.get("negative_constraints") or []) if len(p) == 2]
+    db_negatives: list[list[str]] = []
+    for h_obj in all_heuristics:
+        h_m = getattr(h_obj, "heuristic_metadata", None) or {}
+        for p in (h_m.get("negative_constraints") or []):
+            if len(p) == 2:
+                db_negatives.append(list(p))
 
+    session_rejected_negatives: list[list[str]] = []
     for existing_rec in staging_data.get("heuristic_reconciliations") or []:
         if existing_rec.get("status") == "REJECTED":
             for p in existing_rec.get("negative_pairs") or []:
-                if len(p) == 2 and p not in negatives and p[::-1] not in negatives:
-                    negatives.append(list(p))
+                if len(p) == 2:
+                    np = vcn.normalize_negative_pair(p[0], p[1])
+                    if np and np not in session_rejected_negatives:
+                        session_rejected_negatives.append(np)
 
     new_rules = vcn.merge_rule(current_rules, rule)
 
@@ -802,8 +825,13 @@ def _generate_retroactive_db_reconciliations(
     bps_by_primary_norm: dict[str, list[tuple[ArticleBlueprint, list]]] = OrderedDict()
 
     for bp in db_blueprints:
+        if _is_isolated_color_agnostic(bp):
+            continue
         arts = [a for a in (bp.articles or []) if vcn.sterilize_separators(a.supplier_code)]
         if not arts:
+            continue
+        # Protezione euristiche eterogenee: valuta solo i blueprint i cui articoli rientrano nella nuova regola
+        if not any(vcn.apply_rule(vcn.sterilize_separators(a.supplier_code), rule) is not None for a in arts):
             continue
 
         applied_by_art = {
@@ -828,7 +856,7 @@ def _generate_retroactive_db_reconciliations(
 
         # 1. Rilevamento Split Retroattivo (Multi-Norm dentro lo stesso blueprint storico)
         if len(group_items) > 1:
-            prim_raw = vcn.sterilize_separators(primary_arts[0].supplier_code)
+            prim_raw = vcn.clean_code(primary_arts[0].supplier_code)
             prim_photo = _photo_url_for_articles(bp, primary_arts)
             primary_view = {
                 "id": str(bp.id),
@@ -837,7 +865,7 @@ def _generate_retroactive_db_reconciliations(
                 "normalized_vendor_code": primary_norm,
                 "photo_url": prim_photo,
                 "variants": [
-                    {"supplier_code": vcn.sterilize_separators(a.supplier_code), "colors": list(a.colors or [])}
+                    {"supplier_code": vcn.clean_code(a.supplier_code), "colors": list(a.colors or [])}
                     for a in primary_arts
                 ],
             }
@@ -846,7 +874,7 @@ def _generate_retroactive_db_reconciliations(
                 if s_key in existing_split_keys:
                     continue
                 existing_split_keys.add(s_key)
-                split_raw = vcn.sterilize_separators(split_arts[0].supplier_code)
+                split_raw = vcn.clean_code(split_arts[0].supplier_code)
                 split_photo = _photo_url_for_articles(bp, split_arts)
                 split_view = {
                     "item_id": str(split_arts[0].id),
@@ -886,7 +914,7 @@ def _generate_retroactive_db_reconciliations(
         )
         bp_primary, prim_arts = sorted_entries[0]
         prim_codes = {vcn.sterilize_separators(a.supplier_code) for a in prim_arts if vcn.sterilize_separators(a.supplier_code)}
-        prim_raw = vcn.sterilize_separators(prim_arts[0].supplier_code)
+        prim_raw = vcn.clean_code(prim_arts[0].supplier_code)
         prim_photo = _photo_url_for_articles(bp_primary, prim_arts)
         primary_bp_view = {
             "id": str(bp_primary.id),
@@ -895,21 +923,23 @@ def _generate_retroactive_db_reconciliations(
             "normalized_vendor_code": norm_key,
             "photo_url": prim_photo,
             "variants": [
-                {"supplier_code": vcn.sterilize_separators(a.supplier_code), "colors": list(a.colors or [])}
+                {"supplier_code": vcn.clean_code(a.supplier_code), "colors": list(a.colors or [])}
                 for a in prim_arts
             ],
         }
 
         for bp_secondary, sec_arts in sorted_entries[1:]:
-            sec_codes = {vcn.clean_code(a.supplier_code) for a in sec_arts if vcn.clean_code(a.supplier_code)}
-            # Rispetta eventuali vincoli negativi espliciti già espressi dall'utente
-            violates_neg = any(
-                [ca, cb] in negatives or [cb, ca] in negatives
-                for ca in prim_codes
-                for cb in sec_codes
-            )
-            if violates_neg:
+            sec_codes = {
+                vcn.sterilize_separators(a.supplier_code)
+                for a in sec_arts
+                if vcn.sterilize_separators(a.supplier_code)
+            }
+            # Salta solo le coppie rifiutate nella sessione corrente; i vincoli negativi
+            # storici in DB vengono rivalutati esplicitamente via card HITL RETROACTIVE_MERGE.
+            if vcn.pairs_match_negative(prim_codes, sec_codes, session_rejected_negatives):
                 continue
+
+            replaces_neg = vcn.pairs_match_negative(prim_codes, sec_codes, db_negatives)
 
             m_key = tuple(sorted([str(bp_primary.id), str(bp_secondary.id)]))
             if m_key in existing_merge_keys:
@@ -938,6 +968,7 @@ def _generate_retroactive_db_reconciliations(
                 "origin": "RETROACTIVE",
                 "status": "PENDING_USER_CONFIRMATION",
                 "requires_confirmation": True,
+                "replaces_negative_constraint": replaces_neg,
                 "merge_target_blueprint_id": str(bp_primary.id),
                 "secondary_blueprint_id": str(bp_secondary.id),
                 "merge_secondary_blueprint_id": str(bp_secondary.id),
@@ -1142,29 +1173,45 @@ def _record_negative_constraints_on_rejection(rec: dict) -> None:
     """Costruisce le coppie negative (must-split) tra i codici in ingresso e i codici del blueprint target."""
     from src.utils import vendor_code_normalizer as vcn
 
-    inc_codes = {
-        vcn.clean_code(it.get("vendor_code"))
-        for it in (rec.get("incoming_items") or [])
-        if vcn.clean_code(it.get("vendor_code"))
-    }
+    inc_codes: set[str] = set()
+    for it in (rec.get("incoming_items") or []):
+        for raw_c in (it.get("vendor_code"), it.get("raw_vendor_code")):
+            c = vcn.sterilize_separators(raw_c)
+            if c:
+                inc_codes.add(c)
+        for v in (it.get("variants") or []):
+            c = vcn.sterilize_separators(v.get("supplier_code"))
+            if c:
+                inc_codes.add(c)
+
     target_id = rec.get("merge_target_blueprint_id")
     target_bps = [bp for bp in (rec.get("matched_db_blueprints") or []) if bp.get("id") == target_id] if target_id else []
     if not target_bps:
         target_bps = rec.get("matched_db_blueprints") or []
 
-    db_codes = {
-        vcn.clean_code(v.get("supplier_code"))
-        for bp in target_bps
-        for v in (bp.get("variants") or [])
-        if vcn.clean_code(v.get("supplier_code"))
-    }
+    db_codes: set[str] = set()
+    for bp in target_bps:
+        for v in (bp.get("variants") or []):
+            c = vcn.sterilize_separators(v.get("supplier_code"))
+            if c:
+                db_codes.add(c)
+        raw_bp = vcn.sterilize_separators(bp.get("raw_vendor_code"))
+        if raw_bp:
+            db_codes.add(raw_bp)
+
     neg_pairs = list(rec.get("negative_pairs") or [])
+    existing_norms = {
+        tuple(np)
+        for p in neg_pairs
+        if isinstance(p, (list, tuple)) and len(p) == 2
+        and (np := vcn.normalize_negative_pair(p[0], p[1])) is not None
+    }
     for ic in sorted(inc_codes):
         for dc in sorted(db_codes):
-            if ic != dc:
-                pair = sorted([ic, dc])
-                if pair not in neg_pairs and pair[::-1] not in neg_pairs:
-                    neg_pairs.append(pair)
+            pair = vcn.normalize_negative_pair(ic, dc)
+            if pair is not None and tuple(pair) not in existing_norms:
+                neg_pairs.append(pair)
+                existing_norms.add(tuple(pair))
     rec["negative_pairs"] = neg_pairs
 
 
