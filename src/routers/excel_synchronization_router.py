@@ -19,7 +19,10 @@ from src.schemas.excel_sales import (
     ExcelPushBatchResponse,
     ExcelSaleUpdateRequest,
 )
-from src.services.excel_synchronization_service import HistoricalFileError
+from src.services.excel_synchronization_service import (
+    HistoricalFileError,
+    MassOverwriteError,
+)
 
 logger = get_logger()
 
@@ -66,8 +69,10 @@ def push_batch(
             "confirmed_count": len(result["confirmed_row_indexes"]),
             "inserted_count": len(result["inserted_ids"]),
         }
-        if result.get("updated_count", 0) > 0:
+        if result.get("created_count", 0) > 0 or result.get("updated_count", 0) > 0:
             push_log_kwargs["payload"] = payload.model_dump(mode="json")
+        if result.get("full_state") is not None:
+            push_log_kwargs["full_state"] = result["full_state"].model_dump(mode="json")
         logger.log_execution(
             "excel_synchronization_router",
             "push_batch",
@@ -86,7 +91,17 @@ def push_batch(
     except HistoricalFileError as e:
         db.rollback()
         logger.log_execution("excel_synchronization_router", "push_batch_historical_rejected", "warning",
-                             error=str(e), matched_date=str(e.matched_date))
+                             error=str(e), matched_date=str(e.matched_date),
+                             payload=payload.model_dump(mode="json"))
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(e)
+        )
+    except MassOverwriteError as e:
+        db.rollback()
+        logger.log_execution("excel_synchronization_router", "push_batch_mass_overwrite_rejected", "warning",
+                             error=str(e), overwritten_count=e.overwritten_count, threshold=e.threshold,
+                             payload=payload.model_dump(mode="json"))
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(e)

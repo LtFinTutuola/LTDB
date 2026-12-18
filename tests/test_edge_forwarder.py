@@ -437,7 +437,12 @@ def test_com_write_full_state_retries_edit_mode_and_aligns_mtime_and_hash(
     class FakeWorkbook:
         FullName = str(excel_file.resolve())
         Name = excel_file.name
-        ActiveSheet = FakeSheet()
+        _first_sheet = FakeSheet()
+        ActiveSheet = _first_sheet
+
+        def Worksheets(self, idx):
+            assert idx == 1
+            return self._first_sheet
 
         def Save(self):
             save_calls["count"] += 1
@@ -684,3 +689,229 @@ def test_remote_commands_and_custom_columns(mock_push, agent_dir):
     assert str(sh_after.cell(row=2, column=18).value) == "3405556677"
     assert str(sh_after.cell(row=2, column=19).value) == "G. Verdi (250 pt)"
     wb_after.close()
+
+
+def test_multisheet_workbook_always_reads_and_writes_first_sheet_only(tmp_path):
+    """
+    Regression test for multi-sheet cash register workbooks:
+    Even when the workbook is saved with Sheet 2 active (`wb.active == Sheet2`),
+    `read_excel_rows` and `apply_full_state_to_excel` MUST read and write strictly
+    on the first sheet (`wb.worksheets[0]`) and never touch Sheet 2.
+    """
+    excel_file = tmp_path / "Stat € A.xlsx"
+    wb = openpyxl.Workbook()
+    ws1 = wb.worksheets[0]
+    ws1.title = "VenditeOggi"
+    ws1.cell(row=2, column=1, value=155.0)
+    ws1.cell(row=2, column=2, value=108.0)
+    ws1.cell(row=2, column=14, value="190231962717")
+
+    ws2 = wb.create_sheet("AltroFoglio")
+    ws2.cell(row=2, column=1, value=39.0)
+    ws2.cell(row=2, column=9, value=35.0)
+    ws2.cell(row=3, column=1, value=29.9)
+    ws2.cell(row=3, column=5, value=25.0)
+
+    # Simulate cashier saving the workbook while viewing Sheet 2
+    wb.active = 1
+    wb.save(str(excel_file))
+    wb.close()
+
+    # 1. read_excel_rows must read ONLY Sheet 1 (1 row, 155 -> 108), ignoring Sheet 2
+    rows = read_excel_rows(excel_file, start_row=2)
+    assert len(rows) == 1
+    assert rows[0]["starting_price"] == 155.0
+    assert rows[0]["selling_price"] == 108.0
+    assert rows[0]["raw_article_code"] == "190231962717"
+
+    # 2. apply_full_state_to_excel (openpyxl) must write ONLY to Sheet 1, leaving Sheet 2 untouched
+    ok = apply_full_state_to_excel(
+        excel_path=excel_file,
+        full_state={
+            "date": date.today().isoformat(),
+            "state_hash": "h_sheet1",
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 155.0,
+                    "selling_price": 99.0,
+                    "is_exchange": False,
+                    "raw_article_code": "190231962717",
+                    "col_o_phone": "",
+                    "col_p_status": "",
+                }
+            ],
+        },
+        known_row_indices={2},
+        target_os="mac",
+    )
+    assert ok is True
+
+    wb_check = openpyxl.load_workbook(str(excel_file))
+    assert float(wb_check.worksheets[0].cell(row=2, column=2).value) == 99.0
+    assert float(wb_check.worksheets[1].cell(row=2, column=1).value) == 39.0
+    assert float(wb_check.worksheets[1].cell(row=2, column=9).value) == 35.0
+    assert float(wb_check.worksheets[1].cell(row=3, column=1).value) == 29.9
+    wb_check.close()
+
+
+def test_com_targets_worksheets_1_and_strict_full_path_only(tmp_path, monkeypatch):
+    """
+    Verifies Windows COM write safety:
+    - Ignores an open workbook with the same filename (`Name`) in a different folder (`FullName`).
+    - Writes strictly to `Worksheets(1)` even when `ActiveSheet` is `Worksheets(2)`.
+    """
+    import sys
+    import types
+
+    target_dir = tmp_path / "cassa"
+    other_dir = tmp_path / "altro"
+    target_dir.mkdir()
+    other_dir.mkdir()
+
+    target_file = target_dir / "Stat € A.xlsx"
+    other_file = other_dir / "Stat € A.xlsx"
+    target_file.write_bytes(b"placeholder")
+    other_file.write_bytes(b"placeholder")
+
+    sheet1_writes: dict[tuple[int, int], object] = {}
+    sheet2_writes: dict[tuple[int, int], object] = {}
+    other_wb_writes: dict[tuple[int, int], object] = {}
+    saves = {"target": 0, "other": 0}
+
+    class FakeCell:
+        def __init__(self, store, r, c):
+            self.store = store
+            self.r = r
+            self.c = c
+
+        @property
+        def Value(self):
+            return self.store.get((self.r, self.c))
+
+        @Value.setter
+        def Value(self, v):
+            self.store[(self.r, self.c)] = v
+
+    class FakeSheet:
+        def __init__(self, store):
+            self.store = store
+
+        def Cells(self, r, c):
+            return FakeCell(self.store, r, c)
+
+    class OtherWorkbook:
+        FullName = str(other_file.resolve())
+        Name = other_file.name
+        _s1 = FakeSheet(other_wb_writes)
+        ActiveSheet = _s1
+
+        def Worksheets(self, idx):
+            assert idx == 1
+            return self._s1
+
+        def Save(self):
+            saves["other"] += 1
+
+    class TargetWorkbook:
+        FullName = str(target_file.resolve())
+        Name = target_file.name
+        _s1 = FakeSheet(sheet1_writes)
+        _s2 = FakeSheet(sheet2_writes)
+        # User is currently viewing Sheet 2!
+        ActiveSheet = _s2
+
+        def Worksheets(self, idx):
+            return self._s1 if idx == 1 else self._s2
+
+        def Save(self):
+            saves["target"] += 1
+
+    class FakeExcelApp:
+        # Put the identically-named other workbook FIRST to prove Name-only matching is gone
+        Workbooks = [OtherWorkbook(), TargetWorkbook()]
+
+    win32com_mod = types.ModuleType("win32com")
+    win32com_client_mod = types.ModuleType("win32com.client")
+    win32com_client_mod.GetActiveObject = lambda _: FakeExcelApp()
+    win32com_mod.client = win32com_client_mod
+    monkeypatch.setitem(sys.modules, "win32com", win32com_mod)
+    monkeypatch.setitem(sys.modules, "win32com.client", win32com_client_mod)
+
+    ok = apply_full_state_to_excel(
+        excel_path=target_file,
+        full_state={
+            "date": date.today().isoformat(),
+            "state_hash": "com_strict_h1",
+            "rows": [
+                {
+                    "excel_row_index": 2,
+                    "excel_file_column": 0,
+                    "starting_price": 120.0,
+                    "selling_price": 100.0,
+                    "is_exchange": False,
+                    "raw_article_code": "EAN-123",
+                    "col_o_phone": "",
+                    "col_p_status": "",
+                }
+            ],
+        },
+        known_row_indices={2},
+        target_os="windows",
+    )
+    assert ok is True
+    assert saves["target"] == 1
+    assert saves["other"] == 0
+    assert other_wb_writes == {}
+    assert sheet2_writes == {}
+    assert sheet1_writes[(2, 1)] == 120.0
+    assert sheet1_writes[(2, 2)] == 100.0
+    assert sheet1_writes[(2, 14)] == "EAN-123"
+
+
+@patch("scripts.excel_agent.ltdb_forwarder.push_batch_to_ltdb")
+def test_run_cycle_locks_active_excel_path_for_today_and_never_switches_midday(
+    mock_push, agent_dir, tmp_path
+):
+    """
+    Once `run_cycle` locks onto today's active Excel file (e.g. `Stat € B.xlsx`),
+    saving a higher-priority fallback file (`Stat € A.xlsx`) later in the same day
+    MUST NOT cause the forwarder to switch files mid-day.
+    """
+    logger = setup_logging(agent_dir)
+    local_cfg = load_local_config(agent_dir)
+    file_a = tmp_path / "Stat € A.xlsx"
+    file_b = tmp_path / "Stat € B.xlsx"
+
+    wb_b = openpyxl.Workbook()
+    ws_b = wb_b.worksheets[0]
+    ws_b.cell(row=2, column=1, value=80.0)
+    ws_b.cell(row=2, column=2, value=75.0)
+    wb_b.save(str(file_b))
+    wb_b.close()
+
+    runtime_cfg = dict(local_cfg["fallback_config"])
+    runtime_cfg["excel_file_path"] = str(file_a)  # file_a does not exist yet
+    agent_state = create_agent_state()
+
+    mock_push.return_value = [2]
+    with patch("scripts.excel_agent.ltdb_forwarder.FALLBACK_EXCEL_PATHS", [str(file_a), str(file_b)]):
+        run_cycle(agent_dir, runtime_cfg, local_cfg, logger, agent_state=agent_state)
+        assert agent_state["active_excel_path"] == str(file_b)
+        assert agent_state["active_excel_date"] == date.today().isoformat()
+        assert mock_push.call_count == 1
+
+        # Later in the day, someone creates/saves file_a (higher priority in candidates)
+        wb_a = openpyxl.Workbook()
+        ws_a = wb_a.worksheets[0]
+        ws_a.cell(row=2, column=1, value=19.9)
+        ws_a.cell(row=2, column=9, value=10.0)
+        wb_a.save(str(file_a))
+        wb_a.close()
+
+        mock_push.reset_mock()
+        run_cycle(agent_dir, runtime_cfg, local_cfg, logger, agent_state=agent_state)
+        # Forwarder MUST stay locked on file_b and NOT push file_a's rows!
+        assert agent_state["active_excel_path"] == str(file_b)
+        assert mock_push.call_count == 0

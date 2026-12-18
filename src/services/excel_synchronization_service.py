@@ -29,6 +29,7 @@ except ImportError:
 logger = get_logger()
 
 INVALID_PHONE_PREFIX = "INVALID:"
+MASS_OVERWRITE_THRESHOLD = 5
 
 
 class HistoricalFileError(Exception):
@@ -36,6 +37,14 @@ class HistoricalFileError(Exception):
     def __init__(self, message: str, matched_date: Optional[date] = None):
         super().__init__(message)
         self.matched_date = matched_date
+
+
+class MassOverwriteError(Exception):
+    """Raised when a single push-batch attempts to overwrite prices/columns on too many existing rows."""
+    def __init__(self, message: str, overwritten_count: int, threshold: int = MASS_OVERWRITE_THRESHOLD):
+        super().__init__(message)
+        self.overwritten_count = overwritten_count
+        self.threshold = threshold
 
 
 def get_agent_config() -> Dict[str, Any]:
@@ -1142,13 +1151,18 @@ def ingest_pushed_sales(
                 computed_state=computed_state,
             )
         agent_commands = drain_agent_commands()
+        hb_log_kwargs: Dict[str, Any] = {
+            "target_date": str(target_date),
+            "full_state_emitted": state_to_return is not None,
+            "has_active_transaction": has_active_transaction,
+        }
+        if state_to_return is not None:
+            hb_log_kwargs["full_state"] = state_to_return.model_dump(mode="json")
         logger.log_execution(
             "excel_synchronization_service",
             "heartbeat_received",
             "ok",
-            target_date=str(target_date),
-            full_state_emitted=state_to_return is not None,
-            has_active_transaction=has_active_transaction,
+            **hb_log_kwargs,
         )
         return {
             "confirmed_row_indexes": [],
@@ -1181,6 +1195,7 @@ def ingest_pushed_sales(
     price_changed_row_indexes: Set[int] = set()
     selling_price_changed_row_indexes: Set[int] = set()
     item_changed_row_indexes: Set[int] = set()
+    price_or_col_overwritten_row_indexes: Set[int] = set()
     newly_inserted_row_indexes: Set[int] = set()
 
     for item in rows:
@@ -1270,6 +1285,7 @@ def ingest_pushed_sales(
                 existing_record.excel_file_column = item.excel_file_column
                 changed = True
                 item_changed = True
+                price_or_col_overwritten_row_indexes.add(row_idx)
             if existing_record.status in (
                 ExcelSaleStatus.ORPHAN,
                 ExcelSaleStatus.UNPROCESSABLE,
@@ -1283,6 +1299,7 @@ def ingest_pushed_sales(
 
             if price_changed:
                 price_changed_row_indexes.add(row_idx)
+                price_or_col_overwritten_row_indexes.add(row_idx)
             if item_changed:
                 item_changed_row_indexes.add(row_idx)
             if changed:
@@ -1303,6 +1320,31 @@ def ingest_pushed_sales(
                 raw_article_code=normalize_excel_article_code(item.raw_article_code),
             )
             sales_to_insert.append(sale_in)
+
+    # 4a. Safety Guard: block anomalous mass overwrites of existing rows' prices/categories
+    if len(price_or_col_overwritten_row_indexes) >= MASS_OVERWRITE_THRESHOLD:
+        overwritten_count = len(price_or_col_overwritten_row_indexes)
+        err_msg = (
+            f"Mass overwrite blocked: batch attempted to overwrite prices/categories on "
+            f"{overwritten_count} existing rows (threshold={MASS_OVERWRITE_THRESHOLD})"
+        )
+        db.rollback()
+        _record_sync(False, error=err_msg)
+        logger.log_execution(
+            "excel_synchronization_service",
+            "mass_overwrite_blocked",
+            "warning",
+            target_date=str(target_date),
+            overwritten_count=overwritten_count,
+            threshold=MASS_OVERWRITE_THRESHOLD,
+            previous_values=updated_previous_values,
+            payload_rows=[item.model_dump(mode="json") for item in rows],
+        )
+        raise MassOverwriteError(
+            err_msg,
+            overwritten_count=overwritten_count,
+            threshold=MASS_OVERWRITE_THRESHOLD,
+        )
 
     created_records = []
     if sales_to_insert:
@@ -1439,9 +1481,12 @@ def ingest_pushed_sales(
         "full_state_emitted": state_to_return is not None,
         "has_active_transaction": has_active_transaction,
     }
+    if created_records or sales_to_update:
+        log_kwargs["payload_rows"] = [item.model_dump(mode="json") for item in rows]
     if sales_to_update:
         log_kwargs["previous_values"] = updated_previous_values
-        log_kwargs["payload_rows"] = [item.model_dump(mode="json") for item in rows]
+    if state_to_return is not None:
+        log_kwargs["full_state"] = state_to_return.model_dump(mode="json")
     logger.log_execution(
         "excel_synchronization_service",
         "ingest_pushed_sales",
@@ -1452,6 +1497,7 @@ def ingest_pushed_sales(
     return {
         "confirmed_row_indexes": confirmed_row_indexes,
         "inserted_ids": inserted_or_updated_ids,
+        "created_count": len(created_records),
         "updated_count": len(sales_to_update),
         "full_state": state_to_return,
         "agent_commands": agent_commands,
@@ -1478,7 +1524,7 @@ def ingest_daily_sales(db: Session, file_path: str, target_date: date) -> List[s
     # 2. Open workbook in read_only mode
     try:
         wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-        sheet = wb.active
+        sheet = wb.worksheets[0]
     except Exception as e:
         logger.log_execution("excel_synchronization_service", "ingest_open_error", "err", exc=e)
         raise e

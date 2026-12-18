@@ -133,6 +133,7 @@ def create_agent_state(initial_time: Optional[float] = None) -> Dict[str, Any]:
     return {
         "last_seen_mtime": None,
         "active_excel_path": None,
+        "active_excel_date": None,
         "last_control_poll_time": now,
         "last_push_time": now,
         "last_sync_iso": None,
@@ -438,6 +439,48 @@ def _col_letter_to_zero_idx(letter: Optional[str], default_letter: str) -> int:
     return ord(default_letter.upper()) - ord("A")
 
 
+def _get_primary_openpyxl_sheet(wb: Any) -> Any:
+    """
+    Returns ALWAYS the first worksheet (`worksheets[0]`) of an openpyxl workbook,
+    never `wb.active` (which follows whichever tab was selected when the user pressed Ctrl+S).
+    """
+    sheets = getattr(wb, "worksheets", None)
+    if not sheets:
+        raise ValueError("Excel workbook contains no worksheets.")
+    return sheets[0]
+
+
+def _get_primary_com_sheet(target_wb: Any) -> Any:
+    """
+    Returns ALWAYS the first worksheet (`Worksheets(1)`) of a Windows Excel COM workbook,
+    never `ActiveSheet` (which follows whichever tab the user currently has selected on screen).
+    """
+    worksheets = getattr(target_wb, "Worksheets", None)
+    if callable(worksheets):
+        return worksheets(1)
+    if worksheets is not None:
+        return worksheets[0]
+    raise AttributeError("COM workbook does not expose Worksheets(1).")
+
+
+def _com_workbook_matches_path(wb: Any, excel_path: Path) -> bool:
+    """
+    Strictly matches an open Excel COM workbook by normalized full path (`wb.FullName`),
+    never by filename alone (`wb.Name`), preventing accidental writes to an identically named
+    workbook opened from another directory.
+    """
+    wb_full = str(getattr(wb, "FullName", "") or "").strip()
+    if not wb_full:
+        return False
+    norm_wb = os.path.normcase(os.path.normpath(wb_full))
+    candidates = {os.path.normcase(os.path.normpath(str(excel_path)))}
+    try:
+        candidates.add(os.path.normcase(os.path.normpath(str(excel_path.resolve()))))
+    except Exception:
+        pass
+    return norm_wb in candidates
+
+
 def read_excel_rows(
     file_path: Path,
     start_row: int = 2,
@@ -470,7 +513,7 @@ def read_excel_rows(
     )
 
     wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=True)
-    sheet = wb.active
+    sheet = _get_primary_openpyxl_sheet(wb)
 
     extracted_rows: List[Dict[str, Any]] = []
 
@@ -599,6 +642,17 @@ def push_batch_to_ltdb(
                 logger.info(
                     f"Successfully pushed batch to LTDB ({len(rows)} sent, {len(confirmed)} confirmed by cloud)"
                 )
+                if rows:
+                    logger.info(
+                        f"Pushed rows payload (date={target_date.isoformat()}): "
+                        f"{json.dumps(rows, ensure_ascii=False)}"
+                    )
+                if out_full_state:
+                    logger.info(
+                        f"Received full_state from LTDB (state_hash={out_full_state.get('state_hash')}, "
+                        f"rows={len(out_full_state.get('rows') or [])}): "
+                        f"{json.dumps(out_full_state, ensure_ascii=False)}"
+                    )
                 return confirmed
     except urllib.error.HTTPError as http_err:
         if http_err.code == 409:
@@ -971,7 +1025,7 @@ def _apply_full_state_via_openpyxl(
         return False
 
     try:
-        sheet = wb.active
+        sheet = _get_primary_openpyxl_sheet(wb)
 
         # Pre-write guard: ensure no newly appended LTDB_UI row collides with concurrent cashier typing
         for s_row in rows:
@@ -1142,27 +1196,20 @@ def _apply_full_state_via_windows_com(
     phone_col_1b = _col_letter_to_zero_idx(phone_column, "O") + 1
     status_col_1b = _col_letter_to_zero_idx(status_column, "P") + 1
 
-    target_name = excel_path.name.lower()
-    target_resolved = (
-        str(excel_path.resolve()).lower() if excel_path.exists() else str(excel_path).lower()
-    )
-
     last_exc: Optional[Exception] = None
     for attempt in range(1, max_retries + 1):
         try:
             excel_app = win32com.client.GetActiveObject("Excel.Application")
             target_wb = None
             for wb in excel_app.Workbooks:
-                wb_full = str(getattr(wb, "FullName", "")).lower()
-                wb_name = str(getattr(wb, "Name", "")).lower()
-                if wb_full == target_resolved or wb_name == target_name:
+                if _com_workbook_matches_path(wb, excel_path):
                     target_wb = wb
                     break
 
             if target_wb is None:
                 return None
 
-            sheet = target_wb.ActiveSheet
+            sheet = _get_primary_com_sheet(target_wb)
 
             # Pre-write guard on COM sheet
             for s_row in rows:
@@ -1333,19 +1380,15 @@ def cleanup_expired_transient_status_cells(
         try:
             import win32com.client  # type: ignore
 
-            target_name = excel_path.name.lower()
-            target_resolved = str(excel_path.resolve()).lower()
             excel_app = win32com.client.GetActiveObject("Excel.Application")
             target_wb = None
             for wb in excel_app.Workbooks:
-                wb_full = str(getattr(wb, "FullName", "")).lower()
-                wb_name = str(getattr(wb, "Name", "")).lower()
-                if wb_full == target_resolved or wb_name == target_name:
+                if _com_workbook_matches_path(wb, excel_path):
                     target_wb = wb
                     break
 
             if target_wb is not None:
-                sheet = target_wb.ActiveSheet
+                sheet = _get_primary_com_sheet(target_wb)
                 modified = False
                 for r_idx in due_rows:
                     p_cell = sheet.Cells(r_idx, status_col_1b)
@@ -1372,7 +1415,7 @@ def cleanup_expired_transient_status_cells(
             wb = openpyxl.load_workbook(str(excel_path), rich_text=True)
         except TypeError:
             wb = openpyxl.load_workbook(str(excel_path))
-        sheet = wb.active
+        sheet = _get_primary_openpyxl_sheet(wb)
         modified = False
         for r_idx in due_rows:
             p_cell = sheet.cell(row=r_idx, column=status_col_1b)
@@ -1507,6 +1550,7 @@ def execute_agent_commands(
                 if agent_state is not None:
                     agent_state["last_seen_mtime"] = None
                     agent_state["active_excel_path"] = None
+                    agent_state["active_excel_date"] = None
                     agent_state["applied_state_hash"] = None
                     agent_state["cached_rows_by_idx"] = {}
 
@@ -1572,6 +1616,7 @@ def execute_agent_commands(
                 if reset_mtime and agent_state is not None:
                     agent_state["last_seen_mtime"] = None
                     agent_state["active_excel_path"] = None
+                    agent_state["active_excel_date"] = None
                     agent_state["applied_state_hash"] = None
                     agent_state["cached_rows_by_idx"] = {}
         else:
@@ -1678,6 +1723,7 @@ def _apply_full_state_and_sync_cache(
         if post_save_mtime is not None:
             agent_state["last_seen_mtime"] = post_save_mtime
         agent_state["active_excel_path"] = str(excel_path)
+        agent_state["active_excel_date"] = target_date.isoformat()
         if concurrent_disk_save:
             agent_state["dirty_rescan"] = True
 
@@ -1809,14 +1855,28 @@ def run_cycle(
     now = time.time()
 
     excel_path: Optional[Path] = None
-    for candidate in candidates:
-        if is_file_eligible_for_today(candidate, logger):
-            excel_path = candidate
-            if configured_str and candidate != Path(configured_str):
-                logger.info(
-                    f"Configured Excel file not active today; fallback reading from: {candidate}"
-                )
-            break
+    today_iso = today.isoformat()
+    locked_path_str = (
+        agent_state.get("active_excel_path")
+        if agent_state is not None and agent_state.get("active_excel_date") == today_iso
+        else None
+    )
+    if locked_path_str:
+        locked_candidate = Path(locked_path_str)
+        if is_file_eligible_for_today(locked_candidate, logger):
+            excel_path = locked_candidate
+    if excel_path is None:
+        for candidate in candidates:
+            if is_file_eligible_for_today(candidate, logger):
+                excel_path = candidate
+                if configured_str and candidate != Path(configured_str):
+                    logger.info(
+                        f"Configured Excel file not active today; fallback reading from: {candidate}"
+                    )
+                if agent_state is not None:
+                    agent_state["active_excel_path"] = str(excel_path)
+                    agent_state["active_excel_date"] = today_iso
+                break
 
     current_mtime = get_file_mtime(excel_path) if excel_path is not None else None
     file_readable = excel_path is not None and current_mtime is not None
@@ -1866,25 +1926,26 @@ def run_cycle(
         except Exception as exc:
             logger.error(f"Failed to read Excel file at {excel_path}: {exc}")
             file_readable = False
-            for candidate in candidates:
-                if candidate == excel_path or not is_file_eligible_for_today(candidate, logger):
-                    continue
-                try:
-                    pre_read_mtime = get_file_mtime(candidate)
-                    current_rows = read_excel_rows(
-                        candidate,
-                        start_row=start_row,
-                        code_column=code_col,
-                        phone_column=phone_col,
-                        status_column=status_col,
-                        logger=logger,
-                    )
-                    excel_path = candidate
-                    current_mtime = pre_read_mtime
-                    file_readable = True
-                    break
-                except Exception as fallback_exc:
-                    logger.error(f"Failed to read fallback Excel file at {candidate}: {fallback_exc}")
+            if not locked_path_str:
+                for candidate in candidates:
+                    if candidate == excel_path or not is_file_eligible_for_today(candidate, logger):
+                        continue
+                    try:
+                        pre_read_mtime = get_file_mtime(candidate)
+                        current_rows = read_excel_rows(
+                            candidate,
+                            start_row=start_row,
+                            code_column=code_col,
+                            phone_column=phone_col,
+                            status_column=status_col,
+                            logger=logger,
+                        )
+                        excel_path = candidate
+                        current_mtime = pre_read_mtime
+                        file_readable = True
+                        break
+                    except Exception as fallback_exc:
+                        logger.error(f"Failed to read fallback Excel file at {candidate}: {fallback_exc}")
 
         if current_rows is not None and excel_path is not None:
             if agent_state is not None and force_sync:
@@ -1995,6 +2056,7 @@ def run_cycle(
                             ):
                                 agent_state["dirty_rescan"] = True
                             agent_state["active_excel_path"] = str(excel_path)
+                            agent_state["active_excel_date"] = today_iso
 
                     if received_commands:
                         execute_agent_commands(
@@ -2019,6 +2081,7 @@ def run_cycle(
                     if pre_read_mtime is not None:
                         agent_state["last_seen_mtime"] = pre_read_mtime
                         agent_state["active_excel_path"] = str(excel_path)
+                        agent_state["active_excel_date"] = today_iso
 
     # -----------------------------------------------------------------------
     # TIMER 2: Dual-Speed Control & Status Polling (1.0s Active / 5.0s Idle)

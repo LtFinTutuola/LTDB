@@ -840,8 +840,13 @@ class TestIteration2VisualFormattingAndRichText:
         class FakeWb:
             FullName = str(excel_file.resolve())
             Name = excel_file.name
-            ActiveSheet = FakeSheet()
+            _first_sheet = FakeSheet()
+            ActiveSheet = _first_sheet
             saved = 0
+
+            def Worksheets(self, idx):
+                assert idx == 1
+                return self._first_sheet
 
             def Save(self):
                 self.saved += 1
@@ -1141,7 +1146,12 @@ class TestIteration2LogAuditOptimizations:
         class FakeWb:
             FullName = str(excel_file.resolve())
             Name = excel_file.name
-            ActiveSheet = FakeSheet()
+            _first_sheet = FakeSheet()
+            ActiveSheet = _first_sheet
+
+            def Worksheets(self, idx):
+                assert idx == 1
+                return self._first_sheet
 
             def Save(self):
                 pass

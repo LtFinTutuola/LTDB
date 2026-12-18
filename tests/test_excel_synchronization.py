@@ -1257,11 +1257,13 @@ def test_heartbeat_matching_hash_marks_unsynced_ui_rows_once_then_skips_writes(d
     assert [s for s in executed_sql if s.startswith("UPDATE EXCEL_SALES")] == []
 
 
-def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session, monkeypatch):
+def test_push_batch_logs_payload_on_inserts_updates_and_emitted_full_state(db_session, monkeypatch):
     """
-    Verifies that push-batch / ingest_pushed_sales logs `previous_values`, `payload_rows`,
-    and router `payload` ONLY when existing ExcelSale records are updated (`records_updated > 0`),
-    leaving insert-only, no-op, and heartbeat logs compact.
+    Verifies extended bidirectional audit logging:
+    - Insert push logs `payload_rows`, router `payload`, and emitted `full_state` (no `previous_values`).
+    - Idempotent no-op push (matching applied_state_hash) stays compact (no payload / no full_state).
+    - Update push logs `previous_values`, `payload_rows`, router `payload`, and emitted `full_state`.
+    - Idle heartbeat (matching applied_state_hash) stays compact; heartbeat that emits `full_state` logs `full_state`.
     """
     from src.routers import excel_synchronization_router
     from src.services import excel_synchronization_service
@@ -1285,7 +1287,7 @@ def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session,
 
     target_day = "2026-12-14"
 
-    # 1. Insert-only push: must NOT log payload or previous_values
+    # 1. Insert push: MUST log payload_rows, router payload, and emitted full_state (no previous_values)
     captured_logs.clear()
     res_insert = client.post(
         "/api/v1/excel-synchronization/push-batch",
@@ -1305,20 +1307,24 @@ def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session,
         },
     )
     assert res_insert.status_code == 200
+    state_hash_1 = res_insert.json()["full_state"]["state_hash"]
     ingest_log_1 = next(e for e in captured_logs if e["event"] == "ingest_pushed_sales")
     router_log_1 = next(e for e in captured_logs if e["event"] == "push_batch")
     assert ingest_log_1["records_inserted"] == 1
     assert ingest_log_1["records_updated"] == 0
     assert "previous_values" not in ingest_log_1
-    assert "payload_rows" not in ingest_log_1
-    assert "payload" not in router_log_1
+    assert ingest_log_1["payload_rows"][0]["selling_price"] == 100.0
+    assert ingest_log_1["full_state"]["state_hash"] == state_hash_1
+    assert router_log_1["payload"]["rows"][0]["selling_price"] == 100.0
+    assert router_log_1["full_state"]["state_hash"] == state_hash_1
 
-    # 2. Idempotent no-op push: must NOT log payload or previous_values
+    # 2. Idempotent no-op push with matching applied_state_hash: compact (no payload, no full_state)
     captured_logs.clear()
     res_noop = client.post(
         "/api/v1/excel-synchronization/push-batch",
         json={
             "date": target_day,
+            "agent_status": {"applied_state_hash": state_hash_1},
             "rows": [
                 {
                     "excel_row_index": 2,
@@ -1335,17 +1341,21 @@ def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session,
     assert res_noop.status_code == 200
     ingest_log_2 = next(e for e in captured_logs if e["event"] == "ingest_pushed_sales")
     router_log_2 = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert ingest_log_2["records_inserted"] == 0
     assert ingest_log_2["records_updated"] == 0
     assert "previous_values" not in ingest_log_2
     assert "payload_rows" not in ingest_log_2
+    assert "full_state" not in ingest_log_2
     assert "payload" not in router_log_2
+    assert "full_state" not in router_log_2
 
-    # 3. Update push: MUST log previous_values, payload_rows, and router payload
+    # 3. Update push: MUST log previous_values, payload_rows, router payload, and emitted full_state
     captured_logs.clear()
     res_update = client.post(
         "/api/v1/excel-synchronization/push-batch",
         json={
             "date": target_day,
+            "agent_status": {"applied_state_hash": state_hash_1},
             "rows": [
                 {
                     "excel_row_index": 2,
@@ -1360,6 +1370,7 @@ def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session,
         },
     )
     assert res_update.status_code == 200
+    state_hash_2 = res_update.json()["full_state"]["state_hash"]
     ingest_log_3 = next(e for e in captured_logs if e["event"] == "ingest_pushed_sales")
     router_log_3 = next(e for e in captured_logs if e["event"] == "push_batch")
     assert ingest_log_3["records_updated"] == 1
@@ -1372,19 +1383,135 @@ def test_push_batch_logs_payload_and_previous_values_only_on_updates(db_session,
     assert len(ingest_log_3["payload_rows"]) == 1
     assert ingest_log_3["payload_rows"][0]["selling_price"] == 29.0
     assert ingest_log_3["payload_rows"][0]["raw_article_code"] == "NEW-CODE-1"
+    assert ingest_log_3["full_state"]["state_hash"] == state_hash_2
     assert "payload" in router_log_3
     assert router_log_3["payload"]["date"] == target_day
     assert router_log_3["payload"]["rows"][0]["selling_price"] == 29.0
+    assert router_log_3["full_state"]["state_hash"] == state_hash_2
 
-    # 4. Heartbeat push (rows=[]): must NOT log payload
+    # 4a. Idle heartbeat (matching applied_state_hash): must NOT log payload or full_state
     captured_logs.clear()
-    res_hb = client.post(
+    res_hb_idle = client.post(
         "/api/v1/excel-synchronization/push-batch",
-        json={"date": target_day, "rows": []},
+        json={
+            "date": target_day,
+            "agent_status": {"applied_state_hash": state_hash_2},
+            "rows": [],
+        },
     )
-    assert res_hb.status_code == 200
-    router_log_4 = next(e for e in captured_logs if e["event"] == "push_batch")
-    assert "payload" not in router_log_4
+    assert res_hb_idle.status_code == 200
+    hb_log_idle = next(e for e in captured_logs if e["event"] == "heartbeat_received")
+    router_log_4a = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert "full_state" not in hb_log_idle
+    assert "payload" not in router_log_4a
+    assert "full_state" not in router_log_4a
+
+    # 4b. Heartbeat with hash mismatch (LTDB pushes full_state to Excel): MUST log full_state
+    captured_logs.clear()
+    res_hb_sync = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={
+            "date": target_day,
+            "agent_status": {"applied_state_hash": "stale_hash"},
+            "rows": [],
+        },
+    )
+    assert res_hb_sync.status_code == 200
+    hb_log_sync = next(e for e in captured_logs if e["event"] == "heartbeat_received")
+    router_log_4b = next(e for e in captured_logs if e["event"] == "push_batch")
+    assert hb_log_sync["full_state"]["state_hash"] == state_hash_2
+    assert router_log_4b["full_state"]["state_hash"] == state_hash_2
+    assert "payload" not in router_log_4b
+
+
+def test_mass_overwrite_guard_blocks_anomalous_batch_and_preserves_db(db_session, monkeypatch):
+    """
+    Verifies that a single push-batch attempting to overwrite prices/columns on >= MASS_OVERWRITE_THRESHOLD
+    existing rows is rejected with HTTP 409 Conflict, rolls back all changes, and logs previous_values + payload.
+    """
+    from src.models.excel_sales import ExcelSale
+    from src.routers import excel_synchronization_router
+    from src.services import excel_synchronization_service
+
+    client = TestClient(app)
+    target_day = "2026-12-18"
+
+    # Insert 6 original sales
+    original_rows = [
+        {
+            "excel_row_index": i,
+            "excel_file_column": 0,
+            "starting_price": 100.0 + i,
+            "selling_price": 90.0 + i,
+            "is_exchange": False,
+            "raw_article_code": f"EAN-000{i}",
+            "is_unprocessable": False,
+        }
+        for i in range(2, 8)
+    ]
+    res_init = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={"date": target_day, "rows": original_rows},
+    )
+    assert res_init.status_code == 200
+
+    captured_logs: list[dict] = []
+    orig_service_log = excel_synchronization_service.logger.log_execution
+    orig_router_log = excel_synchronization_router.logger.log_execution
+
+    def _spy_service(component, event, status="ok", **kwargs):
+        captured_logs.append({"component": component, "event": event, "status": status, **kwargs})
+        return orig_service_log(component, event, status, **kwargs)
+
+    def _spy_router(component, event, status="ok", **kwargs):
+        captured_logs.append({"component": component, "event": event, "status": status, **kwargs})
+        return orig_router_log(component, event, status, **kwargs)
+
+    monkeypatch.setattr(excel_synchronization_service.logger, "log_execution", _spy_service)
+    monkeypatch.setattr(excel_synchronization_router.logger, "log_execution", _spy_router)
+
+    # Attempt to overwrite 5 existing rows at once (e.g. from another Excel sheet)
+    corrupted_rows = [
+        {
+            "excel_row_index": i,
+            "excel_file_column": 7,
+            "starting_price": 19.9,
+            "selling_price": 10.0,
+            "is_exchange": False,
+            "raw_article_code": None,
+            "is_unprocessable": False,
+        }
+        for i in range(2, 7)
+    ]
+    res_blocked = client.post(
+        "/api/v1/excel-synchronization/push-batch",
+        json={"date": target_day, "rows": corrupted_rows},
+    )
+    assert res_blocked.status_code == 409
+    assert "Mass overwrite blocked" in res_blocked.json()["detail"]
+
+    # Verify DB was NOT modified (rollback worked)
+    db_session.expire_all()
+    saved = (
+        db_session.query(ExcelSale)
+        .filter(ExcelSale.date == date(2026, 12, 18))
+        .order_by(ExcelSale.excel_row_index.asc())
+        .all()
+    )
+    assert len(saved) == 6
+    for rec in saved:
+        i = rec.excel_row_index
+        assert float(rec.starting_price) == 100.0 + i
+        assert float(rec.selling_price) == 90.0 + i
+        assert rec.excel_file_column == 0
+
+    # Verify audit logs captured both previous_values and incoming payload
+    svc_warn = next(e for e in captured_logs if e["event"] == "mass_overwrite_blocked")
+    rtr_warn = next(e for e in captured_logs if e["event"] == "push_batch_mass_overwrite_rejected")
+    assert svc_warn["overwritten_count"] == 5
+    assert len(svc_warn["previous_values"]) == 5
+    assert len(svc_warn["payload_rows"]) == 5
+    assert len(rtr_warn["payload"]["rows"]) == 5
 
 
 
